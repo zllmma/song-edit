@@ -20,6 +20,7 @@ Python 版本诉求也不同（torch 2.2 时代的老包在 3.12 上基本没有
 | `soulx` | `libs/SoulX-Singer` | 3.10 | **2.2.0** | 4.41.2 | **需编译**（sageattention/pyworld） |
 | `yingmusic` | `libs/YingMusic-Singer-Plus` | 3.10 | **2.6.0** | 4.57.6 | 老包多，3.10 才稳 |
 | `seedvc` | `libs/seed-vc` | 3.10 | **2.4.0** | 4.46.3 | 剔除 3 行 nightly 源 |
+| `asr` | `libs/FireRedASR2S` | **3.11** | **2.10.0** | **5.1.0** | pyproject 与 requirements 矛盾，取 pyproject；补 2 个漏声明包 |
 
 ## 模型权重放哪
 
@@ -53,6 +54,7 @@ libs/YingMusic-Singer-Plus/ckpts                 -> pretrained/YingMusic-Singer-
 | yue2-3b / yue2-vae / yue2-lora-inst / yue2-tokenizer | `pretrained/YuE2-*`、`pretrained/yue2-*` | 10.9G |
 | sheetsage2 / mert-v2 / qwen3-aligner | `pretrained/<名>` | 4.3G |
 | soulx-preprocess | `pretrained/SoulX-Singer-Preprocess` | 6.4G |
+| firered-asr / firered-vad | `pretrained/FireRedASR2-AED`、`pretrained/FireRedVAD` | 4.4G |
 
 想让权重脱离仓库（避免 `rm -rf` 仓库时一起消失），把 `models.lock.json` 里各模型的
 `path` 改成 `/data/local/models/<名字>` 再 `download` + `link` 即可；

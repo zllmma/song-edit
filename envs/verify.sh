@@ -61,7 +61,7 @@ PY
 
 TARGETS=("$@")
 if [ ${#TARGETS[@]} -eq 0 ]; then
-  TARGETS=(yue yingmusic seedvc soulx)
+  TARGETS=(yue yingmusic seedvc soulx asr)
 fi
 
 echo "== env 验收 =="

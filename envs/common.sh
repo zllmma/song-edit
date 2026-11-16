@@ -125,18 +125,21 @@ install_deps() {
   local -a args=(--python "$VENV_PY")
   [ "${DRY_RUN:-0}" = "1" ] && args+=(--dry-run)
 
-  if [ -n "${REQ_FILE:-}" ]; then
-    log "安装上游依赖（${DRY_RUN:+dry-run}）"
-    uv pip install "${args[@]}" ${EXTRA_INSTALL_ARGS[@]+"${EXTRA_INSTALL_ARGS[@]}"} -r "$REQ_FILE" \
-      || die "依赖安装失败，见上方 resolver 报错；不要在 envs/ 里改上游清单，先把冲突记进 NOTES.md"
-  fi
-
+  # 顺序很重要：先装 editable 包（它会钉住 torch 等核心版本），
+  # 再装补充清单。反过来会先被 peft 之类拉一个最新 torch，再降级回来，
+  # 白下好几 GB（asr 环境实测多花了 6G 流量）。
   if [ -n "$INSTALL_EDITABLE" ]; then
     local target
     target="$(_abs "$INSTALL_EDITABLE")"
     log "安装上游包（editable）: $INSTALL_EDITABLE"
     uv pip install "${args[@]}" ${EXTRA_INSTALL_ARGS[@]+"${EXTRA_INSTALL_ARGS[@]}"} -e "$target" \
       || die "editable 安装失败: $INSTALL_EDITABLE"
+  fi
+
+  if [ -n "${REQ_FILE:-}" ]; then
+    log "安装补充依赖（${DRY_RUN:+dry-run}）"
+    uv pip install "${args[@]}" ${EXTRA_INSTALL_ARGS[@]+"${EXTRA_INSTALL_ARGS[@]}"} -r "$REQ_FILE" \
+      || die "依赖安装失败，见上方 resolver 报错；不要在 envs/ 里改上游清单，先把冲突记进 NOTES.md"
   fi
 }
 

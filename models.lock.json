@@ -150,6 +150,40 @@
       "used_by": [
         "preprocess"
       ]
+    },
+    "firered-asr": {
+      "title": "FireRedASR2-AED（中英文 ASR）",
+      "path": "pretrained/FireRedASR2-AED",
+      "repo": "FireRedTeam/FireRedASR2-AED",
+      "rev": "main",
+      "required": [
+        "model.pth.tar",
+        "cmvn.ark",
+        "dict.txt",
+        "train_bpe1000.model"
+      ],
+      "links": [
+        "libs/FireRedASR2S/pretrained_models/FireRedASR2-AED"
+      ],
+      "used_by": [
+        "asr"
+      ]
+    },
+    "firered-vad": {
+      "title": "FireRedVAD（语音活动检测）",
+      "path": "pretrained/FireRedVAD",
+      "repo": "FireRedTeam/FireRedVAD",
+      "rev": "main",
+      "required": [
+        "VAD/model.pth.tar",
+        "VAD/cmvn.ark"
+      ],
+      "links": [
+        "libs/FireRedASR2S/pretrained_models/FireRedVAD"
+      ],
+      "used_by": [
+        "asr"
+      ]
     }
   }
 }

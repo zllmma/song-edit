@@ -1,0 +1,7 @@
+# 上游 pyproject.toml 漏声明、但 fireredasr2s/ 里确实 import 的包。
+# 版本取自 libs/FireRedASR2S/requirements.txt，不另造一套。
+#
+# 证据：
+#   grep -rE "import (peft|kaldi_native_fbank)" libs/FireRedASR2S/fireredasr2s/
+kaldi_native_fbank==1.15
+peft>=0.13.2
