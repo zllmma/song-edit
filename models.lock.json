@@ -1,0 +1,155 @@
+{
+  "$comment": "模型权重的唯一清单：只记录「放哪 / 从哪来 / 谁在用」，不存字节。path 为相对仓库根的路径，也支持绝对路径。由 scripts/models.py 消费。",
+  "store": "pretrained",
+  "models": {
+    "soulx": {
+      "title": "SoulX-Singer（歌声合成 / SVC）",
+      "path": "pretrained/SoulX-Singer",
+      "repo": "Soul-AILab/SoulX-Singer",
+      "rev": "main",
+      "required": [
+        "model-svc.pt",
+        "config.yaml"
+      ],
+      "links": [
+        "libs/SoulX-Singer/pretrained_models/SoulX-Singer",
+        "libs/SoulX-Singer/pretrained_models/soulx-singer"
+      ],
+      "used_by": [
+        "soulx"
+      ]
+    },
+    "yingmusic": {
+      "title": "YingMusic-Singer-Plus（改词重唱）",
+      "path": "pretrained/YingMusic-Singer-Plus",
+      "repo": "ASLP-lab/YingMusic-Singer-Plus",
+      "rev": "main",
+      "required": [
+        "model.safetensors",
+        "config.json",
+        "ckpts/MelBandRoformer.ckpt"
+      ],
+      "links": [
+        "libs/YingMusic-Singer-Plus/ckpts:ckpts"
+      ],
+      "used_by": [
+        "yingmusic"
+      ]
+    },
+    "yue2-3b": {
+      "title": "YuE2-3B 主模型",
+      "path": "pretrained/YuE2-3B",
+      "repo": "m-a-p/YuE2-3B",
+      "rev": "main",
+      "required": [
+        "config.json",
+        "model.safetensors",
+        "modeling_yue2.py"
+      ],
+      "links": [],
+      "used_by": [
+        "yue"
+      ]
+    },
+    "yue2-vae": {
+      "title": "YuE2 VAE / 声码器",
+      "path": "pretrained/YuE2-Vae",
+      "repo": "m-a-p/YuE2-Vae",
+      "rev": "main",
+      "required": [
+        "config.json",
+        "model.safetensors"
+      ],
+      "links": [],
+      "used_by": [
+        "yue"
+      ]
+    },
+    "yue2-lora-inst": {
+      "title": "YuE2 器乐 CoT LoRA",
+      "path": "pretrained/YuE2-instrumental-cot-full-loras",
+      "repo": "Mothersuperior/YuE2-instrumental-cot-full-loras",
+      "rev": "main",
+      "required": [
+        "ar_lora_inst_v3abc.bf16.safetensors"
+      ],
+      "links": [],
+      "used_by": [
+        "yue"
+      ]
+    },
+    "yue2-tokenizer": {
+      "title": "YuE2 realaudio tokenizer（LoRA）",
+      "path": "pretrained/yue2-mothersuperior-realaudio-tokenizer",
+      "repo": "Mothersuperior/yue2-mothersuperior-realaudio-tokenizer-v4",
+      "rev": "main",
+      "required": [
+        "nar_lora_joint_v4.bf16.safetensors"
+      ],
+      "links": [],
+      "used_by": [
+        "yue"
+      ]
+    },
+    "sheetsage2": {
+      "title": "SheetSage2（音频转 ABC 乐谱）",
+      "path": "pretrained/SheetSage2",
+      "repo": "m-a-p/SheetSage2",
+      "rev": "main",
+      "required": [
+        "config.json"
+      ],
+      "links": [],
+      "used_by": [
+        "transcribe"
+      ]
+    },
+    "mert-v2": {
+      "title": "MERT-v2-FullSong（整曲音乐表征）",
+      "path": "pretrained/MERT-v2-FullSong",
+      "repo": "m-a-p/MERT-v2-FullSong",
+      "rev": "main",
+      "required": [
+        "config.json"
+      ],
+      "links": [],
+      "used_by": [
+        "analysis"
+      ]
+    },
+    "qwen3-aligner": {
+      "title": "Qwen3-ForcedAligner-0.6B（强制对齐）",
+      "path": "pretrained/Qwen3-ForcedAligner-0.6B",
+      "repo": "Qwen/Qwen3-ForcedAligner-0.6B",
+      "rev": "main",
+      "required": [
+        "config.json",
+        "model.safetensors"
+      ],
+      "links": [],
+      "used_by": [
+        "align"
+      ]
+    },
+    "soulx-preprocess": {
+      "title": "SoulX 预处理（去混响 / 分离 / ASR / rmvpe）",
+      "path": "pretrained/SoulX-Singer-Preprocess",
+      "repo": null,
+      "rev": null,
+      "sources": [
+        "anvuew/dereverb_mel_band_roformer",
+        "becruily/mel-band-roformer-karaoke",
+        "nvidia/parakeet-tdt-0.6b-v2"
+      ],
+      "required": [
+        "dereverb_mel_band_roformer",
+        "mel-band-roformer-karaoke",
+        "parakeet-tdt-0.6b-v2"
+      ],
+      "links": [],
+      "used_by": [
+        "preprocess"
+      ]
+    }
+  }
+}

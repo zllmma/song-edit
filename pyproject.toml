@@ -1,0 +1,23 @@
+[project]
+name = "song-edit"
+version = "0.1.0"
+description = "Edit the song"
+readme = "README.md"
+requires-python = ">=3.12"
+# 主包保持 torch-free：音频 DSP 只依赖 numpy + soundfile，
+# 模型推理一律走 envs/<env> 的子进程。
+dependencies = [
+    "numpy>=1.26",
+    "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+# 时长拉伸与 LUFS 匹配的质量更好，但不是硬依赖（audio.py 里有降级路径）
+dsp = ["librosa>=0.10", "pyloudnorm>=0.1"]
+
+[project.scripts]
+song-edit = "song_edit.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"

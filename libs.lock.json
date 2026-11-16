@@ -1,0 +1,36 @@
+{
+  "$comment": "第三方源码库的版本锁：只记录「从哪来、要哪个 commit」，源码本身不进本仓库（libs/.gitignore 是 *）。和假的路径无关，路径只是约定。",
+  "updated_at": "2026-11-16",
+  "libs": {
+    "FireRedASR2S": {
+      "url": "https://github.com/FireRedTeam/FireRedASR2S.git",
+      "commit": "4e7d9aaf4482a47cec1724807026b9b151926eb5",
+      "path": "libs/FireRedASR2S",
+      "purpose": "ASR / 歌词识别"
+    },
+    "YingMusic-Singer-Plus": {
+      "url": "https://github.com/ASLP-lab/YingMusic-Singer-Plus.git",
+      "commit": "baa409c2e7e5e775f09b4e92a220808f4827d2cc",
+      "path": "libs/YingMusic-Singer-Plus",
+      "purpose": "改词重唱 + MelBandRoformer 分离"
+    },
+    "SoulX-Singer": {
+      "url": "https://github.com/Soul-AILab/SoulX-Singer.git",
+      "commit": "81aeb3ae772c70093c3de74dc23c92d983801ae4",
+      "path": "libs/SoulX-Singer",
+      "purpose": "歌声合成 / SVC（含 f0 与预处理）"
+    },
+    "YuE": {
+      "url": "https://github.com/multimodal-art-projection/YuE.git",
+      "commit": "1116bea76032bee5668e5f097294d082fa0b84f0",
+      "path": "libs/YuE",
+      "purpose": "YuE2 音乐生成"
+    },
+    "seed-vc": {
+      "url": "https://github.com/Plachtaa/seed-vc.git",
+      "commit": "51383efd921027683c89e5348211d93ff12ac2a8",
+      "path": "libs/seed-vc",
+      "purpose": "音色转换"
+    }
+  }
+}

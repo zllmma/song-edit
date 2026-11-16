@@ -1,0 +1,6 @@
+# 每个 env 自带的虚拟环境与本地缓存
+.venv/
+.cache/
+
+# install.sh 生成的派生依赖清单（可重建，lock 文件才是入档的真相）
+requirements.effective.txt
