@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -42,6 +44,21 @@ def main() -> int:
         p, fl = run_file(f)
         total_p += p
         total_f += fl
+
+    # 前端那点纯逻辑用 node 跑；机器上没有 node 就跳过，不影响结论
+    js = HERE / "test_timeinput.js"
+    node = shutil.which("node")
+    if js.is_file() and node:
+        print(f"\n{js.name}")
+        proc = subprocess.run([node, str(js)], capture_output=True, text=True)
+        print((proc.stdout + proc.stderr).rstrip())
+        if proc.returncode == 0:
+            total_p += proc.stdout.count("✔") or 1
+        else:
+            total_f += 1
+    elif js.is_file():
+        print(f"\n{js.name}\n  （跳过：没装 node）")
+
     print(f"\n{total_p} passed, {total_f} failed")
     return 1 if total_f else 0
 

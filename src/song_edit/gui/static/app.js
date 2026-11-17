@@ -70,6 +70,7 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
 ));
 
 const fmtSec = (t) => (Math.round(t * 100) / 100).toFixed(2);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 function median(values) {
   if (!values.length) return 0;
@@ -189,13 +190,62 @@ function updateSelInfo() {
   }
   const len = selLength();
   const ok = len >= 2 && len <= 15;
-  let note = '  ✓';
-  if (len < 2) note = `  ✖ 还差 ${fmtSec(2 - len)} s 才够 2 s`;
-  else if (len > 15) note = `  ✖ 多出 ${fmtSec(len - 15)} s（上限 15 s）`;
-  el.textContent = `${fmtSec(state.sel.start)} – ${fmtSec(state.sel.end)} s · ${fmtSec(len)} s${note}`;
+  let note = '✓';
+  if (len < 2) note = `✖ 还差 ${fmtSec(2 - len)} s 才够 2 s`;
+  else if (len > 15) note = `✖ 多出 ${fmtSec(len - 15)} s（上限 15 s）`;
+  el.textContent = `${fmtSec(len)} s  ${note}`;
   el.className = ok ? 'ok' : 'bad';
   $('detail-range').textContent = `${fmtSec(state.sel.start)} – ${fmtSec(state.sel.end)} s`;
   updateButtons();
+}
+
+/** 把选区写回输入框。只在拖动/程序改选区时调；用户正在输入时不要调，否则光标会跳。 */
+function syncInputs() {
+  const startEl = $('sel-start');
+  const endEl = $('sel-end');
+  if (document.activeElement === startEl || document.activeElement === endEl) return;
+  if (!state.sel.active) {
+    startEl.value = '';
+    endEl.value = '';
+    return;
+  }
+  startEl.value = fmtSec(state.sel.start);
+  endEl.value = fmtSec(state.sel.end);
+}
+
+/** 输入框 -> 选区。只填一头时用另一头兜底，不用两个都填完才生效。 */
+function applyTimeInputs() {
+  if (!state.duration) return;
+  const rawStart = parseFloat($('sel-start').value);
+  const rawEnd = parseFloat($('sel-end').value);
+
+  // 两个框都清空时什么都别做，否则会凭空冒出一个 0–5 秒的选区
+  if (!Number.isFinite(rawStart) && !Number.isFinite(rawEnd)) return;
+
+  const a = clamp(
+    Number.isFinite(rawStart) ? rawStart : (state.sel.active ? state.sel.start : 0),
+    0, state.duration,
+  );
+
+  // 只填了一头时给另一头兜个默认值。注意默认终点要基于刚填的起点算，
+  // 否则「先填起点 69.66」会得到一个反过来的 5–69.66。
+  let b;
+  if (Number.isFinite(rawEnd)) b = clamp(rawEnd, 0, state.duration);
+  else if (state.sel.active) b = state.sel.end;
+  else b = Math.min(state.duration, a + 5);
+
+  const start = Math.min(a, b);
+  const end = Math.max(a, b);
+  if (end - start < 0.02) return;
+
+  state.sel.start = start;
+  state.sel.end = end;
+  state.sel.active = true;
+
+  drawOverlay();
+  updateSelInfo();
+  refreshDetail();
+  invalidateMelody();
 }
 
 function updateButtons() {
@@ -242,6 +292,7 @@ function bindSelection() {
     }
     drawOverlay();
     updateSelInfo();
+    syncInputs();
   }, { passive: false });
 
   cv.addEventListener('pointermove', (ev) => {
@@ -254,6 +305,7 @@ function bindSelection() {
     }
     drawOverlay();
     updateSelInfo();
+    syncInputs();
   });
 
   const finish = (ev) => {
@@ -263,6 +315,7 @@ function bindSelection() {
     invalidateMelody();
     refreshDetail();
     updateButtons();
+    syncInputs();
   };
   cv.addEventListener('pointerup', finish);
   cv.addEventListener('pointercancel', finish);
@@ -317,6 +370,8 @@ async function openFile(path) {
     invalidateMelody();
 
     $('path').value = data.path;
+    $('sel-start').max = data.duration_s;
+    $('sel-end').max = data.duration_s;
     $('fmeta').textContent =
       `${data.duration_s.toFixed(1)}s · ${(data.sample_rate / 1000).toFixed(1)}kHz · ` +
       `${data.channels}ch · ${data.peak_dbfs} dBFS`;
@@ -332,6 +387,7 @@ async function openFile(path) {
       refreshDetail();
     }
     updateSelInfo();
+    syncInputs();
     updateButtons();
     refreshGpus();
   } catch (err) {
@@ -1153,6 +1209,28 @@ function bindAll() {
   });
   $('btn-play-all').addEventListener('click', () => playFrom(state.path, 0, state.duration));
   $('btn-stop').addEventListener('click', stopPlayback);
+
+  // 起止时间输入框：和波形双向同步
+  ['sel-start', 'sel-end'].forEach((id) => {
+    const el = $(id);
+    el.addEventListener('input', applyTimeInputs);
+    el.addEventListener('blur', () => {
+      applyTimeInputs();
+      syncInputs();          // 失焦后把值规范化（60 -> 60.00）
+    });
+    el.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        el.blur();
+      } else if (ev.key === 'Escape') {
+        if (state.sel.active) {
+          $('sel-start').value = fmtSec(state.sel.start);
+          $('sel-end').value = fmtSec(state.sel.end);
+        }
+        el.blur();
+      }
+    });
+  });
 
   $('btn-cancel').addEventListener('click', async () => {
     if (!state.job) return;

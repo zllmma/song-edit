@@ -112,6 +112,21 @@ select {
   color: var(--dim);
 }
 .transport .sep { color: var(--line); }
+.transport .time-in { display: inline-flex; align-items: center; gap: 4px; }
+.transport .time-in input {
+  width: 76px;
+  height: 24px;
+  padding: 0 6px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.transport .time-in input:focus { outline: none; border-color: var(--accent-dim); }
+.transport .time-in input::-webkit-outer-spin-button,
+.transport .time-in input::-webkit-inner-spin-button { opacity: .35; }
 #selinfo { font-family: var(--mono); }
 #selinfo.ok { color: var(--ok); }
 #selinfo.bad { color: var(--err); }
