@@ -1025,16 +1025,47 @@ function setMode(mode) {
     </div>`;
     $('p-transpose').addEventListener('input', refreshModePreview);
   } else if (mode === 'invert' || mode === 'retrograde') {
-    box.innerHTML = `<p class="hint-line" style="margin:8px 0">由模型端计算，点生成后才知道每条柱子的去向。</p>`;
+    box.innerHTML = `<p class="hint-line" style="margin:8px 0">卷帘上已经是算好的结果。想再微调就切回「拖音符」。</p>`;
   }
 
   refreshModePreview();
   drawRoll();
 }
 
+/** 轮廓反转：以音节主音高的中位数为轴做镜像。和后端 apply_plan 的式子一致。
+ *  base 只可能是整数或 x.5，2*base 必然是整数，所以这里用 Math.round 不会
+ *  和 Python 的银行家舍入打架。 */
+function previewInvert(slots, syllables) {
+  const base = median(syllables.map((s) => s.orig));
+  return slots.map((s) => Math.round(2 * base - s.orig));
+}
+
+/** 音高倒序：把「每个音节的主音高」序列整体反转，音节内部的转音音程保持不动。
+ *  所以同一音节的几根柱子形状不变，只是整组挪到别的音高上。 */
+function previewRetrograde(slots) {
+  const groups = [];
+  for (let i = 0; i < slots.length; i++) {
+    const last = groups[groups.length - 1];
+    if (!last || last.syl !== slots[i].syl) groups.push({ syl: slots[i].syl, rows: [i] });
+    else last.rows.push(i);
+  }
+
+  // 每组第一根柱子的 orig 就是该音节的主音高（Syllable.pitch = pitches[0]）
+  const mains = groups.map((g) => slots[g.rows[0]].orig);
+  const flipped = [...mains].reverse();
+  const out = new Array(slots.length);
+
+  groups.forEach((group, k) => {
+    const shift = flipped[k] - mains[k];
+    group.rows.forEach((i) => { out[i] = slots[i].orig + shift; });
+  });
+  return out;
+}
+
 function refreshModePreview() {
   if (!state.melody) return;
-  const orig = state.melody.slots.map((s) => s.orig);
+  const slots = state.melody.slots;
+  const orig = slots.map((s) => s.orig);
 
   if (state.mode === 'notes') {
     // 保持用户拖过的值
@@ -1043,6 +1074,10 @@ function refreshModePreview() {
     state.slotPitches = orig.map((p) => p + n);
     const tv = $('tv');
     if (tv) tv.textContent = `中位 ${median(orig)} → ${median(state.slotPitches)}`;
+  } else if (state.mode === 'invert') {
+    state.slotPitches = previewInvert(slots, state.melody.syllables);
+  } else if (state.mode === 'retrograde') {
+    state.slotPitches = previewRetrograde(slots);
   } else {
     state.slotPitches = [...orig];
   }

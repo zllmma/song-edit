@@ -106,6 +106,50 @@ check('dirOf 空串返回空', () => dirOf(''), '');
 check('dirOf 尾部斜杠', () => dirOf('outputs/audio/'), 'outputs/audio');
 
 // ==========================================================================
+// 旋律预览：invert / retrograde 的前端算法要和后端算得一样
+// ==========================================================================
+const medianSrc = extract(/function median\(values\) \{[\s\S]*?\n\}/, 'median');
+const invertSrc = extract(/function previewInvert\(slots, syllables\) \{[\s\S]*?\n\}/, 'previewInvert');
+const retroSrc = extract(/function previewRetrograde\(slots\) \{[\s\S]*?\n\}/, 'previewRetrograde');
+
+const { previewInvert, previewRetrograde } = new Function(
+  `${medianSrc}\n${invertSrc}\n${retroSrc}\n` +
+  'return { previewInvert, previewRetrograde };',
+)();
+
+// 三个音节，第一个带转音（两根柱子）
+const demoSlots = [
+  { i: 0, syl: 0, orig: 60 },
+  { i: 1, syl: 0, orig: 62 },
+  { i: 2, syl: 1, orig: 64 },
+  { i: 3, syl: 2, orig: 65 },
+];
+const demoSyllables = [{ i: 0, orig: 60 }, { i: 1, orig: 64 }, { i: 2, orig: 65 }];
+
+check('反转：以音节主音高的中位数为轴', () => {
+  // median([60,64,65]) = 64，2*64 - [60,62,64,65] = [68,66,64,63]
+  return previewInvert(demoSlots, demoSyllables);
+}, [68, 66, 64, 63]);
+
+check('反转：中位数落在 .5 也不偏', () => {
+  // median([60,61]) = 60.5，2*60.5 = 121，整数，round 没歧义
+  const slots = [{ i: 0, syl: 0, orig: 60 }, { i: 1, syl: 1, orig: 61 }];
+  const sylls = [{ i: 0, orig: 60 }, { i: 1, orig: 61 }];
+  return previewInvert(slots, sylls);
+}, [61, 60]);
+
+check('倒序：主音高序列反转', () => {
+  // 主音 [60,64,65] -> [65,64,60]
+  return previewRetrograde(demoSlots);
+}, [65, 67, 64, 60]);
+
+check('倒序：转音音程不变', () => {
+  const out = previewRetrograde(demoSlots);
+  // 原音节 0 是 60->62（+2），反转后应该还是 +2
+  return out[1] - out[0];
+}, 2);
+
+// ==========================================================================
 // fitCanvas：面板隐藏时不能把 canvas 属性写成 0
 // ==========================================================================
 const fitSrc = extract(/function fitCanvas\(cv\) \{[\s\S]*?\n\}/, 'fitCanvas');
