@@ -52,6 +52,26 @@ class JobIn(BaseModel):
     params: dict[str, Any]
 
 
+def _collapse_roots(roots: list[str | Path]) -> list[Path]:
+    """把根目录列表去重、去嵌套，只留最外层的那几个。
+
+    项目目录本来就在家目录底下，两个都留着没意义，提示信息也会很长。
+    """
+    out: list[Path] = []
+    for raw in roots:
+        try:
+            r = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        # 已经被已有的根覆盖了
+        if any(r == o or o in r.parents for o in out):
+            continue
+        # 反过来，这个根覆盖了已有的
+        out = [o for o in out if not (o == r or r in o.parents)]
+        out.append(r)
+    return out
+
+
 def _gpu_list(ttl: float = 5.0) -> list[dict[str, Any]]:
     """nvidia-smi 查一下卡的占用。5 秒缓存，免得界面轮询把 GPU 打满。"""
     global _GPU_CACHE
@@ -91,10 +111,11 @@ def _gpu_list(ttl: float = 5.0) -> list[dict[str, Any]]:
 def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int = 1) -> FastAPI:
     """建一个应用实例。
 
-    extra_roots: 额外允许读写的目录。默认只能碰项目目录本身，
-                 这样即使把服务开到 0.0.0.0 也不会变成任意文件读取器。
+    extra_roots: 额外允许读写的目录。
+                 默认放开项目目录 + 家目录（项目本身就在家目录底下，会被折叠成
+                 家目录一项），日常找歌够用了；要摸别的地方用 --allow-root。
     """
-    roots = [REPO] + [Path(r).expanduser().resolve() for r in extra_roots]
+    roots = _collapse_roots([REPO, Path.home(), *extra_roots])
     manager = JobManager(max_concurrent=max_concurrent)
     static_dir = Path(__file__).parent / "static"
 
@@ -107,6 +128,7 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
         openapi_url="/api/openapi.json",
     )
     app.state.manager = manager
+    app.state.roots = roots
 
     # ----------------------------------------------------------------------
     # 路径白名单
@@ -120,10 +142,12 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
         except OSError as exc:
             raise HTTPException(400, f"路径无法解析：{raw}") from exc
         if not any(p == r or r in p.parents for r in roots):
+            allowed = "、".join(str(r) for r in roots)
             raise HTTPException(
                 403,
                 f"路径不在允许范围内：{p}\n"
-                f"默认只能访问项目目录，其它位置请用 --allow-root 加白名单。",
+                f"当前允许：{allowed}\n"
+                f"要放开别的目录，启动时加 --allow-root <目录>（可以用 / 表示全部）。",
             )
         if must_exist and not p.exists():
             raise HTTPException(404, f"文件不存在：{p}")

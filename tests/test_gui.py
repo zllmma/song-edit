@@ -258,7 +258,14 @@ def test_app_blocks_outside_paths() -> None:
 
     from song_edit.gui.app import create_app
 
-    client = TestClient(create_app())
+    app = create_app()
+    client = TestClient(app)
+
+    outside = Path("/etc/passwd").resolve()
+    if any(outside == r or r in outside.parents for r in app.state.roots):
+        print("    （跳过：/etc/passwd 也在白名单里，这台机器的 HOME 太宽）")
+        return
+
     resp = client.get("/api/media", params={"path": "/etc/passwd"})
     assert resp.status_code == 403, resp.status_code
 

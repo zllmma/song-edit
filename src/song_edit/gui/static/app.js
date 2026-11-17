@@ -1207,7 +1207,7 @@ function openBrowser(startPath, onPick = null) {
 async function browseTo(path) {
   try {
     const data = await api('/api/browse' + (path ? '?path=' + encodeURIComponent(path) : ''));
-    $('br-cwd').textContent = data.cwd;
+    $('br-path').value = data.cwd;
     const list = $('br-list');
     list.innerHTML = '';
 
@@ -1276,6 +1276,15 @@ function bindAll() {
     if (e.key === 'Enter') openFile($('path').value.trim());
   });
   $('btn-browse').addEventListener('click', () => openBrowser(dirOf(state.path || '')));
+  $('br-path').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      browseTo($('br-path').value.trim());
+    } else if (ev.key === 'Escape') {
+      $('browser').hidden = true;
+      browsePick = null;
+    }
+  });
   $('br-close').addEventListener('click', () => {
     $('browser').hidden = true;
     browsePick = null;

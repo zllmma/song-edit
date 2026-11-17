@@ -300,8 +300,11 @@ def cmd_gui(args: argparse.Namespace) -> int:
     shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
     print(f"→ http://{shown}:{args.port}/", flush=True)
     print(f"  监听 {args.host}:{args.port}  |  工作目录 {Path.cwd()}", flush=True)
-    if args.host in ("127.0.0.1", "localhost"):
+    if args.host in ("127.0.0.1", "localhost", "::1"):
         print(f"  远程访问：ssh -L {args.port}:127.0.0.1:{args.port} <这台机器>", flush=True)
+    else:
+        print("  ⚠️  监听的是非回环地址，而且没有鉴权：能连上这个端口的人"
+              "就能读写允许目录里的文件", flush=True)
 
     if args.open:
         import webbrowser
@@ -548,7 +551,8 @@ def build_parser() -> argparse.ArgumentParser:
             "例子：\n"
             "  song-edit gui\n"
             "  song-edit gui --port 9000\n"
-            "  song-edit gui --allow-root ~/Music          # 让界面能读别的目录\n"
+            "  song-edit gui --allow-root /data/songs      # 再放开一个目录\n"
+            "  song-edit gui --allow-root /                # 放开整个文件系统\n"
             "  song-edit gui --host 0.0.0.0                # 明示对外暴露（无鉴权，慎用）\n\n"
             "说明：\n"
             "  * 需要先装 GUI 依赖：uv pip install -e \".[gui]\"\n"
@@ -561,7 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="监听地址（默认 127.0.0.1，只本机可访问）")
     p.add_argument("--port", type=int, default=8770, metavar="PORT", help="端口（默认 8770）")
     p.add_argument("--allow-root", action="append", metavar="DIR",
-                   help="额外允许读写的目录，可重复（默认只能访问项目目录）")
+                   help="额外允许读写的目录，可重复（默认：项目目录 + 家目录；传 / 表示全部）")
     p.add_argument("--jobs", type=int, default=1, metavar="N",
                    help="同时跑几个生成任务（默认 1；并行时记得手动指定 --gpu）")
     p.add_argument("--open", action="store_true", help="启动后自动打开浏览器")

@@ -377,7 +377,19 @@ pre.log .sys { color: #6b7a90; }
   padding: 8px 12px;
   border-bottom: 1px solid var(--line);
 }
-.modal-head span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal-head input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.modal-head input:focus { outline: none; border-color: var(--accent-dim); }
 #br-list { overflow-y: auto; }
 
 .br-row {
