@@ -152,6 +152,35 @@ function drawOverlay() {
   drawDetailOverlay();
 }
 
+/** 画播放头。1px 的线在这种几十像素高的画布上几乎看不见，
+ *  所以给 2px + 一点发光，顶部再加个小三角指明"这会儿在这里"。 */
+function paintPlayhead(ctx, x, h, shadeTo = null) {
+  if (shadeTo !== null) {
+    ctx.fillStyle = 'rgba(127, 211, 255, .14)';
+    ctx.fillRect(0, 0, shadeTo, h);
+  }
+
+  ctx.save();
+  ctx.strokeStyle = '#8fe0ff';
+  ctx.lineWidth = 2;
+  ctx.shadowColor = 'rgba(127, 211, 255, .85)';
+  ctx.shadowBlur = 8;
+  ctx.beginPath();
+  ctx.moveTo(x, 0);
+  ctx.lineTo(x, h);
+  ctx.stroke();
+  ctx.restore();
+
+  // 顶部小三角：横线本身在波形里容易被吞掉，尖头朝下更好认
+  ctx.fillStyle = '#8fe0ff';
+  ctx.beginPath();
+  ctx.moveTo(x - 5, 0);
+  ctx.lineTo(x + 5, 0);
+  ctx.lineTo(x, 8);
+  ctx.closePath();
+  ctx.fill();
+}
+
 function drawOverviewOverlay() {
   const { ctx, w, h } = fitCanvas($('overview-overlay'));
   ctx.clearRect(0, 0, w, h);
@@ -169,13 +198,7 @@ function drawOverviewOverlay() {
   }
 
   if (isPlayingCurrent()) {
-    const x = (audio.currentTime / state.duration) * w;
-    ctx.strokeStyle = '#7fd3ff';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(x + 0.5, 0);
-    ctx.lineTo(x + 0.5, h);
-    ctx.stroke();
+    paintPlayhead(ctx, (audio.currentTime / state.duration) * w, h);
   }
 }
 
@@ -192,17 +215,7 @@ function drawDetailOverlay() {
   if (t < state.sel.start || t > state.sel.end) return;
 
   const x = ((t - state.sel.start) / span) * w;
-
-  // 已播过的一小段给层淡蓝，比一根孤零零的线更容易看出进度
-  ctx.fillStyle = 'rgba(127, 211, 255, .09)';
-  ctx.fillRect(0, 0, x, h);
-
-  ctx.strokeStyle = '#7fd3ff';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(x + 0.5, 0);
-  ctx.lineTo(x + 0.5, h);
-  ctx.stroke();
+  paintPlayhead(ctx, x, h, x);
 }
 
 /* ------------------------------------------------------------------ */
