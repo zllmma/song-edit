@@ -105,6 +105,19 @@ def cmd_mix(args: argparse.Namespace) -> int:
         print(f"✖ {exc}", file=sys.stderr)
         return 1
 
+    if args.json:
+        print(json.dumps({
+            "version": 1,
+            "output": str(Path(args.out).resolve()),
+            "mode": result.mode,
+            "scale": result.scale,
+            "peak_before_dbfs": round(result.peak_before_dbfs, 2),
+            "peak_after_dbfs": round(result.peak_after_dbfs, 2),
+            "output_gain_db": round(result.output_gain_db, 2),
+            "stats": result.stats,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
     print(f"✅ 混音完成：{args.out}")
     print(f"   模式     {result.mode}   尺度 s={result.scale}")
     print(f"   时长     {result.stats['duration_s']}s")
@@ -270,6 +283,34 @@ def cmd_edit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gui(args: argparse.Namespace) -> int:
+    try:
+        import uvicorn
+    except ImportError:
+        print('✖ GUI 依赖没装。执行：uv pip install -e ".[gui]"', file=sys.stderr)
+        return 1
+
+    from .gui.app import create_app
+
+    app = create_app(
+        extra_roots=tuple(args.allow_root or ()),
+        max_concurrent=args.jobs,
+    )
+
+    shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    print(f"→ http://{shown}:{args.port}/", flush=True)
+    print(f"  监听 {args.host}:{args.port}  |  工作目录 {Path.cwd()}", flush=True)
+    if args.host in ("127.0.0.1", "localhost"):
+        print(f"  远程访问：ssh -L {args.port}:127.0.0.1:{args.port} <这台机器>", flush=True)
+
+    if args.open:
+        import webbrowser
+        webbrowser.open(f"http://{shown}:{args.port}/")
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
 # --------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
     """所有 help 文本集中在这里，改文案不用翻各个 cmd_* 函数。"""
@@ -286,6 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "常用流程：\n"
             "  song-edit check\n"
+            "  song-edit gui                          # 浏览器里点选操作\n"
             "  song-edit separate --input 歌.wav --out-dir outputs/song --gpu 2\n"
             "  song-edit edit --vocals outputs/song/vocals.wav --start 69.66 --end 83.18 \\\n"
             "      --ref-text \"原词一|原词二\" --gen-text \"新词一|新词二\" --gpu 2\n"
@@ -463,6 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="stems 模式下的伴奏增益（dB，默认 0）")
     p.add_argument("--ceiling", type=float, default=-0.1, metavar="DBFS",
                    help="输出峰值上限（默认 -0.1 dBFS）")
+    p.add_argument("--json", action="store_true", help="输出混音统计（JSON）")
     p.set_defaults(func=cmd_mix)
 
     # ---- interval ----
@@ -490,6 +533,39 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.set_defaults(func=cmd_check)
+
+    # ---- gui ----
+    p = sub.add_parser(
+        "gui",
+        help="启动本地 web 界面",
+        description=(
+            "在浏览器里选区间、改词、改旋律、试听、混音。\n\n"
+            "默认只绑 127.0.0.1，远程用 ssh 端口转发即可：\n"
+            "  ssh -L 8770:127.0.0.1:8770 user@server\n"
+            "然后本地浏览器打开 http://127.0.0.1:8770/"
+        ),
+        epilog=(
+            "例子：\n"
+            "  song-edit gui\n"
+            "  song-edit gui --port 9000\n"
+            "  song-edit gui --allow-root ~/Music          # 让界面能读别的目录\n"
+            "  song-edit gui --host 0.0.0.0                # 明示对外暴露（无鉴权，慎用）\n\n"
+            "说明：\n"
+            "  * 需要先装 GUI 依赖：uv pip install -e \".[gui]\"\n"
+            "  * 界面里选区间后改词走 YingMusic，改旋律走 SoulX-SVS\n"
+            "  * 任务在服务端排队串行执行，关掉网页不会中断正在跑的任务"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--host", default="127.0.0.1", metavar="ADDR",
+                   help="监听地址（默认 127.0.0.1，只本机可访问）")
+    p.add_argument("--port", type=int, default=8770, metavar="PORT", help="端口（默认 8770）")
+    p.add_argument("--allow-root", action="append", metavar="DIR",
+                   help="额外允许读写的目录，可重复（默认只能访问项目目录）")
+    p.add_argument("--jobs", type=int, default=1, metavar="N",
+                   help="同时跑几个生成任务（默认 1；并行时记得手动指定 --gpu）")
+    p.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
+    p.set_defaults(func=cmd_gui)
 
     return parser
 

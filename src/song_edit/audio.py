@@ -98,6 +98,67 @@ def probe_duration(path: str | Path) -> float:
     return info.frames / info.samplerate
 
 
+def peaks(
+    path: str | Path,
+    n_buckets: int = 1600,
+    *,
+    start: float | None = None,
+    end: float | None = None,
+) -> tuple[list[float], list[float]]:
+    """把波形压成 n_buckets 个 (最小值, 最大值) 包络点，给界面画图用。
+
+    界面上「全曲概览」和「选区放大」是两个分辨率，所以这里支持 start/end
+    只统计一段。返回 (mins, maxs)，长度相同；样本数不足时桶数会变少，
+    调用方按 len() 判断即可。
+
+    用最小值/最大值而不是单一幅值，是因为不对称波形（加了失真或单极性偏移）
+    用幅值画会失真，而 min/max 是 DAW 里的标准画法。
+    """
+    if n_buckets < 1:
+        raise ValueError(f"n_buckets 必须为正，收到 {n_buckets}")
+
+    clip = to_mono(load(path))
+    mono = clip.samples[:, 0]
+    sr = clip.sr
+    n_total = len(mono)
+
+    i0 = 0 if start is None else int(round(max(0.0, start) * sr))
+    i1 = n_total if end is None else int(round(end * sr))
+    i0 = min(i0, n_total)
+    i1 = min(max(i1, i0), n_total)
+    seg = mono[i0:i1]
+    n = len(seg)
+    if n == 0:
+        return [], []
+
+    # 每桶至少一个样本，否则会出现空桶
+    buckets = min(n_buckets, n)
+    edges = np.linspace(0, n, buckets + 1).astype(np.int64)
+    mins = np.empty(buckets, dtype=np.float32)
+    maxs = np.empty(buckets, dtype=np.float32)
+    for k in range(buckets):
+        a = int(edges[k])
+        b = max(int(edges[k + 1]), a + 1)
+        chunk = seg[a:b]
+        mins[k] = chunk.min()
+        maxs[k] = chunk.max()
+
+    return np.round(mins, 4).tolist(), np.round(maxs, 4).tolist()
+
+
+def probe_info(path: str | Path) -> dict:
+    """时长 / 采样率 / 声道数 / 峰值，界面加载文件时一次问全。"""
+    info = sf.info(str(path))
+    clip = load(path)
+    return {
+        "duration_s": info.frames / info.samplerate,
+        "sample_rate": info.samplerate,
+        "channels": info.channels,
+        "peak_dbfs": round(20 * float(np.log10(max(peak_linear(clip), 1e-12))), 2),
+        "format": info.format,
+    }
+
+
 # --------------------------------------------------------------------------
 # 声道 / 采样率
 # --------------------------------------------------------------------------

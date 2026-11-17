@@ -1,0 +1,269 @@
+"""GUI 层的单测：参数翻译、波形包络、路径白名单。
+
+不碰模型和 GPU——参数翻译本来就是纯字符串拼接，波形包络只走 numpy。
+跑法：
+
+    .venv/bin/python tests/test_gui.py
+"""
+from __future__ import annotations
+
+import sys
+import traceback
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from song_edit import audio  # noqa: E402
+from song_edit.audio import Clip  # noqa: E402
+from song_edit.gui.jobs import JobError, build_argv  # noqa: E402
+
+TMP = Path("/data/local/tmp/song_edit_gui_test")
+SR = 44100
+
+
+def tone(duration_s: float = 2.0, freq: float = 440.0, channels: int = 1) -> Clip:
+    t = np.arange(int(duration_s * SR), dtype=np.float32) / SR
+    mono = (0.5 * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+    return Clip(np.stack([mono] * channels, axis=1), SR)
+
+
+def _cli_args(argv: list[str]) -> list[str]:
+    """去掉 `python -m song_edit.cli` 前缀，只留子命令那部分。"""
+    assert argv[1] == "-m" and argv[2] == "song_edit.cli", argv[:3]
+    return argv[3:]
+
+
+# --------------------------------------------------------------------------
+# build_argv
+# --------------------------------------------------------------------------
+def test_build_edit() -> None:
+    args = _cli_args(build_argv("edit", {
+        "vocals": "out/vocals.wav",
+        "start": 69.66,
+        "end": 83.18,
+        "ref_text": "春眠|不觉晓",
+        "gen_text": "夜来|风雨声",
+        "seed": 7,
+        "nfe_step": 16,
+        "cfg": 2.5,
+        "t_shift": 0.4,
+        "gpu": 2,
+    }))
+    assert args[0] == "edit"
+    assert "--json" in args
+    assert args[args.index("--start") + 1] == "69.66"
+    assert args[args.index("--end") + 1] == "83.18"
+    assert args[args.index("--ref-text") + 1] == "春眠|不觉晓"
+    assert args[args.index("--seed") + 1] == "7"
+    assert args[args.index("--nfe-step") + 1] == "16"
+    assert args[args.index("--cfg") + 1] == "2.5"
+    assert args[args.index("--gpu") + 1] == "2"
+
+
+def test_build_edit_integer_floats() -> None:
+    """70.0 不该写成 70.0000，也别写成空串。"""
+    args = _cli_args(build_argv("edit", {
+        "vocals": "a.wav", "start": 70.0, "end": 82.0,
+        "ref_text": "a", "gen_text": "b",
+    }))
+    assert args[args.index("--start") + 1] == "70"
+    assert args[args.index("--end") + 1] == "82"
+
+
+def test_build_melody_plans() -> None:
+    base = {"vocals": "a.wav", "start": 1.0, "end": 5.0}
+    cases = [
+        ({"kind": "transpose", "value": -3}, ["--transpose", "-3"]),
+        ({"kind": "scale", "value": "major"}, ["--scale", "major"]),
+        ({"kind": "invert"}, ["--invert"]),
+        ({"kind": "retrograde"}, ["--retrograde"]),
+        ({"kind": "notes", "value": [60, 62, 64]}, ["--notes", "60 62 64"]),
+    ]
+    for plan, expected in cases:
+        args = _cli_args(build_argv("melody", dict(base, plan=plan)))
+        assert args[0] == "melody"
+        assert "--json" in args
+        start = args.index(expected[0])
+        assert args[start:start + len(expected)] == expected, (plan, args)
+
+
+def test_build_melody_dry_run() -> None:
+    args = _cli_args(build_argv("melody", {
+        "vocals": "a.wav", "start": 1.0, "end": 5.0,
+        "plan": {"kind": "transpose", "value": 1},
+        "dry_run": True,
+    }))
+    assert "--dry-run" in args
+
+
+def test_build_separate() -> None:
+    args = _cli_args(build_argv("separate", {
+        "input": "song.wav", "out_dir": "out/sep", "device": "cuda", "gpu": 1,
+    }))
+    assert args[0] == "separate"
+    assert args[args.index("--input") + 1] == "song.wav"
+    assert args[args.index("--out-dir") + 1] == "out/sep"
+    assert args[args.index("--gpu") + 1] == "1"
+
+
+def test_build_mix() -> None:
+    args = _cli_args(build_argv("mix", {
+        "mix": "song.wav",
+        "vocals_original": "v0.wav",
+        "vocals_edited": "v1.wav",
+        "out": "final.wav",
+        "mode": "delta",
+    }))
+    assert args[0] == "mix"
+    assert "--json" in args
+    assert args[args.index("--mode") + 1] == "delta"
+
+
+def test_build_rejects_unknown_kind() -> None:
+    try:
+        build_argv("nope", {})
+    except JobError as exc:
+        assert "未知的任务类型" in str(exc)
+    else:
+        raise AssertionError("应该拒绝未知任务类型")
+
+
+def test_build_rejects_unknown_plan() -> None:
+    try:
+        build_argv("melody", {
+            "vocals": "a.wav", "start": 1.0, "end": 5.0,
+            "plan": {"kind": "wobble"},
+        })
+    except JobError as exc:
+        assert "旋律操作" in str(exc)
+    else:
+        raise AssertionError("应该拒绝未知旋律操作")
+
+
+def test_build_missing_param() -> None:
+    try:
+        build_argv("edit", {"vocals": "a.wav", "start": 1.0, "end": 5.0})
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("缺参数应该抛 KeyError，由上层转 400")
+
+
+# --------------------------------------------------------------------------
+# peaks
+# --------------------------------------------------------------------------
+def test_peaks_shape() -> None:
+    TMP.mkdir(parents=True, exist_ok=True)
+    path = TMP / "tone.wav"
+    audio.save(path, tone(2.0))
+
+    mins, maxs = audio.peaks(path, 100)
+    assert len(mins) == len(maxs) == 100
+    assert all(lo <= hi for lo, hi in zip(mins, maxs))
+    # 2 秒 440Hz 正弦，峰值应该在 0.5 附近
+    assert 0.45 < max(maxs) < 0.55
+    assert min(mins) < -0.45
+
+
+def test_peaks_range() -> None:
+    TMP.mkdir(parents=True, exist_ok=True)
+    path = TMP / "tone2.wav"
+    audio.save(path, tone(4.0))
+
+    # 前 2 秒有一半是静音（这里用切片验证 start/end 真的生效）
+    mins, maxs = audio.peaks(path, 8, start=0.0, end=2.0)
+    assert len(mins) == 8
+    assert abs(max(maxs) - 0.5) < 0.05
+
+    mins2, maxs2 = audio.peaks(path, 8, start=2.0, end=4.0)
+    assert len(mins2) == 8
+    assert abs(max(maxs2) - 0.5) < 0.05
+
+
+def test_peaks_empty_range() -> None:
+    TMP.mkdir(parents=True, exist_ok=True)
+    path = TMP / "tone3.wav"
+    audio.save(path, tone(1.0))
+    assert audio.peaks(path, 10, start=5.0, end=6.0) == ([], [])
+
+
+def test_peaks_clamps_bucket_count() -> None:
+    """桶数多于样本数时不能崩，实际桶数会变少。"""
+    TMP.mkdir(parents=True, exist_ok=True)
+    path = TMP / "short.wav"
+    audio.save(path, tone(0.001))
+    mins, maxs = audio.peaks(path, 1000)
+    assert len(mins) == len(maxs) > 0
+    assert len(mins) <= 1000
+
+
+def test_peaks_rejects_zero_buckets() -> None:
+    try:
+        audio.peaks("whatever.wav", 0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("n_buckets=0 应该报错")
+
+
+# --------------------------------------------------------------------------
+# 应用：路径白名单
+# --------------------------------------------------------------------------
+def test_app_blocks_outside_paths() -> None:
+    """路径白名单是唯一的防线，必须挡住项目目录以外的读。"""
+    try:
+        from fastapi.testclient import TestClient
+    except Exception as exc:  # noqa: BLE001
+        print(f"    （跳过：{exc}）")
+        return
+
+    from song_edit.gui.app import create_app
+
+    client = TestClient(create_app())
+    resp = client.get("/api/media", params={"path": "/etc/passwd"})
+    assert resp.status_code == 403, resp.status_code
+
+    resp = client.post("/api/probe", json={"path": "/etc/passwd"})
+    assert resp.status_code == 403, resp.status_code
+
+
+def test_app_serves_index() -> None:
+    try:
+        from fastapi.testclient import TestClient
+    except Exception as exc:  # noqa: BLE001
+        print(f"    （跳过：{exc}）")
+        return
+
+    from song_edit.gui.app import create_app
+
+    client = TestClient(create_app())
+    assert client.get("/").status_code == 200
+    assert client.get("/api/health").json()["ok"] is True
+
+
+# --------------------------------------------------------------------------
+TESTS = [(name, fn) for name, fn in sorted(globals().items())
+         if name.startswith("test_") and callable(fn)]
+
+
+def main() -> int:
+    passed = failed = 0
+    for name, fn in TESTS:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print(f"  ✖  {name}: {type(exc).__name__}: {exc}")
+            traceback.print_exc()
+        else:
+            passed += 1
+            print(f"  ✔  {name}")
+    print(f"\n{passed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

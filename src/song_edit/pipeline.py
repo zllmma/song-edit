@@ -11,6 +11,8 @@ import math
 
 import numpy as np
 import logging
+import os
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -32,6 +34,23 @@ log = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_OUT_ROOT = REPO / "outputs"
+
+PROGRESS_ENV = "SONG_EDIT_PROGRESS"
+
+
+def _progress(stage: str, pct: float, msg: str = "") -> None:
+    """结构化进度，写 stderr。
+
+    只有设置了 SONG_EDIT_PROGRESS 才输出，所以终端里手敲命令不会多出
+    机器格式的行；GUI 用子进程跑时把它设成 1，逐行解析即可。
+    格式是单行 JSON 加 @@progress 前缀，方便和多行日志区分。
+    """
+    if not os.environ.get(PROGRESS_ENV):
+        return
+    payload = {"stage": stage, "pct": round(float(pct), 4)}
+    if msg:
+        payload["msg"] = msg
+    print("@@progress " + json.dumps(payload, ensure_ascii=False), file=sys.stderr, flush=True)
 
 
 class EditError(RuntimeError):
@@ -108,6 +127,7 @@ def edit_vocals(
     t_all = time.time()
 
     # 1) 读入 + 校验区间
+    _progress("load", 0.02, "读入音频")
     t0 = time.time()
     base = audio.load(vocals_path, sr=DEFAULT_SR)
     timings["load"] = round(time.time() - t0, 3)
@@ -118,6 +138,7 @@ def edit_vocals(
     workdir.mkdir(parents=True, exist_ok=True)
 
     # 2) 切出要重唱的那一段（两端各 10ms 淡入淡出，避免切点爆音）
+    _progress("slice", 0.06, f"切出 {start:.2f}–{end:.2f}s")
     t0 = time.time()
     segment = audio.slice_clip(base, start, end)
     seg_path = workdir / "segment.wav"
@@ -125,7 +146,9 @@ def edit_vocals(
         audio.save(seg_path, segment)
     timings["slice"] = round(time.time() - t0, 3)
 
-    # 3) 生成
+    # 3) 生成。这一步占整个流程 90% 的时间，而且模型内部没有中间输出，
+    #    所以进度条会从 0.10 一直挂到 0.85，由界面自己按时间往上爬。
+    _progress("generate", 0.10, "YingMusic 合成中")
     t0 = time.time()
     request = SynthRequest(
         id="edit",
@@ -142,6 +165,7 @@ def edit_vocals(
     timings["generate"] = round(time.time() - t0, 3)
 
     # 4) 适配 + 拼接
+    _progress("splice", 0.85, "适配时长并拼接")
     t0 = time.time()
     if generated.channels != base.channels:
         generated = audio.to_channels(generated, base.channels)
@@ -170,6 +194,7 @@ def edit_vocals(
         raise EditError("内部错误：区间外样本被改动了")
 
     # 6) 落盘
+    _progress("save", 0.96, "写文件")
     if out_path is None:
         out_path = workdir / "edited_vocals.wav"
     out_path = Path(out_path)
@@ -217,6 +242,7 @@ def edit_vocals(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
 
+    _progress("done", 1.0, "完成")
     return EditResult(
         output=edited,
         manifest=manifest,
@@ -229,6 +255,33 @@ def edit_vocals(
 # ==========================================================================
 # 改旋律（SoulX-SVS）
 # ==========================================================================
+def _slot_rows(score, token_pitches: dict[int, int]) -> list[dict]:
+    """音符槽明细，给界面的钢琴卷帘用。
+
+    一个音节可能占多个槽（转音 / melisma），所以带上音节索引和文字，
+    界面才能把同一音节的几个槽连起来画、也才知道哪些槽是转音。
+    """
+    from .melody import slot_indices
+
+    tok_to_syl: dict[int, int] = {}
+    for si, syl in enumerate(score.syllables):
+        for tok in syl.token_indices:
+            tok_to_syl[tok] = si
+
+    rows = []
+    for k, tok in enumerate(slot_indices(score)):
+        si = tok_to_syl.get(tok)
+        rows.append({
+            "i": k,
+            "tok": tok,
+            "syl": si,
+            "text": score.syllables[si].text if si is not None else "",
+            "orig": score.token_pitches[tok],
+            "new": token_pitches.get(tok, score.token_pitches[tok]),
+        })
+    return rows
+
+
 @dataclass
 class MelodyEditResult:
     output: Clip | None
@@ -317,6 +370,7 @@ def edit_melody(
     timings: dict[str, float] = {}
     t_all = time.time()
 
+    _progress("load", 0.02, "读入音频")
     t0 = time.time()
     base = audio.load(vocals_path, sr=DEFAULT_SR)
     timings["load"] = round(time.time() - t0, 3)
@@ -326,6 +380,7 @@ def edit_melody(
     workdir.mkdir(parents=True, exist_ok=True)
 
     # 1) 切出要改的片段
+    _progress("slice", 0.05, f"切出 {start:.2f}–{end:.2f}s")
     t0 = time.time()
     segment = audio.slice_clip(base, start, end)
     seg_path = workdir / "segment.wav"
@@ -339,9 +394,12 @@ def edit_melody(
     t0 = time.time()
     if meta_path.is_file() and not force_reprocess:
         log.info("复用已有谱：%s", meta_path)
+        _progress("preprocess", 0.12, "复用已有谱面")
     else:
+        _progress("preprocess", 0.08, "提取谱面（ASR 对齐 + 音高）")
         soulx_svs.preprocess(seg_path, pre_dir, gpu=gpu)
     timings["preprocess"] = round(time.time() - t0, 3)
+    _progress("plan", 0.38, "计算新音高")
 
     score = load_score(meta_path)
     orig_pitches = [s.pitch for s in score.syllables]
@@ -385,11 +443,7 @@ def edit_melody(
                 {"i": i, "text": s.text, "orig": p, "new": n}
                 for i, (s, p, n) in enumerate(zip(score.syllables, orig_pitches, new_pitches))
             ],
-            "slots": [
-                {"i": k, "orig": score.token_pitches[tok],
-                 "new": token_pitches.get(tok, score.token_pitches[tok])}
-                for k, tok in enumerate(slot_indices(score))
-            ],
+            "slots": _slot_rows(score, token_pitches),
             "stats": stats,
             "warnings": warn,
             "timings_s": timings,
@@ -438,6 +492,7 @@ def edit_melody(
             }
 
     # 6) 合成
+    _progress("synthesize", 0.50, "SVS 合成中")
     t0 = time.time()
     gen = soulx_svs.synthesize(
         target_path, prompt_audio, prompt_meta, workdir / "svs",
@@ -446,6 +501,7 @@ def edit_melody(
     timings["synthesize"] = round(time.time() - t0, 3)
 
     # 7) 拼回
+    _progress("splice", 0.90, "适配时长并拼回")
     t0 = time.time()
     if gen.audio.channels != base.channels:
         gen_audio = audio.to_channels(gen.audio, base.channels)
@@ -469,6 +525,7 @@ def edit_melody(
     if out_path is None:
         out_path = workdir / "edited_vocals.wav"
     out_path = Path(out_path)
+    _progress("save", 0.96, "写文件")
     audio.save(out_path, edited)
 
     timings["total"] = round(time.time() - t_all, 3)
@@ -518,6 +575,7 @@ def edit_melody(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
 
+    _progress("done", 1.0, "完成")
     return MelodyEditResult(
         output=edited, manifest=manifest, output_path=out_path,
         workdir=workdir, warnings=warn,

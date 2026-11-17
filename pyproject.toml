@@ -16,6 +16,11 @@ dependencies = [
 dsp = ["librosa>=0.10", "pyloudnorm>=0.1"]
 # scripts/plot_f0.py 这类辅助工具用；主流程不依赖它
 plot = ["matplotlib>=3.8"]
+# `song-edit gui` 的本地 web 服务。前端是纯原生 JS，没有 npm 依赖，
+# 也不从 CDN 拉资源，内网机器断网可用。
+gui = ["fastapi>=0.115", "uvicorn>=0.30"]
+# 只给 tests/test_gui.py 的 HTTP 用例用；缺了那些用例会自动跳过
+dev = ["httpx2>=0.1"]
 
 [project.scripts]
 song-edit = "song_edit.cli:main"

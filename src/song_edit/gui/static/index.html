@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>song-edit</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+
+  <header>
+    <span class="logo">song-edit</span>
+    <input id="path" type="text" spellcheck="false" placeholder="音频路径，比如 outputs/audio/separated/vocals.wav">
+    <button id="btn-open">打开</button>
+    <button id="btn-browse">浏览</button>
+    <button id="btn-upload">上传</button>
+    <input id="file" type="file" accept="audio/*" hidden>
+    <button id="btn-sep" title="把整首歌拆成人声 + 伴奏">分离</button>
+    <select id="gpu" title="绑定物理 GPU"></select>
+    <span id="fmeta" style="color:var(--dim);font-size:11px;font-family:var(--mono)"></span>
+  </header>
+
+  <section class="wave">
+    <div class="canvas-wrap" id="wrap-overview">
+      <canvas id="overview"></canvas>
+      <canvas id="overview-overlay" class="overlay"></canvas>
+    </div>
+
+    <div class="transport">
+      <button id="btn-play" disabled>▶ 播放选区</button>
+      <button id="btn-play-all" disabled>整首</button>
+      <button id="btn-stop" disabled>■</button>
+      <span class="sep">|</span>
+      <span id="selinfo">未选区</span>
+      <span class="sep">|</span>
+      <span id="posinfo" style="font-family:var(--mono)">0.00 s</span>
+    </div>
+
+    <div class="detail-label">
+      <span>选区细节（拖动上方波形选择区间）</span>
+      <span id="detail-range"></span>
+    </div>
+    <div class="canvas-wrap" id="wrap-detail">
+      <canvas id="detail"></canvas>
+    </div>
+  </section>
+
+  <main>
+    <aside class="panel">
+      <div class="tabs">
+        <button data-tab="lyric" class="active">改词</button>
+        <button data-tab="melody">改旋律</button>
+      </div>
+
+      <!-- ============ 改词 ============ -->
+      <div id="tab-lyric">
+        <label class="field">原词 <span class="hint">这一段现在唱的是什么，每行一句</span></label>
+        <textarea id="ref-text" spellcheck="false" placeholder="春眠不觉晓&#10;处处闻啼鸟"></textarea>
+
+        <label class="field">新词 <span class="hint">句数必须和原词一致</span></label>
+        <textarea id="gen-text" spellcheck="false" placeholder="夜来风雨声&#10;花落知多少"></textarea>
+
+        <div class="check" id="lyric-check">—</div>
+
+        <details class="adv">
+          <summary>生成参数</summary>
+          <div class="adv-grid">
+            <div><label>seed</label><input id="p-seed" type="number" value="42"></div>
+            <div><label>nfe-step</label><input id="p-nfe" type="number" value="32"></div>
+            <div><label>cfg</label><input id="p-cfg" type="number" step="0.1" value="3.0"></div>
+            <div><label>t-shift</label><input id="p-tshift" type="number" step="0.1" value="0.5"></div>
+          </div>
+        </details>
+
+        <button id="btn-edit" class="primary" style="width:100%" disabled>生成（改词）</button>
+        <p class="hint-line" style="margin-top:10px">
+          走 YingMusic，保旋律换歌词。生成的片段会按原时长做轻微拉伸后拼回，
+          区间外逐样本不变。
+        </p>
+      </div>
+
+      <!-- ============ 改旋律 ============ -->
+      <div id="tab-melody" hidden>
+        <button id="btn-analyze" style="width:100%" disabled>① 分析这一段的谱</button>
+
+        <div id="melody-info"></div>
+
+        <div id="melody-editor" hidden>
+          <div class="mode-pills" id="mode-pills">
+            <button data-mode="notes" class="on">拖音符</button>
+            <button data-mode="transpose">移调</button>
+            <button data-mode="scale">音阶</button>
+            <button data-mode="invert">反转</button>
+            <button data-mode="retrograde">倒序</button>
+          </div>
+          <div id="mode-params"></div>
+
+          <div class="canvas-wrap" id="wrap-roll">
+            <canvas id="roll"></canvas>
+          </div>
+          <div class="detail-label" style="margin:0 0 8px">
+            <span id="roll-help">在柱子上竖直拖动改音高，双击还原</span>
+            <span id="roll-readout" style="font-family:var(--mono)"></span>
+          </div>
+
+          <button id="btn-melody" class="primary" style="width:100%">生成（改旋律）</button>
+        </div>
+
+        <p class="hint-line" style="margin-top:10px">
+          走 SoulX-SVS，保歌词换旋律。音符槽是「发声音节 + 转音延续」的粒度：
+          一根柱子一个槽，同一音节的多根柱子是转音。
+        </p>
+      </div>
+    </aside>
+
+    <section class="panel">
+      <div class="card">
+        <div class="job-head">
+          <span class="job-stage" id="job-stage">空闲</span>
+          <span id="job-elapsed" style="color:var(--dim);font-size:11px;font-family:var(--mono)"></span>
+          <button id="btn-cancel" class="danger" disabled>取消</button>
+        </div>
+        <div class="bar-track"><div class="bar-fill" id="bar"></div></div>
+        <pre class="log" id="log" placeholder="日志"></pre>
+      </div>
+
+      <div id="result-area">
+        <div class="card">
+          <h3>开始</h3>
+          <p class="hint-line">
+            填一个音频路径点「打开」，或在波形上拖出一段 2–15 秒的区间。
+          </p>
+          <p class="hint-line" style="margin-top:8px">
+            <code>outputs/audio/separated/vocals.wav</code> 是分离出来的人声轨，
+            <code>outputs/audio/separated/...</code> 下面应该已经有了。
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="browser" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <span id="br-cwd" style="font-family:var(--mono);font-size:11px"></span>
+      <button id="br-close">×</button>
+    </div>
+    <div id="br-list"></div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
