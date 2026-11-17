@@ -46,7 +46,7 @@ def main() -> int:
         total_f += fl
 
     # 前端那点纯逻辑用 node 跑；机器上没有 node 就跳过，不影响结论
-    js = HERE / "test_timeinput.js"
+    js = HERE / "test_frontend.js"
     node = shutil.which("node")
     if js.is_file() and node:
         print(f"\n{js.name}")

@@ -86,11 +86,15 @@ function fitCanvas(cv) {
   const dpr = window.devicePixelRatio || 1;
   const w = cv.clientWidth;
   const h = cv.clientHeight;
-  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+  const ctx = cv.getContext('2d');
+
+  // 面板还没展开时 clientWidth/Height 是 0。这时候千万别把 canvas 的 width/
+  // height 属性写成 0——元素尺寸会跟着属性塌掉，等面板显示出来也恢复不了。
+  if (w > 0 && h > 0 &&
+      (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr))) {
     cv.width = Math.round(w * dpr);
     cv.height = Math.round(h * dpr);
   }
-  const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   return { ctx, w, h };
 }
@@ -779,10 +783,12 @@ function bindResultButtons(root) {
 function onAnalyzed(m) {
   state.melody = m;
   state.slotPitches = m.slots.map((s) => s.orig);
-  setMode('notes');
   renderMelodyInfo(m);
+  // 顺序要紧：先把面板展开，canvas 才有尺寸，setMode 里的 drawRoll 才画得出东西
   $('melody-editor').hidden = false;
+  setMode('notes');
   updateButtons();
+  requestAnimationFrame(drawRoll);
 }
 
 function renderMelodyInfo(m) {

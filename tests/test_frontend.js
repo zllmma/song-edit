@@ -1,0 +1,167 @@
+/**
+ * 前端纯逻辑测试。
+ *
+ * app.js 没有构建步骤也没有模块系统，所以这里直接从源文件里把函数抠出来，
+ * 用假的 state / DOM / canvas 跑一遍。测的是真代码，不是抄一份逻辑对答案。
+ *
+ *     node tests/test_frontend.js
+ */
+const fs = require('fs');
+const path = require('path');
+
+const ROOT = path.resolve(__dirname, '..');
+const source = fs.readFileSync(path.join(ROOT, 'src/song_edit/gui/static/app.js'), 'utf8');
+
+function extract(pattern, what) {
+  const match = source.match(pattern);
+  if (!match) {
+    console.error(`在 app.js 里找不到 ${what}，可能被改名了`);
+    process.exit(1);
+  }
+  return match[0];
+}
+
+const results = [];
+function check(name, fn, expected) {
+  let got;
+  try {
+    got = fn();
+  } catch (err) {
+    got = `抛异常: ${err.message}`;
+  }
+  const ok = JSON.stringify(got) === JSON.stringify(expected);
+  results.push({ name, ok, got, expected });
+}
+
+// ==========================================================================
+// applyTimeInputs：起止时间输入框
+// ==========================================================================
+const applySrc = extract(/function applyTimeInputs\(\) \{[\s\S]*?\n\}/, 'applyTimeInputs');
+const DURATION = 244.968;
+const els = { 'sel-start': { value: '' }, 'sel-end': { value: '' } };
+const state = { duration: DURATION, sel: { start: 0, end: 0, active: false } };
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const noop = () => {};
+
+const apply = new Function(
+  'state', '$', 'clamp', 'drawOverlay', 'updateSelInfo', 'refreshDetail', 'invalidateMelody',
+  `${applySrc}\nreturn applyTimeInputs;`,
+)(state, (id) => els[id], clamp, noop, noop, noop, noop);
+
+function resetSel() {
+  state.sel = { start: 0, end: 0, active: false };
+  els['sel-start'].value = '';
+  els['sel-end'].value = '';
+}
+function setInputs(startValue, endValue) {
+  els['sel-start'].value = startValue;
+  els['sel-end'].value = endValue;
+}
+function currentSel() {
+  if (!state.sel.active) return 'inactive';
+  return `${state.sel.start.toFixed(2)}-${state.sel.end.toFixed(2)}`;
+}
+
+check('只填起点时补 5 秒终点', () => {
+  resetSel(); setInputs('69.66', ''); apply(); return currentSel();
+}, '69.66-74.66');
+
+check('接着填终点', () => {
+  setInputs('69.66', '83.18'); apply(); return currentSel();
+}, '69.66-83.18');
+
+check('只填终点时起点取 0', () => {
+  resetSel(); setInputs('', '100'); apply(); return currentSel();
+}, '0.00-100.00');
+
+check('超出文件时长夹到末尾', () => {
+  resetSel(); setInputs('200', '300'); apply(); return currentSel();
+}, '200.00-244.97');
+
+check('起止写反自动交换', () => {
+  resetSel(); setInputs('90', '83'); apply(); return currentSel();
+}, '83.00-90.00');
+
+check('完全重合就先不动', () => {
+  resetSel(); setInputs('10', '10'); apply(); return currentSel();
+}, 'inactive');
+
+check('负数起点夹到 0', () => {
+  resetSel(); setInputs('-5', '20'); apply(); return currentSel();
+}, '0.00-20.00');
+
+check('两个框都清空不动选区', () => {
+  resetSel(); setInputs('', ''); apply(); return currentSel();
+}, 'inactive');
+
+// ==========================================================================
+// fitCanvas：面板隐藏时不能把 canvas 属性写成 0
+// ==========================================================================
+const fitSrc = extract(/function fitCanvas\(cv\) \{[\s\S]*?\n\}/, 'fitCanvas');
+
+function makeCanvas(clientWidth, clientHeight) {
+  return {
+    width: 300,          // canvas 元素的出厂默认值
+    height: 150,
+    clientWidth,
+    clientHeight,
+    transformed: false,
+    getContext() {
+      const self = this;
+      return {
+        setTransform() { self.transformed = true; },
+      };
+    },
+  };
+}
+
+function runFit(cv, dpr) {
+  const fit = new Function('window', `return (${fitSrc});`)({ devicePixelRatio: dpr });
+  return fit(cv);
+}
+
+check('正常尺寸按 dpr 放大', () => {
+  const cv = makeCanvas(800, 210);
+  runFit(cv, 2);
+  return [cv.width, cv.height];
+}, [1600, 420]);
+
+check('dpr=1 时 1:1', () => {
+  const cv = makeCanvas(800, 210);
+  runFit(cv, 1);
+  return [cv.width, cv.height];
+}, [800, 210]);
+
+check('面板隐藏(0 尺寸)不写坏属性', () => {
+  const cv = makeCanvas(0, 0);
+  runFit(cv, 2);
+  return [cv.width, cv.height];
+}, [300, 150]);
+
+check('隐藏后展开能恢复尺寸', () => {
+  const cv = makeCanvas(800, 210);
+  runFit(cv, 1);
+  cv.clientWidth = 0; cv.clientHeight = 0;
+  runFit(cv, 1);
+  cv.clientWidth = 800; cv.clientHeight = 210;
+  runFit(cv, 1);
+  return [cv.width, cv.height];
+}, [800, 210]);
+
+check('属性被改坏时能纠正回来', () => {
+  const cv = makeCanvas(800, 210);
+  runFit(cv, 1);
+  cv.width = 12345;                    // 故意改坏，看它会不会被纠正
+  runFit(cv, 1);
+  return cv.width;
+}, 800);
+
+// ==========================================================================
+let failed = 0;
+for (const r of results) {
+  if (!r.ok) failed += 1;
+  const detail = r.ok ? '' : `：得到 ${JSON.stringify(r.got)}，期望 ${JSON.stringify(r.expected)}`;
+  console.log(`  ${r.ok ? '✔' : '✖'}  ${r.name}${detail}`);
+}
+
+process.exit(failed ? 1 : 0);
