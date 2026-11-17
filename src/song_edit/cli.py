@@ -128,7 +128,7 @@ def cmd_mix(args: argparse.Namespace) -> int:
 
 
 def _build_melody_plan(args: argparse.Namespace) -> MelodyPlan:
-    chosen = [k for k in ("transpose", "scale", "invert", "retrograde", "notes")
+    chosen = [k for k in ("transpose", "invert", "retrograde", "notes")
               if getattr(args, k) not in (None, False)]
     if getattr(args, "notes_file", None):
         chosen.append("notes")
@@ -138,7 +138,7 @@ def _build_melody_plan(args: argparse.Namespace) -> MelodyPlan:
         if getattr(args, "dry_run", False):
             return MelodyPlan.identity()
         raise MelodyError(
-            "必须指定一个旋律操作：--transpose / --scale / --invert / "
+            "必须指定一个旋律操作：--transpose / --invert / "
             "--retrograde / --notes（只分析谱面就加 --dry-run）"
         )
     if len(chosen) > 1:
@@ -147,8 +147,6 @@ def _build_melody_plan(args: argparse.Namespace) -> MelodyPlan:
     kind = chosen[0]
     if kind == "transpose":
         return MelodyPlan.transpose(args.transpose)
-    if kind == "scale":
-        return MelodyPlan.scale(args.scale)
     if kind == "invert":
         return MelodyPlan.invert()
     if kind == "retrograde":
@@ -407,7 +405,6 @@ def build_parser() -> argparse.ArgumentParser:
             "  song-edit melody --vocals vocals.wav --start 69.66 --end 83.18 --transpose 5\n"
             "  song-edit melody ... --invert             # 轮廓反转\n"
             "  song-edit melody ... --retrograde         # 音高序列倒序\n"
-            "  song-edit melody ... --scale minor        # 映射到小调\n"
             "  song-edit melody ... --dry-run            # 先看有多少个音符槽\n"
             "  song-edit melody ... --notes \"58 60 62 65 ...\"\n\n"
             "说明：\n"
@@ -426,8 +423,6 @@ def build_parser() -> argparse.ArgumentParser:
     # 「漏了操作」和「只想分析」两种情况。
     g = p.add_mutually_exclusive_group()
     g.add_argument("--transpose", type=int, metavar="N", help="整体移调 N 个半音（负数向下）")
-    g.add_argument("--scale", choices=["major", "minor", "pentatonic", "chromatic"],
-                   help="把每个音映射到指定音阶内")
     g.add_argument("--invert", action="store_true", help="轮廓反转（以中位音高为轴）")
     g.add_argument("--retrograde", action="store_true",
                    help="音高序列倒序，节奏与时长原位不动")

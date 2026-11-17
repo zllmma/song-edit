@@ -88,8 +88,6 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
                 raise JobError("melody 任务要么给旋律操作，要么带 dry_run 只分析")
         elif op == "transpose":
             argv += ["--transpose", str(int(plan["value"]))]
-        elif op == "scale":
-            argv += ["--scale", str(plan["value"])]
         elif op == "invert":
             argv += ["--invert"]
         elif op == "retrograde":

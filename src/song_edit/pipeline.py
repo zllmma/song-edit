@@ -346,7 +346,7 @@ def edit_melody(
     """把 [start, end) 的旋律换成 plan 描述的样子，歌词不动。
 
     Args:
-        plan: MelodyPlan（transpose / scale / invert / retrograde / notes）
+        plan: MelodyPlan（transpose / invert / retrograde / notes）
         prompt_wav: 音色参考。默认用被编辑的片段自己——实验表明不会复制内容，
                     而且音色天然连续；需要换音色时再指定。
         dry_run: 只算不合成，返回音高变化表。

@@ -146,19 +146,6 @@ def test_jump_warnings() -> None:
     assert warns and "可能唱不到位" in warns[0]
 
 
-def test_scale_maps_into_scale() -> None:
-    from song_edit.melody import SCALES
-
-    s = score()
-    for name, pcs in SCALES.items():
-        if name == "chromatic":
-            continue
-        new = apply_plan(MelodyPlan.scale(name), s)
-        for p in new.values():
-            if p:
-                assert p % 12 in pcs, (name, p)
-
-
 def test_plan_requires_nonzero_transpose() -> None:
     try:
         MelodyPlan.transpose(0)

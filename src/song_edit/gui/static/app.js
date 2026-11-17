@@ -973,15 +973,6 @@ function setMode(mode) {
       <span id="tv" style="color:var(--dim);font-size:11px"></span>
     </div>`;
     $('p-transpose').addEventListener('input', refreshModePreview);
-  } else if (mode === 'scale') {
-    box.innerHTML = `<div class="row" style="margin:8px 0">
-      <select id="p-scale">
-        <option value="major">major 大调</option>
-        <option value="minor">minor 小调</option>
-        <option value="pentatonic">pentatonic 五声</option>
-        <option value="chromatic">chromatic 十二音</option>
-      </select>
-    </div>`;
   } else if (mode === 'invert' || mode === 'retrograde') {
     box.innerHTML = `<p class="hint-line" style="margin:8px 0">由模型端计算，点生成后才知道每条柱子的去向。</p>`;
   }
@@ -1213,8 +1204,6 @@ function submitMelody() {
       return;
     }
     plan = { kind: 'transpose', value: n };
-  } else if (state.mode === 'scale') {
-    plan = { kind: 'scale', value: $('p-scale').value };
   } else {
     plan = { kind: state.mode };
   }

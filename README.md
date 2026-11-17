@@ -98,7 +98,6 @@ song-edit mix \
 song-edit melody --vocals 歌人声.wav --start 69.66 --end 83.18 --transpose 5
 song-edit melody ... --invert          # 轮廓反转
 song-edit melody ... --retrograde      # 音高序列倒序（节奏不动）
-song-edit melody ... --scale minor     # 映射到小调
 song-edit melody ... --notes "58 60 62 65 ..."    # 逐音符指定
 song-edit melody ... --notes-file notes.txt        # 从文件读
 song-edit melody ... --dry-run                     # 只算不合成，打印音高规划
@@ -139,7 +138,7 @@ ssh -L 8770:127.0.0.1:8770 user@server   # 在本地机器上执行
   「起」「止」两个框里输入秒数，和波形双向同步。超 2–15 秒标红并提示差多少
 - **改词**：原词 / 新词按行输入，句数不一致立刻提示；生成后原句 / 新句并排试听
 - **改旋律**：先「分析」抽出谱面（25 音节 / 29 音符槽），再在钢琴卷帘上竖直拖音符，
-  或者用移调 / 音阶 / 反转 / 倒序；拖完点生成才真正调用模型
+  或者用移调 / 反转 / 倒序；拖完点生成才真正调用模型
 - **混音**：填原始混音路径，一键 delta 混回，出成品并能直接在波形里打开
 - **版本**：每次生成的结果都保留路径，可以随时回去听
 
@@ -186,7 +185,7 @@ song-edit/
 │   ├── audio.py        切片 / 去静音 / 拉伸 / 拼接 / 响度 / 防削波
 │   ├── validate.py     区间校验（2–15s）
 │   ├── score.py        SoulX 谱（metadata）读写 + 音节分组
-│   ├── melody.py       旋律变换（transpose/scale/invert/retrograde/notes）
+│   ├── melody.py       旋律变换（transpose/invert/retrograde/notes）
 │   ├── yingmusic.py    改词后端（子进程）
 │   ├── separate.py     分离后端（子进程）
 │   ├── mix.py          差分混音

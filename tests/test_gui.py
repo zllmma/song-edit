@@ -77,7 +77,6 @@ def test_build_melody_plans() -> None:
     base = {"vocals": "a.wav", "start": 1.0, "end": 5.0}
     cases = [
         ({"kind": "transpose", "value": -3}, ["--transpose", "-3"]),
-        ({"kind": "scale", "value": "major"}, ["--scale", "major"]),
         ({"kind": "invert"}, ["--invert"]),
         ({"kind": "retrograde"}, ["--retrograde"]),
         ({"kind": "notes", "value": [60, 62, 64]}, ["--notes", "60 62 64"]),
@@ -105,7 +104,7 @@ def test_build_melody_analysis_only() -> None:
         "vocals": "a.wav", "start": 1.0, "end": 5.0, "dry_run": True,
     }))
     assert "--dry-run" in args
-    for flag in ("--transpose", "--scale", "--invert", "--retrograde", "--notes"):
+    for flag in ("--transpose", "--invert", "--retrograde", "--notes"):
         assert flag not in args, f"只分析时不该带 {flag}"
 
 
