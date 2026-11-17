@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .. import audio
+from .. import audio, curve
 from .jobs import REPO, JobError, JobManager
 
 AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif"})
@@ -50,6 +50,10 @@ class PeaksIn(BaseModel):
 class JobIn(BaseModel):
     kind: str
     params: dict[str, Any]
+
+
+class CurveIn(BaseModel):
+    output: str
 
 
 def _collapse_roots(roots: list[str | Path]) -> list[Path]:
@@ -323,6 +327,19 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
     # ----------------------------------------------------------------------
     # 任务
     # ----------------------------------------------------------------------
+    @app.post("/api/melody/curve")
+    def melody_curve(body: CurveIn) -> dict[str, Any]:
+        """拿一条改旋律结果，返回原曲 / 期望 / 实际三条旋律曲线。
+
+        工作区就是产物所在的目录（edit_melody 默认把 edited_vocals.wav
+        写在工作区根上），里面 pre/、target.json、svs/ 都是现成的。
+        """
+        p = resolve(body.output)
+        try:
+            return curve.melody_curves(p.parent)
+        except curve.CurveError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.post("/api/jobs")
     def create_job(body: JobIn) -> dict[str, Any]:
         try:

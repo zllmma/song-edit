@@ -757,6 +757,14 @@ function showMelodyResult(m) {
       <button class="primary" data-play="${esc(out)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 新句</button>
       <button data-play="${esc(out)}" data-a="0" data-b="${m.output.duration_s}">▶ 整轨</button>
       <button data-download="${esc(out)}">⤓ 下载</button>
+      <button id="btn-curve">📈 旋律曲线</button>
+    </div>
+    <div id="curve-box" hidden style="margin-top:12px">
+      <div class="canvas-wrap" id="wrap-curve" style="height:200px">
+        <canvas id="curve-canvas"></canvas>
+      </div>
+      <div id="curve-legend" class="row" style="gap:16px;margin-top:6px;font-size:11px"></div>
+      <div id="curve-stats" class="hint-line" style="margin-top:4px"></div>
     </div>
     <p class="hint-line" style="margin-top:10px">
       已自动切到这条结果，可以接着在上面选区间继续编辑；点顶部「← 返回」回到上一步。
@@ -873,6 +881,142 @@ function guessMixPath() {
   return state.sourceMix || '';
 }
 
+/* ------------------------------------------------------------------ */
+/* 旋律曲线                                                            */
+/* ------------------------------------------------------------------ */
+async function requestCurve(root, outputPath) {
+  const box = root.querySelector('#curve-box');
+  const btn = root.querySelector('#btn-curve');
+  if (!box || !btn) return;
+
+  box.hidden = false;
+  btn.disabled = true;
+  btn.textContent = '计算中…';
+  try {
+    const data = await api('/api/melody/curve', {
+      method: 'POST',
+      body: JSON.stringify({ output: outputPath }),
+    });
+    state.lastCurve = data;
+    drawCurve(root, data);
+  } catch (err) {
+    toast(err.message, 'err');
+    box.hidden = true;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '📈 旋律曲线';
+  }
+}
+
+function drawCurve(root, data) {
+  const cv = root.querySelector('#curve-canvas');
+  if (!cv) return;
+  const { ctx, w, h } = fitCanvas(cv);
+  ctx.clearRect(0, 0, w, h);
+
+  const padL = 34;
+  const padR = 10;
+  const padT = 10;
+  const padB = 22;
+  const iw = w - padL - padR;
+  const ih = h - padT - padB;
+  if (iw <= 0 || ih <= 0) return;
+
+  const total = data.duration || 1;
+  const all = [];
+  ['orig', 'target', 'actual'].forEach((key) => {
+    data[key].midi.forEach((m) => { if (m != null) all.push(m); });
+  });
+  if (!all.length) return;
+
+  const lo = Math.floor(Math.min(...all)) - 2;
+  const hi = Math.ceil(Math.max(...all)) + 2;
+  const span = Math.max(6, hi - lo + 1);
+  const xOf = (t) => padL + (t / total) * iw;
+  const yOf = (m) => padT + ih * (1 - (m - lo) / span);
+
+  // 半音网格，C 标八度
+  ctx.font = '9px ui-monospace, monospace';
+  for (let p = lo; p <= hi; p++) {
+    const y = yOf(p);
+    const isC = ((p % 12) + 12) % 12 === 0;
+    ctx.strokeStyle = isC ? '#2c3442' : '#1b2027';
+    ctx.beginPath();
+    ctx.moveTo(padL, y + 0.5);
+    ctx.lineTo(w - padR, y + 0.5);
+    ctx.stroke();
+    if (isC) {
+      ctx.fillStyle = '#4c5666';
+      ctx.fillText('C' + (Math.floor(p / 12) - 1), 2, y + 3);
+    }
+  }
+
+  // 音符级的两条画成阶梯：一根横线 = 这个音持续多久
+  const stepLine = (series, color, width, alpha) => {
+    const edges = series.t.concat([series.total]);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    let pen = false;
+    series.midi.forEach((m, i) => {
+      if (m == null) { pen = false; return; }
+      const x0 = xOf(edges[i]);
+      const x1 = xOf(edges[i + 1] != null ? edges[i + 1] : total);
+      const y = yOf(m);
+      if (!pen) { ctx.moveTo(x0, y); pen = true; }
+      else ctx.lineTo(x0, y);
+      ctx.lineTo(x1, y);
+    });
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  };
+
+  stepLine(data.orig, '#7d8ba0', 1.2, 0.8);
+  stepLine(data.target, '#ffb454', 1.6, 0.95);
+
+  // 实际是逐帧的，画折线
+  ctx.strokeStyle = '#5aa2ff';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  let pen = false;
+  data.actual.t.forEach((t, i) => {
+    const m = data.actual.midi[i];
+    if (m == null) { pen = false; return; }
+    const x = xOf(t);
+    const y = yOf(m);
+    if (!pen) { ctx.moveTo(x, y); pen = true; }
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // 横轴刻度
+  ctx.fillStyle = '#55606f';
+  ctx.font = '9px ui-monospace, monospace';
+  const stepSec = Math.max(1, Math.round(total / 6));
+  for (let sec = 0; sec <= total; sec += stepSec) {
+    ctx.fillText(sec.toFixed(0) + 's', xOf(sec) - 5, h - 7);
+  }
+
+  const legend = root.querySelector('#curve-legend');
+  if (legend) {
+    legend.innerHTML = [
+      '<span style="color:#7d8ba0">━ 原曲</span>',
+      '<span style="color:#ffb454">━ 期望</span>',
+      '<span style="color:#5aa2ff">━ 实际</span>',
+    ].join('');
+  }
+
+  const stats = root.querySelector('#curve-stats');
+  if (stats && data.stats && data.stats.n_notes) {
+    const st = data.stats;
+    stats.textContent =
+      `跟随度：${st.n_notes} 个音，平均偏差 ${st.mean_abs} 半音，最大 ${st.max_abs}；` +
+      `${Math.round(st.within_half * 100)}% 落在 ±0.5 内，` +
+      `${Math.round(st.within_one * 100)}% 落在 ±1 内`;
+  }
+}
+
 function bindResultButtons(root) {
   root.querySelectorAll('[data-play]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -936,6 +1080,12 @@ function bindResultButtons(root) {
         if (dir) outInput.value = `${dir}/${name}`;
       });
     });
+  }
+
+  const curveBtn = root.querySelector('#btn-curve');
+  if (curveBtn) {
+    const dl = curveBtn.closest('.card').querySelector('[data-download]');
+    if (dl) curveBtn.addEventListener('click', () => requestCurve(root, dl.dataset.download));
   }
 
   const mixBtn = root.querySelector('#btn-mix');
@@ -1546,6 +1696,7 @@ function bindAll() {
     if (state.peaks.min.length) drawWave($('overview'), state.peaks.min, state.peaks.max);
     drawOverlay();
     drawRoll();
+    if (state.lastCurve) drawCurve($('result-area'), state.lastCurve);
   });
 
   // 空格键播放/暂停
