@@ -95,6 +95,17 @@ check('两个框都清空不动选区', () => {
 }, 'inactive');
 
 // ==========================================================================
+// dirOf：浏览弹窗的起始目录
+// ==========================================================================
+const dirSrc = extract(/function dirOf\(path\) \{[\s\S]*?\n\}/, 'dirOf');
+const dirOf = new Function(`${dirSrc}\nreturn dirOf;`)();
+
+check('dirOf 取目录', () => dirOf('outputs/audio/final_mix.wav'), 'outputs/audio');
+check('dirOf 没有斜杠时返回空', () => dirOf('song.wav'), '');
+check('dirOf 空串返回空', () => dirOf(''), '');
+check('dirOf 尾部斜杠', () => dirOf('outputs/audio/'), 'outputs/audio');
+
+// ==========================================================================
 // fitCanvas：面板隐藏时不能把 canvas 属性写成 0
 // ==========================================================================
 const fitSrc = extract(/function fitCanvas\(cv\) \{[\s\S]*?\n\}/, 'fitCanvas');

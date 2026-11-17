@@ -28,6 +28,8 @@ const state = {
   last: null,         // { kind, result }
   tab: 'lyric',
   pct: { shown: 0, target: 0 },
+  sourceMix: null,     // 从「打开整首歌 → 分离」走过来时记住原曲，混音默认填它
+  separatedDir: null,  // 那次分离的产出目录，用来判断当前文件还是不是同一路
 };
 
 const audio = new Audio();
@@ -390,6 +392,12 @@ async function openFile(path) {
       drawOverlay();
       refreshDetail();
     }
+    // 换到别处去了：之前记住的原曲不再适用，别让它继续当混音源
+    if (state.separatedDir && !data.path.startsWith(state.separatedDir + '/')) {
+      state.separatedDir = null;
+      state.sourceMix = null;
+    }
+
     updateSelInfo();
     syncInputs();
     updateButtons();
@@ -639,7 +647,7 @@ function showEditResult(m) {
       <button class="primary" data-play="${esc(out)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 新句</button>
       <button data-play="${esc(out)}" data-a="0" data-b="${m.output.duration_s}">▶ 整轨</button>
     </div>
-    ${mixBlock(out)}
+    ${mixBlock()}
   `);
   area.appendChild(el);
   bindResultButtons(el);
@@ -666,7 +674,7 @@ function showMelodyResult(m) {
       <button class="primary" data-play="${esc(out)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 新句</button>
       <button data-play="${esc(out)}" data-a="0" data-b="${m.output.duration_s}">▶ 整轨</button>
     </div>
-    ${mixBlock(out)}
+    ${mixBlock()}
   `);
   area.appendChild(el);
   bindResultButtons(el);
@@ -712,18 +720,28 @@ function showMixResult(r) {
   bindResultButtons(el);
 }
 
-function mixBlock(editedVocals) {
+const PATH_INPUT_STYLE =
+  'flex:1;min-width:0;height:28px;padding:0 8px;background:var(--bg);' +
+  'border:1px solid var(--line);border-radius:4px;color:var(--text);' +
+  'font-family:var(--mono);font-size:12px';
+
+function mixBlock() {
   const mixDefault = guessMixPath();
   return `
     <details class="adv" style="margin-top:14px">
       <summary>混回原曲</summary>
       <label class="field">原始混音（整首歌）</label>
-      <input id="mix-src" type="text" spellcheck="false" value="${esc(mixDefault)}"
-             placeholder="比如 example/song.wav"
-             style="width:100%;height:28px;padding:0 8px;background:var(--bg);border:1px solid var(--line);border-radius:4px;color:var(--text);font-family:var(--mono);font-size:12px">
+      <div class="row" style="gap:6px;flex-wrap:nowrap">
+        <input id="mix-src" type="text" spellcheck="false" value="${esc(mixDefault)}"
+               placeholder="比如 example/audio.wav" style="${PATH_INPUT_STYLE}">
+        <button type="button" id="mix-src-browse">浏览</button>
+      </div>
       <label class="field">输出路径</label>
-      <input id="mix-out" type="text" spellcheck="false" value="outputs/audio/final_mix.wav"
-             style="width:100%;height:28px;padding:0 8px;background:var(--bg);border:1px solid var(--line);border-radius:4px;color:var(--text);font-family:var(--mono);font-size:12px">
+      <div class="row" style="gap:6px;flex-wrap:nowrap">
+        <input id="mix-out" type="text" spellcheck="false" value="outputs/audio/final_mix.wav"
+               style="${PATH_INPUT_STYLE}">
+        <button type="button" id="mix-out-browse">浏览</button>
+      </div>
       <p class="hint-line" style="margin:8px 0">delta 模式只会把这段的人声变化量加到原曲上，区间外不动。</p>
       <button class="primary" id="btn-mix" style="width:100%">混音</button>
     </details>
@@ -731,8 +749,8 @@ function mixBlock(editedVocals) {
 }
 
 function guessMixPath() {
-  // 原始混音的位置没法从人声轨反推，留空让用户填；点「浏览」也能选
-  return '';
+  // 从「打开整首歌 → 分离」走过来的话，原曲路径还留着；否则让用户浏览
+  return state.sourceMix || '';
 }
 
 function bindResultButtons(root) {
@@ -749,6 +767,28 @@ function bindResultButtons(root) {
   root.querySelectorAll('[data-open]').forEach((btn) => {
     btn.addEventListener('click', () => openFile(btn.dataset.open));
   });
+
+  // 原始混音路径：直接从服务器上挑
+  const mixInput = root.querySelector('#mix-src');
+  const mixBrowse = root.querySelector('#mix-src-browse');
+  if (mixBrowse && mixInput) {
+    mixBrowse.addEventListener('click', () => {
+      openBrowser(dirOf(mixInput.value), (picked) => { mixInput.value = picked; });
+    });
+  }
+
+  // 输出路径：浏览只能选文件，所以取它所在的目录，文件名保持不变
+  const outInput = root.querySelector('#mix-out');
+  const outBrowse = root.querySelector('#mix-out-browse');
+  if (outBrowse && outInput) {
+    outBrowse.addEventListener('click', () => {
+      openBrowser(dirOf(outInput.value), (picked) => {
+        const name = outInput.value.split('/').pop() || 'final_mix.wav';
+        const dir = dirOf(picked);
+        if (dir) outInput.value = `${dir}/${name}`;
+      });
+    });
+  }
 
   const mixBtn = root.querySelector('#btn-mix');
   if (mixBtn) {
@@ -1098,6 +1138,23 @@ function updateLyricCheck() {
 /* ------------------------------------------------------------------ */
 /* 浏览弹窗                                                            */
 /* ------------------------------------------------------------------ */
+/** 取路径的目录部分（服务器是 Linux，直接按 / 切）。 */
+function dirOf(path) {
+  if (!path) return '';
+  const parts = String(path).split('/');
+  parts.pop();
+  return parts.join('/');
+}
+
+let browsePick = null;
+
+/** 打开文件浏览器。onPick 为空时就是「打开这个文件」。 */
+function openBrowser(startPath, onPick = null) {
+  browsePick = onPick;
+  $('browser').hidden = false;
+  browseTo(startPath || '');
+}
+
 async function browseTo(path) {
   try {
     const data = await api('/api/browse' + (path ? '?path=' + encodeURIComponent(path) : ''));
@@ -1119,11 +1176,15 @@ async function browseTo(path) {
       const size = entry.dir ? '' : `${(entry.size / 1024 / 1024).toFixed(1)} MB`;
       row.innerHTML = `<span class="n">${esc(entry.name)}</span><span class="s">${size}</span>`;
       row.addEventListener('click', () => {
-        if (entry.dir) browseTo(entry.path);
-        else {
-          $('browser').hidden = true;
-          openFile(entry.path);
+        if (entry.dir) {
+          browseTo(entry.path);
+          return;
         }
+        $('browser').hidden = true;
+        const pick = browsePick;
+        browsePick = null;
+        if (pick) pick(entry.path);
+        else openFile(entry.path);
       });
       list.appendChild(row);
     }
@@ -1160,13 +1221,16 @@ function bindAll() {
   $('path').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') openFile($('path').value.trim());
   });
-  $('btn-browse').addEventListener('click', () => {
-    $('browser').hidden = false;
-    browseTo(state.path ? state.path.split('/').slice(0, -1).join('/') : '');
+  $('btn-browse').addEventListener('click', () => openBrowser(dirOf(state.path || '')));
+  $('br-close').addEventListener('click', () => {
+    $('browser').hidden = true;
+    browsePick = null;
   });
-  $('br-close').addEventListener('click', () => { $('browser').hidden = true; });
   $('browser').addEventListener('click', (e) => {
-    if (e.target.id === 'browser') $('browser').hidden = true;
+    if (e.target.id === 'browser') {
+      $('browser').hidden = true;
+      browsePick = null;
+    }
   });
 
   $('btn-upload').addEventListener('click', () => $('file').click());
@@ -1207,6 +1271,8 @@ function bindAll() {
     if (!window.confirm(
       `把 ${state.path}\n拆成人声 + 伴奏，输出到 ${outDir}\n（该目录已存在会被覆盖）`,
     )) return;
+    state.sourceMix = state.path;   // 混音时默认填它
+    state.separatedDir = outDir;
     submitJob('separate', { input: state.path, out_dir: outDir, gpu: gpuValue() });
   });
 
