@@ -14,6 +14,8 @@ dependencies = [
 [project.optional-dependencies]
 # 时长拉伸与 LUFS 匹配的质量更好，但不是硬依赖（audio.py 里有降级路径）
 dsp = ["librosa>=0.10", "pyloudnorm>=0.1"]
+# scripts/plot_f0.py 这类辅助工具用；主流程不依赖它
+plot = ["matplotlib>=3.8"]
 
 [project.scripts]
 song-edit = "song_edit.cli:main"

@@ -22,6 +22,18 @@ Python 版本诉求也不同（torch 2.2 时代的老包在 3.12 上基本没有
 | `seedvc` | `libs/seed-vc` | 3.10 | **2.4.0** | 4.46.3 | 剔除 3 行 nightly 源 |
 | `asr` | `libs/FireRedASR2S` | **3.11** | **2.10.0** | **5.1.0** | pyproject 与 requirements 矛盾，取 pyproject；补 2 个漏声明包 |
 
+## 能力 → 环境 → 上游库
+
+| 能力 | 环境 | 上游 | 入口 |
+|---|---|---|---|
+| 改词（保旋律） | `yingmusic` | `libs/YingMusic-Singer-Plus` | `src/song_edit/yingmusic.py` |
+| 改旋律（保歌词） | `soulx` | `libs/SoulX-Singer`（SVS） | `src/song_edit/backends/soulx_svs.py` |
+| 人声/伴奏分离 | `yingmusic` | `libs/YingMusic-Singer-Plus`（MelBandRoformer） | `src/song_edit/separate.py` |
+| 对齐 / 识别（待接） | `asr` | `libs/FireRedASR2S` | — |
+| 音乐生成（待接） | `yue`（未装） | `libs/YuE` | — |
+| 音色转换（待接） | `seedvc`（未装） | `libs/seed-vc` | — |
+
+
 ## 模型权重放哪
 
 **在仓库根的 `pretrained/`（43G，10 个目录，已全部就位）**，由根目录 `models.lock.json`

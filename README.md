@@ -1,1 +1,193 @@
-- Edit the song
+# song-edit
+
+用多个开源歌声模型编辑一首歌：**拆轨 → 改词 / 改旋律 → 混回原曲**。
+
+- 改**歌词**（保旋律）→ YingMusic-Singer-Plus
+- 改**旋律**（保歌词）→ SoulX-Singer（SVS，谱驱动）
+- 拆**人声 / 伴奏** → MelBandRoformer
+- 混**回成品** → 差分混音（区间外逐样本不变）
+
+主包保持 **torch-free**：所有模型推理都在 `envs/<env>` 的子进程里跑，
+通过文件交换数据。原因见下方「设计取舍」。
+
+---
+
+## 能力矩阵
+
+| 操作 | 后端 | 输入 | 输出 |
+|---|---|---|---|
+| 改词 | YingMusic | 人声片段 + 原词 + 新词 | 改词后人声 |
+| 改旋律 | SoulX-SVS | 人声片段 + 旋律计划 | 改旋律后人声 |
+| 分离 | MelBandRoformer | 混音 | vocals.wav / accompaniment.wav |
+| 混音 | 纯 DSP | 原曲 + 原始人声 + 编辑后人声 | 成品 |
+
+---
+
+## 环境准备
+
+### 1. 主环境（torch-free）
+
+```bash
+uv sync --extra dsp          # numpy / soundfile / librosa / pyloudnorm
+uv sync --extra plot         # 可选：scripts/plot_f0.py 用
+```
+
+### 2. 模型专用环境（每个上游库一个）
+
+```bash
+envs/install.sh yingmusic    # 改词 + 分离（torch 2.6 + cu124）
+envs/install.sh soulx        # 改旋律（torch 2.2 + cu121）
+envs/verify.sh               # 验收：版本 / CUDA / smoke imports
+```
+
+### 3. 权重
+
+权重放在仓库根的 `pretrained/`（约 42G，已被 `.gitignore` 排除）：
+
+```bash
+scripts/models.py status     # 哪些模型就位、多大、软链是否正常
+scripts/models.py plan       # 缺什么就输出 sudo + hf download 命令
+scripts/models.py link       # 建立上游期望的相对路径软链
+```
+
+### 4. 上游源码
+
+`libs/` 下是 5 个 git clone，按 commit 钉版本：
+
+```bash
+scripts/libs.py status       # 各库 commit 是否与锁一致
+scripts/libs.py sync         # 按锁还原（默认只打印命令）
+```
+
+---
+
+## 快速开始
+
+```bash
+# 0) 检查环境
+song-edit check
+
+# 1) 分离
+song-edit separate --input 歌.wav --out-dir outputs/song --gpu 2
+
+# 2) 改词（保留原旋律，区间 2–15s）
+song-edit edit \
+  --vocals outputs/song/vocals.wav \
+  --start 69.66 --end 83.18 \
+  --ref-text "我愿变成童话里 你爱的那个天使|张开双手 变成翅膀守护你" \
+  --gen-text "我愿变成神话里 你爱的那个精灵|张开双手 变成翅膀陪伴你" \
+  --gpu 2 --out outputs/song/vocals_edited.wav
+
+# 3) 混回原曲
+song-edit mix \
+  --mix 歌.wav \
+  --vocals-original outputs/song/vocals.wav \
+  --vocals-edited   outputs/song/vocals_edited.wav \
+  --accompaniment   outputs/song/accompaniment.wav \
+  --out outputs/song/final.wav
+```
+
+改旋律：
+
+```bash
+song-edit melody --vocals 歌人声.wav --start 69.66 --end 83.18 --transpose 5
+song-edit melody ... --invert          # 轮廓反转
+song-edit melody ... --retrograde      # 音高序列倒序（节奏不动）
+song-edit melody ... --scale minor     # 映射到小调
+song-edit melody ... --notes "58 60 62 65 ..."    # 逐音符指定
+song-edit melody ... --notes-file notes.txt        # 从文件读
+song-edit melody ... --dry-run                     # 只算不合成，打印音高规划
+```
+
+---
+
+## 命令参考
+
+| 命令 | 作用 |
+|---|---|
+| `check` | 检查改词 / 改旋律 / 分离三块的环境与权重 |
+| `interval` | 只校验区间时长（2–15s） |
+| `separate` | 混音 → 人声 + 伴奏 |
+| `edit` | 改词（YingMusic） |
+| `melody` | 改旋律（SoulX-SVS） |
+| `mix` | 差分混音回原曲 |
+
+辅助脚本（不属于主流程）：
+
+| 脚本 | 作用 |
+|---|---|
+| `scripts/models.py` | 权重清单：status / plan / link / doctor / download |
+| `scripts/libs.py` | 上游源码库版本锁：status / sync |
+| `scripts/plot_f0.py` | 把若干音频的 F0 曲线画在一起（需要 `--extra plot`） |
+
+---
+
+## 目录结构
+
+```
+song-edit/
+├── src/song_edit/
+│   ├── audio.py        切片 / 去静音 / 拉伸 / 拼接 / 响度 / 防削波
+│   ├── validate.py     区间校验（2–15s）
+│   ├── score.py        SoulX 谱（metadata）读写 + 音节分组
+│   ├── melody.py       旋律变换（transpose/scale/invert/retrograde/notes）
+│   ├── yingmusic.py    改词后端（子进程）
+│   ├── separate.py     分离后端（子进程）
+│   ├── mix.py          差分混音
+│   ├── pipeline.py     edit_vocals / edit_melody
+│   ├── backends/       soulx_svs.py 等
+│   └── cli.py          命令行
+├── envs/               每个上游库一个 venv（见 envs/README.md）
+├── libs/               上游源码（gitignore，按 libs.lock.json 钉版本）
+├── pretrained/         模型权重 42G（gitignore）
+├── workers/            在某个 env 内执行的入口脚本
+├── scripts/            辅助工具
+├── models.lock.json    权重清单
+└── libs.lock.json      上游库版本锁
+```
+
+---
+
+## 测试
+
+```bash
+.venv/bin/python tests/run_all.py     # 37 项，不需要 pytest / GPU
+```
+
+覆盖：音频处理、区间校验、旋律变换、音节分组、后端参数构造。
+真实推理不在测试里（需要 GPU + 权重）。
+
+---
+
+## 设计取舍
+
+**为什么模型都走子进程？**
+四个上游库的 torch 版本互斥（2.6 / 2.2 / 2.10），顶层包名还冲突
+（`seed-vc` 的 `modules/`、`YuE` 和 `YingMusic` 都叫 `src/`）。
+塞进一个进程必然互相遮蔽，所以每个库一个 venv + 一个子进程。
+
+**为什么歌词只走 YingMusic？**
+SoulX-SVS 通过 `phoneme` 控制咬字，而它的预处理对「已知歌词」场景切分质量不稳
+（实测把「守护」切成 `守 <SP> 护`）。音高是逐帧数值、可精确验证；音素不是。
+所以分工：**词 → YingMusic，旋律 → SoulX-SVS**。
+
+**为什么改旋律必须用独立 prompt？**
+实测：用被编辑片段自己当 prompt 时，局部旋律改动会被复制覆盖
+（写 `59→59` 想抹平转音，输出仍是 `61`）。换成同歌者另一段后生效。
+
+**为什么混音用差分？**
+`out = 原曲 + (编辑后人声 − 原始人声)`，区间外逐样本不变，
+不用重调人声/伴奏平衡，也不重新引入分离误差。
+
+**为什么区间限定 2–15s？**
+下界是工程可用值（更短提不出稳定旋律），上界取上游示例最长 14.51s 留余量。
+
+---
+
+## 已知限制
+
+- 单音符槽的大幅跳变会被模型平滑（实测写 +13 半音只出 +1.1），
+  `--max-jump` 默认 7 半音会告警。
+- SVS 输出 24kHz，拼接前会重采样到目标采样率。
+- 编辑期间不改歌词/节奏的对应关系，新词字数应与原词接近。
+- 只支持单区间编辑；多区间需要多次调用再自行合并。

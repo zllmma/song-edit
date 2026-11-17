@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+
+import numpy as np
 import logging
 import time
 from dataclasses import dataclass, field
@@ -16,6 +18,7 @@ from pathlib import Path
 
 from . import audio
 from .audio import DEFAULT_CROSSFADE_S, DEFAULT_SR, Clip
+from .melody import MelodyPlan
 from .validate import validate_interval
 from .yingmusic import (
     CKPT_DIR,
@@ -220,4 +223,302 @@ def edit_vocals(
         output_path=out_path,
         workdir=workdir,
         warnings=warn,
+    )
+
+
+# ==========================================================================
+# 改旋律（SoulX-SVS）
+# ==========================================================================
+@dataclass
+class MelodyEditResult:
+    output: Clip | None
+    manifest: dict
+    output_path: Path | None = None
+    workdir: Path | None = None
+    warnings: list[str] = field(default_factory=list)
+    dry_run: bool = False
+
+
+def _voiced_ratio(clip: Clip) -> float:
+    """20ms 帧里能量高于 -40dBFS 的比例，用来挑「唱得比较满」的参考段。"""
+    mono = np.abs(clip.samples).max(axis=1)
+    frame = max(1, int(0.02 * clip.sr))
+    n = len(mono) // frame
+    if n == 0:
+        return 0.0
+    peaks = mono[: n * frame].reshape(n, frame).max(axis=1)
+    return float((peaks > 10 ** (-40 / 20)).mean())
+
+
+def pick_prompt_window(base: Clip, span: tuple[float, float], *, min_gap_s: float = 20.0):
+    """挑一段与编辑区间不重叠、且唱得较满的参考段。
+
+    自引用 prompt 会把局部旋律细节复制回来（实测：写 59→59 也抹不平转音），
+    所以默认必须用独立段。
+    """
+    start, end = span
+    length = end - start
+    cands = []
+    if start - min_gap_s - length >= 0:
+        cands.append((start - min_gap_s - length, start - min_gap_s))
+    if end + min_gap_s + length <= base.duration:
+        cands.append((end + min_gap_s, end + min_gap_s + length))
+    if not cands:
+        return None
+    return max(cands, key=lambda w: _voiced_ratio(audio.slice_clip(base, *w)))
+
+
+def default_melody_workdir(vocals_path: Path, start: float, end: float) -> Path:
+    return DEFAULT_OUT_ROOT / vocals_path.stem / f"melody_{start:.2f}-{end:.2f}"
+
+
+def edit_melody(
+    vocals_path: str | Path,
+    start: float,
+    end: float,
+    plan: MelodyPlan,
+    *,
+    out_path: str | Path | None = None,
+    workdir: str | Path | None = None,
+    gpu: int | None = None,
+    prompt_wav: str | Path | None = None,
+    control: str = "score",
+    fp16: bool = True,
+    max_stretch: float = 0.05,
+    max_jump: int = 7,
+    dry_run: bool = False,
+    force_reprocess: bool = False,
+    save_intermediates: bool = True,
+) -> MelodyEditResult:
+    """把 [start, end) 的旋律换成 plan 描述的样子，歌词不动。
+
+    Args:
+        plan: MelodyPlan（transpose / scale / invert / retrograde / notes）
+        prompt_wav: 音色参考。默认用被编辑的片段自己——实验表明不会复制内容，
+                    而且音色天然连续；需要换音色时再指定。
+        dry_run: 只算不合成，返回音高变化表。
+    """
+    from .backends import soulx_svs
+    from .melody import (
+        MelodyError,
+        apply_plan,
+        check_range,
+        jump_warnings,
+        n_slots,
+        slot_indices,
+        summarise,
+    )
+    from .score import load_score, pitch_range, write_metadata
+
+    vocals_path = Path(vocals_path)
+    if not vocals_path.exists():
+        raise EditError(f"输入音频不存在：{vocals_path}")
+
+    timings: dict[str, float] = {}
+    t_all = time.time()
+
+    t0 = time.time()
+    base = audio.load(vocals_path, sr=DEFAULT_SR)
+    timings["load"] = round(time.time() - t0, 3)
+    start, end = validate_interval(start, end, audio_duration=base.duration)
+
+    workdir = Path(workdir) if workdir else default_melody_workdir(vocals_path, start, end)
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    # 1) 切出要改的片段
+    t0 = time.time()
+    segment = audio.slice_clip(base, start, end)
+    seg_path = workdir / "segment.wav"
+    if save_intermediates:
+        audio.save(seg_path, segment)
+    timings["slice"] = round(time.time() - t0, 3)
+
+    # 2) 谱（缓存）
+    pre_dir = workdir / "pre"
+    meta_path = pre_dir / "metadata.json"
+    t0 = time.time()
+    if meta_path.is_file() and not force_reprocess:
+        log.info("复用已有谱：%s", meta_path)
+    else:
+        soulx_svs.preprocess(seg_path, pre_dir, gpu=gpu)
+    timings["preprocess"] = round(time.time() - t0, 3)
+
+    score = load_score(meta_path)
+    orig_pitches = [s.pitch for s in score.syllables]
+
+    # 3) 算新音高
+    token_pitches = apply_plan(plan, score)
+    new_pitches = []
+    for syl in score.syllables:
+        idx = syl.token_indices[0]
+        new_pitches.append(token_pitches.get(idx, syl.pitch))
+
+    lo, hi = pitch_range(score)
+    try:
+        check_range(new_pitches, lo=lo, hi=hi)
+    except MelodyError as exc:
+        raise EditError(str(exc)) from exc
+
+    stats = summarise(orig_pitches, new_pitches)
+    log.info("旋律：%s | 音节 %d | 中位 %s → %s",
+             plan.describe(), len(orig_pitches),
+             stats["orig_median"], stats["new_median"])
+
+    warn: list[str] = []
+    warn.extend(jump_warnings(score, token_pitches, threshold=max_jump))
+
+    n_syl = len(score.syllables)
+    n_slot = n_slots(score)
+    melisma = sum(1 for s in score.syllables if len(s.token_indices) > 1)
+
+    if dry_run:
+        manifest = {
+            "version": 1,
+            "dry_run": True,
+            "input": {"path": str(vocals_path.resolve()), "duration_s": round(base.duration, 4)},
+            "interval": [round(start, 4), round(end, 4)],
+            "plan": plan.describe(),
+            "n_syllables": n_syl,
+            "n_slots": n_slot,
+            "melisma_syllables": melisma,
+            "syllables": [
+                {"i": i, "text": s.text, "orig": p, "new": n}
+                for i, (s, p, n) in enumerate(zip(score.syllables, orig_pitches, new_pitches))
+            ],
+            "slots": [
+                {"i": k, "orig": score.token_pitches[tok],
+                 "new": token_pitches.get(tok, score.token_pitches[tok])}
+                for k, tok in enumerate(slot_indices(score))
+            ],
+            "stats": stats,
+            "warnings": warn,
+            "timings_s": timings,
+        }
+        if save_intermediates:
+            (workdir / "melody_plan.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+        return MelodyEditResult(output=None, manifest=manifest, workdir=workdir, dry_run=True)
+
+    # 4) 写回谱
+    target_seg = score.with_token_pitches(token_pitches)
+    target_path = write_metadata([target_seg], workdir / "target.json")
+
+    # 5) prompt：默认自动挑一段独立音频
+    prompt_info: dict = {}
+    if prompt_wav is not None:
+        prompt_audio = Path(prompt_wav)
+        prompt_pre = workdir / "prompt_pre"
+        if (prompt_pre / "metadata.json").is_file() and not force_reprocess:
+            prompt_meta = prompt_pre / "metadata.json"
+        else:
+            soulx_svs.preprocess(prompt_audio, prompt_pre, gpu=gpu)
+            prompt_meta = prompt_pre / "metadata.json"
+        prompt_info = {"mode": "manual", "path": str(prompt_audio.resolve())}
+    else:
+        win = pick_prompt_window(base, (start, end))
+        if win is None:
+            prompt_audio, prompt_meta = seg_path, meta_path
+            prompt_info = {"mode": "self", "reason": "找不到不重叠的参考段"}
+            warn.append("没有可用的独立参考段，退回自引用 prompt；局部旋律改动可能被复制覆盖")
+        else:
+            prompt_audio = workdir / "prompt.wav"
+            if not prompt_audio.exists() or force_reprocess:
+                audio.save(prompt_audio, audio.slice_clip(base, *win))
+            prompt_pre = workdir / "prompt_pre"
+            if (prompt_pre / "metadata.json").is_file() and not force_reprocess:
+                prompt_meta = prompt_pre / "metadata.json"
+            else:
+                soulx_svs.preprocess(prompt_audio, prompt_pre, gpu=gpu)
+                prompt_meta = prompt_pre / "metadata.json"
+            prompt_info = {
+                "mode": "auto",
+                "window": [round(win[0], 3), round(win[1], 3)],
+                "path": str(prompt_audio.resolve()),
+            }
+
+    # 6) 合成
+    t0 = time.time()
+    gen = soulx_svs.synthesize(
+        target_path, prompt_audio, prompt_meta, workdir / "svs",
+        gpu=gpu, control=control, fp16=fp16,
+    )
+    timings["synthesize"] = round(time.time() - t0, 3)
+
+    # 7) 拼回
+    t0 = time.time()
+    if gen.audio.channels != base.channels:
+        gen_audio = audio.to_channels(gen.audio, base.channels)
+    else:
+        gen_audio = gen.audio
+    edited, splice_report = audio.replace_region(
+        base, start, end, gen_audio, max_stretch=max_stretch,
+    )
+    timings["splice"] = round(time.time() - t0, 3)
+
+    if len(edited) != len(base):
+        raise EditError(f"内部错误：输出长度 {len(edited)} != 输入 {len(base)}")
+    if not audio.assert_outside_unchanged(base, edited, start, end):
+        raise EditError("内部错误：区间外样本被改动了")
+
+    before = audio.peak_linear(edited)
+    edited = audio.prevent_clipping(edited)
+    if audio.peak_linear(edited) != before:
+        warn.append(f"输出峰值 {20 * math.log10(before):+.2f} dBFS，已整体降增益")
+
+    if out_path is None:
+        out_path = workdir / "edited_vocals.wav"
+    out_path = Path(out_path)
+    audio.save(out_path, edited)
+
+    timings["total"] = round(time.time() - t_all, 3)
+    manifest = {
+        "version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "input": {
+            "path": str(vocals_path.resolve()),
+            "sha256": _sha256(vocals_path),
+            "duration_s": round(base.duration, 4),
+            "sr": base.sr,
+            "channels": base.channels,
+        },
+        "interval": [round(start, 4), round(end, 4)],
+        "plan": plan.describe(),
+        "model": {
+            "name": "SoulX-Singer-SVS",
+            "env": str(soulx_svs.ENV_PYTHON),
+            "env_lock_sha256": _file_fingerprint(
+                soulx_svs.ENV_PYTHON.parents[1] / "requirements.lock.txt"
+            ),
+            "control": control,
+            "fp16": fp16,
+        },
+        "prompt": prompt_info,
+        "n_syllables": n_syl,
+        "n_slots": n_slot,
+        "melisma_syllables": melisma,
+        "syllables": [
+            {"i": i, "text": s.text, "orig": p, "new": n}
+            for i, (s, p, n) in enumerate(zip(score.syllables, orig_pitches, new_pitches))
+        ],
+        "stats": stats,
+        "pitch_range": {"lo": round(lo, 2), "hi": round(hi, 2)},
+        "splice": splice_report,
+        "output": {
+            "path": str(out_path.resolve()),
+            "sha256": _sha256(out_path),
+            "duration_s": round(edited.duration, 4),
+            "samples": len(edited),
+        },
+        "timings_s": timings,
+        "warnings": warn,
+    }
+    if save_intermediates:
+        (workdir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+    return MelodyEditResult(
+        output=edited, manifest=manifest, output_path=out_path,
+        workdir=workdir, warnings=warn,
     )

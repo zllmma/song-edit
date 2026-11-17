@@ -468,6 +468,13 @@ def replace_region(
     if region_len <= 0:
         raise ValueError(f"区间为空：start={start}, end={end}")
 
+    # 必须先统一采样率再算长度：24kHz 的片段直接比 44.1kHz 的槽位会差 1.8375 倍，
+    # 进而被误判成「时长偏差过大」。
+    if new_audio.sr != base.sr:
+        new_audio = resample(new_audio, base.sr)
+    if new_audio.channels != base.channels:
+        new_audio = to_channels(new_audio, base.channels)
+
     trimmed = trim_silence(new_audio)
     if len(trimmed) == 0:
         raise ValueError("生成的片段是静音，无法拼接")

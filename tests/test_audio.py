@@ -246,6 +246,19 @@ def test_prevent_clipping() -> None:
 
 
 
+def test_replace_region_resamples() -> None:
+    """生成片段采样率与底轨不同时，必须先重采样再比长度。"""
+    base = tone(6.0, sr=44100)
+    gen = tone(2.0, freq=330.0, sr=24000)          # 2s @ 24k
+    out, rep = audio.replace_region(base, 2.0, 4.0, gen, max_stretch=0.10)
+
+    assert len(out) == len(base)
+    # 2s 对 2s，比例应接近 1，而不是 44100/24000=1.84
+    assert abs(rep["stretch_ratio"] - 1.0) < 0.05, rep["stretch_ratio"]
+    assert audio.assert_outside_unchanged(base, out, 2.0, 4.0)
+
+
+
 # --------------------------------------------------------------------------
 TESTS = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
 

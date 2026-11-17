@@ -146,7 +146,9 @@
         "mel-band-roformer-karaoke",
         "parakeet-tdt-0.6b-v2"
       ],
-      "links": [],
+      "links": [
+        "libs/SoulX-Singer/pretrained_models/SoulX-Singer-Preprocess"
+      ],
       "used_by": [
         "preprocess"
       ]

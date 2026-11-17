@@ -17,8 +17,9 @@ from pathlib import Path
 
 from . import audio
 from .constants import MAX_INTERVAL_S, MIN_INTERVAL_S
-from .pipeline import EditError, default_workdir, edit_vocals
+from .pipeline import EditError, default_workdir, edit_melody, edit_vocals
 from . import mix as mix_mod
+from .melody import MelodyError, MelodyPlan
 from . import separate as sep_mod
 from .validate import IntervalError, validate_interval
 from .yingmusic import SynthError, check_ready as ying_check_ready, validate_text_pair
@@ -103,6 +104,96 @@ def cmd_mix(args: argparse.Namespace) -> int:
     print(f"   峰值     {result.peak_before_dbfs:+.2f} → {result.peak_after_dbfs:+.2f} dBFS"
           f"（降 {abs(result.output_gain_db):.2f} dB）")
     print(f"   人声变化 {result.stats['delta_rms_db']:+.1f} dB RMS")
+    return 0
+
+
+def _build_melody_plan(args: argparse.Namespace) -> MelodyPlan:
+    chosen = [k for k in ("transpose", "scale", "invert", "retrograde", "notes")
+              if getattr(args, k) not in (None, False)]
+    if getattr(args, "notes_file", None):
+        chosen.append("notes")
+    if len(chosen) != 1:
+        raise MelodyError(
+            f"必须且只能指定一个旋律操作，收到：{chosen or '无'}"
+        )
+    kind = chosen[0]
+    if kind == "transpose":
+        return MelodyPlan.transpose(args.transpose)
+    if kind == "scale":
+        return MelodyPlan.scale(args.scale)
+    if kind == "invert":
+        return MelodyPlan.invert()
+    if kind == "retrograde":
+        return MelodyPlan.retrograde()
+    raw = args.notes
+    if raw is None and getattr(args, "notes_file", None):
+        path = Path(args.notes_file)
+        if not path.is_file():
+            raise MelodyError(f"找不到音符文件：{path}")
+        raw = " ".join(
+            line.split("#")[0] for line in path.read_text(encoding="utf-8").splitlines()
+        )
+    tokens = str(raw).replace(",", " ").split()
+    try:
+        return MelodyPlan.notes([int(t) for t in tokens])
+    except ValueError as exc:
+        raise MelodyError(f"--notes 必须是空格分隔的整数 MIDI 音高：{exc}") from exc
+
+
+def cmd_melody(args: argparse.Namespace) -> int:
+    from .backends import soulx_svs
+
+    problems = soulx_svs.check_ready()
+    if problems:
+        print("SVS 环境未就绪：", file=sys.stderr)
+        for p in problems:
+            print(f"  ✖ {p}", file=sys.stderr)
+        return 1
+
+    try:
+        plan = _build_melody_plan(args)
+        result = edit_melody(
+            args.vocals, args.start, args.end, plan,
+            out_path=args.out, workdir=args.workdir, gpu=args.gpu,
+            prompt_wav=args.prompt_wav, control=args.control,
+            fp16=not args.no_fp16, max_stretch=args.max_stretch,
+            max_jump=args.max_jump,
+            dry_run=args.dry_run, force_reprocess=args.force_reprocess,
+        )
+    except (EditError, MelodyError, IntervalError) as exc:
+        print(f"✖ {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result.manifest, ensure_ascii=False, indent=2))
+        return 0
+
+    m = result.manifest
+    st = m["stats"]
+    print(f"旋律操作：{m['plan']}")
+    if "n_slots" in m:
+        print(f"音节 {m['n_syllables']} 个 | 音符槽 {m['n_slots']} 个"
+              f"（{m['melisma_syllables']} 个音节带转音）")
+    print(f"原音域 {st['orig_range']} → 新音域 {st['new_range']}")
+    print(f"中位音高 {st['orig_median']:.1f} → {st['new_median']:.1f}"
+          f"（{st['delta_median']:+.1f} 半音）")
+
+    for w in m.get("warnings", []):
+        print(f"   ⚠️  {w}")
+
+    if result.dry_run:
+        print("\n（dry-run，未合成）逐音节音高：")
+        for row in m["syllables"][:40]:
+            print(f"  {row['i']:>3} {row['text']:^3} {row['orig']:>3} → {row['new']:>3}", end="")
+            if (row["i"] + 1) % 4 == 0:
+                print()
+        print(f"\n工作区：{result.workdir}")
+        return 0
+
+    print(f"\n✅ 完成：{m['output']['path']}")
+    print(f"   拉伸比 {m['splice']['stretch_ratio']:.4f} | 耗时 {m['timings_s']}")
+    for w in result.warnings:
+        print(f"   ⚠️  {w}")
     return 0
 
 
@@ -200,7 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-v", "--verbose", action="store_true")
     p.set_defaults(func=cmd_edit)
 
-    p = sub.add_parser("check", help="检查 envs/yingmusic 与权重是否就位")
+    p = sub.add_parser("check", help="检查改词 / 改旋律 / 分离三块的环境与权重")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("separate", help="把混音拆成人声 + 伴奏")
@@ -212,6 +303,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="只打印命令")
     p.add_argument("--json", action="store_true", help="输出完整收据")
     p.set_defaults(func=cmd_separate)
+
+    p = sub.add_parser("melody", help="改旋律（歌词不动，走 SoulX-SVS）")
+    p.add_argument("--vocals", required=True)
+    p.add_argument("--start", type=float, required=True)
+    p.add_argument("--end", type=float, required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--transpose", type=int, help="整体移调半音数")
+    g.add_argument("--scale", choices=["major", "minor", "pentatonic", "chromatic"])
+    g.add_argument("--invert", action="store_true", help="轮廓反转")
+    g.add_argument("--retrograde", action="store_true", help="音高序列倒序（节奏不动）")
+    g.add_argument("--notes", type=str,
+                   help="MIDI 音高，空格分隔。数量 = 音符槽数（可写转音）或音节数")
+    g.add_argument("--notes-file", type=str,
+                   help="从文件读音高（空格/换行/逗号分隔，# 开头为注释）")
+    p.add_argument("--prompt-wav", default=None,
+                   help="音色参考。默认自动从同一人声里挑一段不与区间重叠的（约 20s 外）")
+    p.add_argument("--control", choices=["score", "melody"], default="score")
+    p.add_argument("--gpu", type=int, default=None)
+    p.add_argument("--out", default=None)
+    p.add_argument("--workdir", default=None)
+    p.add_argument("--max-stretch", type=float, default=0.05)
+    p.add_argument("--max-jump", type=int, default=7,
+                   help="单个音符槽跳变超过该半音数时告警（默认 7）")
+    p.add_argument("--no-fp16", action="store_true")
+    p.add_argument("--force-reprocess", action="store_true", help="忽略缓存的谱")
+    p.add_argument("--dry-run", action="store_true", help="只算音高，不合成")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_melody)
 
     p = sub.add_parser("mix", help="把编辑后的人声混回原曲")
     p.add_argument("--mix", required=True, help="原始混音")
