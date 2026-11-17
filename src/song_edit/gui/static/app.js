@@ -167,10 +167,16 @@ function selLength() {
   return state.sel.end - state.sel.start;
 }
 
+/** 区间是否符合生成条件（2–15 秒）。只影响「生成」，不影响播放。 */
 function selValid() {
   if (!state.path || !state.sel.active) return false;
   const len = selLength();
   return len >= 2 && len <= 15;
+}
+
+/** 有没有一段可以听的选区。超长区间照样能播、能看波形细节。 */
+function hasSelection() {
+  return Boolean(state.path) && state.sel.active && selLength() > 0.02;
 }
 
 function updateSelInfo() {
@@ -183,8 +189,10 @@ function updateSelInfo() {
   }
   const len = selLength();
   const ok = len >= 2 && len <= 15;
-  el.textContent = `${fmtSec(state.sel.start)} – ${fmtSec(state.sel.end)} s · ${fmtSec(len)} s` +
-    (ok ? '  ✓' : `  ✖ 需要 2–15 s`);
+  let note = '  ✓';
+  if (len < 2) note = `  ✖ 还差 ${fmtSec(2 - len)} s 才够 2 s`;
+  else if (len > 15) note = `  ✖ 多出 ${fmtSec(len - 15)} s（上限 15 s）`;
+  el.textContent = `${fmtSec(state.sel.start)} – ${fmtSec(state.sel.end)} s · ${fmtSec(len)} s${note}`;
   el.className = ok ? 'ok' : 'bad';
   $('detail-range').textContent = `${fmtSec(state.sel.start)} – ${fmtSec(state.sel.end)} s`;
   updateButtons();
@@ -195,7 +203,7 @@ function updateButtons() {
   $('btn-edit').disabled = !ready;
   $('btn-analyze').disabled = !ready;
   $('btn-melody').disabled = !(ready && state.melody);
-  $('btn-play').disabled = !selValid();
+  $('btn-play').disabled = !hasSelection();
   $('btn-play-all').disabled = !state.path;
   $('btn-stop').disabled = !state.path;
 }
@@ -264,7 +272,7 @@ let detailTimer = null;
 function refreshDetail() {
   clearTimeout(detailTimer);
   detailTimer = setTimeout(async () => {
-    if (!selValid()) {
+    if (!hasSelection()) {
       drawWave($('detail'), [], []);
       return;
     }
@@ -1141,7 +1149,7 @@ function bindAll() {
   });
 
   $('btn-play').addEventListener('click', () => {
-    if (selValid()) playFrom(state.path, state.sel.start, state.sel.end);
+    if (hasSelection()) playFrom(state.path, state.sel.start, state.sel.end);
   });
   $('btn-play-all').addEventListener('click', () => playFrom(state.path, 0, state.duration));
   $('btn-stop').addEventListener('click', stopPlayback);
@@ -1192,7 +1200,7 @@ function bindAll() {
     if (e.code !== 'Space' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT') return;
     e.preventDefault();
     if (audio.paused) {
-      if (selValid()) playFrom(state.path, state.sel.start, state.sel.end);
+      if (hasSelection()) playFrom(state.path, state.sel.start, state.sel.end);
     } else {
       stopPlayback();
     }
