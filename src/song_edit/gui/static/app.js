@@ -30,6 +30,7 @@ const state = {
   pct: { shown: 0, target: 0 },
   sourceMix: null,     // 从「打开整首歌 → 分离」走过来时记住原曲，混音默认填它
   separatedDir: null,  // 那次分离的产出目录，用来判断当前文件还是不是同一路
+  history: [],         // 打开过的文件，给「← 返回」用
 };
 
 const audio = new Audio();
@@ -260,6 +261,7 @@ function updateButtons() {
   $('btn-analyze').disabled = !ready;
   $('btn-melody').disabled = !(ready && state.melody);
   $('btn-play').disabled = !hasSelection();
+  $('btn-back').disabled = state.history.length === 0;
   $('btn-play-all').disabled = !state.path;
   $('btn-stop').disabled = !state.path;
 }
@@ -355,8 +357,18 @@ function refreshDetail() {
 /* ------------------------------------------------------------------ */
 /* 打开文件                                                            */
 /* ------------------------------------------------------------------ */
-async function openFile(path) {
+/**
+ * 载入一个文件到波形区。
+ *
+ * opts.keepSelection  新文件时长和原来一致时保留选区（编辑完接着调很常见）
+ * opts.pushHistory    记进「← 返回」的历史栈
+ * opts.fromResult     这是流水线的产物，不要因此清掉记住的原曲路径
+ */
+async function openFile(path, opts = {}) {
   if (!path) return;
+  const { keepSelection = false, pushHistory = true, fromResult = false } = opts;
+  const prev = { path: state.path, sel: { ...state.sel }, duration: state.duration };
+
   const btn = $('btn-open');
   const original = btn.textContent;
   btn.disabled = true;
@@ -368,6 +380,12 @@ async function openFile(path) {
     });
 
     stopPlayback();
+
+    if (pushHistory && prev.path && prev.path !== data.path) {
+      state.history.push(prev.path);
+      if (state.history.length > 20) state.history.shift();
+    }
+
     state.path = data.path;
     state.duration = data.duration_s;
     state.info = data;
@@ -392,8 +410,17 @@ async function openFile(path) {
       drawOverlay();
       refreshDetail();
     }
-    // 换到别处去了：之前记住的原曲不再适用，别让它继续当混音源
-    if (state.separatedDir && !data.path.startsWith(state.separatedDir + '/')) {
+
+    // 编辑结果和原文件等长，把选区还回去，方便原地再调一次或者 A/B
+    if (keepSelection && prev.sel.active &&
+        Math.abs(prev.duration - data.duration_s) < 0.05) {
+      state.sel = prev.sel;
+      drawOverlay();
+      refreshDetail();
+    }
+    // 编辑产物沿用同一个原曲；只有用户自己换了别的文件才需要忘记
+    if (!fromResult && state.separatedDir &&
+        !data.path.startsWith(state.separatedDir + '/')) {
       state.separatedDir = null;
       state.sourceMix = null;
     }
@@ -643,14 +670,18 @@ function showEditResult(m) {
     </div>
     ${warnBlock(m.warnings)}
     <div class="row" style="margin-top:12px">
-      <button data-play="${esc(state.path)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 原句</button>
+      <button data-play="${esc(m.input.path)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 原句</button>
       <button class="primary" data-play="${esc(out)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 新句</button>
       <button data-play="${esc(out)}" data-a="0" data-b="${m.output.duration_s}">▶ 整轨</button>
     </div>
+    <p class="hint-line" style="margin-top:10px">
+      已自动切到这条结果，可以接着在上面选区间继续编辑；点顶部「← 返回」回到上一步。
+    </p>
     ${mixBlock()}
   `);
   area.appendChild(el);
   bindResultButtons(el);
+  openFile(out, { keepSelection: true, pushHistory: true, fromResult: true });
 }
 
 function showMelodyResult(m) {
@@ -670,14 +701,18 @@ function showMelodyResult(m) {
     </div>
     ${warnBlock(m.warnings)}
     <div class="row" style="margin-top:12px">
-      <button data-play="${esc(state.path)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 原句</button>
+      <button data-play="${esc(m.input.path)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 原句</button>
       <button class="primary" data-play="${esc(out)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 新句</button>
       <button data-play="${esc(out)}" data-a="0" data-b="${m.output.duration_s}">▶ 整轨</button>
     </div>
+    <p class="hint-line" style="margin-top:10px">
+      已自动切到这条结果，可以接着在上面选区间继续编辑；点顶部「← 返回」回到上一步。
+    </p>
     ${mixBlock()}
   `);
   area.appendChild(el);
   bindResultButtons(el);
+  openFile(out, { keepSelection: true, pushHistory: true, fromResult: true });
 }
 
 function showSeparateResult(snap) {
@@ -698,8 +733,12 @@ function showSeparateResult(snap) {
       <button data-play="${esc(accomp)}" data-a="0" data-b="${state.duration || 30}">▶ 伴奏</button>
       <button data-open="${esc(vocals)}">用这条人声轨</button>
     </div>
+    <p class="hint-line" style="margin-top:10px">
+      已自动切到人声轨，现在可以选 2–15 秒的区间改词或改旋律。
+    </p>
   `));
   bindResultButtons(area);
+  openFile(vocals, { pushHistory: true, fromResult: true });
 }
 
 function showMixResult(r) {
@@ -799,16 +838,17 @@ function bindResultButtons(root) {
         toast('先填原始混音路径', 'err');
         return;
       }
-      const edited = state.last && state.last.result && state.last.result.output
-        ? state.last.result.output.path
-        : null;
-      if (!edited) {
+      const last = state.last && state.last.result;
+      const edited = last && last.output ? last.output.path : null;
+      // 自动切到结果之后 state.path 已经指向产物了，原始人声得从 manifest 里取
+      const original = last && last.input ? last.input.path : null;
+      if (!edited || !original) {
         toast('还没有编辑产物', 'err');
         return;
       }
       submitJob('mix', {
         mix: mixSrc,
-        vocals_original: state.path,
+        vocals_original: original,
         vocals_edited: edited,
         out,
         gpu: state.gpu,
@@ -1218,6 +1258,10 @@ async function refreshGpus() {
 /* ------------------------------------------------------------------ */
 function bindAll() {
   $('btn-open').addEventListener('click', () => openFile($('path').value.trim()));
+  $('btn-back').addEventListener('click', () => {
+    const previous = state.history.pop();
+    if (previous) openFile(previous, { pushHistory: false, fromResult: true });
+  });
   $('path').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') openFile($('path').value.trim());
   });
