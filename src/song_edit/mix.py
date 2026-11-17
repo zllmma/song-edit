@@ -147,7 +147,19 @@ def mix_back(
     ceiling_db: float = -0.1,
     sr: int = DEFAULT_SR,
 ) -> MixResult:
-    """读文件、混音、写文件，一步到位。"""
+    """读文件、混音、写文件，一步到位。
+
+    accompaniment_path 留空时会自动找 vocals_original 同目录的
+    accompaniment.wav——那正是 separate 的产出布局。别小看这一步：
+    delta 模式靠它反推「分离时两轨乘过多少增益」，缺了尺度就是 1.0，
+    人声变化量会整体偏小。
+    """
+    if accompaniment_path is None:
+        sibling = Path(vocals_original_path).parent / "accompaniment.wav"
+        if sibling.is_file():
+            accompaniment_path = sibling
+            log.info("未指定伴奏，自动使用同目录的 %s", sibling.name)
+
     mix = audio.load(original_mix_path, sr=sr)
     v0 = audio.load(vocals_original_path, sr=sr)
     v1 = audio.load(vocals_edited_path, sr=sr)

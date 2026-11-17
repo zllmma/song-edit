@@ -774,19 +774,44 @@ function mixBlock() {
   return `
     <details class="adv" style="margin-top:14px">
       <summary>混回原曲</summary>
+
       <label class="field">原始混音（整首歌）</label>
       <div class="row" style="gap:6px;flex-wrap:nowrap">
         <input id="mix-src" type="text" spellcheck="false" value="${esc(mixDefault)}"
                placeholder="比如 example/audio.wav" style="${PATH_INPUT_STYLE}">
         <button type="button" id="mix-src-browse">浏览</button>
       </div>
+
+      <label class="field">模式</label>
+      <select id="mix-mode" style="width:100%">
+        <option value="delta">delta — 只加这人声的变化量（推荐）</option>
+        <option value="stems">stems — 人声轨 + 伴奏轨直接相加</option>
+      </select>
+
+      <div id="mix-stems-params" class="adv-grid" hidden style="margin-top:8px">
+        <div><label>人声增益 dB</label>
+          <input id="mix-vocal-gain" type="number" step="0.5" value="0"></div>
+        <div><label>伴奏增益 dB</label>
+          <input id="mix-accomp-gain" type="number" step="0.5" value="0"></div>
+      </div>
+
+      <label class="field">伴奏轨 <span class="hint">留空 = 自动找人声同目录的</span></label>
+      <div class="row" style="gap:6px;flex-wrap:nowrap">
+        <input id="mix-acc" type="text" spellcheck="false"
+               placeholder="留空自动推断" style="${PATH_INPUT_STYLE}">
+        <button type="button" id="mix-acc-browse">浏览</button>
+      </div>
+
       <label class="field">输出路径</label>
       <div class="row" style="gap:6px;flex-wrap:nowrap">
         <input id="mix-out" type="text" spellcheck="false" value="outputs/audio/final_mix.wav"
                style="${PATH_INPUT_STYLE}">
         <button type="button" id="mix-out-browse">浏览</button>
       </div>
-      <p class="hint-line" style="margin:8px 0">delta 模式只会把这段的人声变化量加到原曲上，区间外不动。</p>
+
+      <p class="hint-line" id="mix-hint" style="margin:8px 0">
+        delta 只把这段的人声变化量加到原曲上，区间外逐样本不变。
+      </p>
       <button class="primary" id="btn-mix" style="width:100%">混音</button>
     </details>
   `;
@@ -825,6 +850,30 @@ function bindResultButtons(root) {
     });
   }
 
+  // 伴奏轨：delta 靠它反推尺度，留空时后端会自己找
+  const accInput = root.querySelector('#mix-acc');
+  const accBrowse = root.querySelector('#mix-acc-browse');
+  if (accBrowse && accInput) {
+    accBrowse.addEventListener('click', () => {
+      openBrowser(dirOf(accInput.value), (picked) => { accInput.value = picked; });
+    });
+  }
+
+  const modeSelect = root.querySelector('#mix-mode');
+  const stemsBox = root.querySelector('#mix-stems-params');
+  const mixHint = root.querySelector('#mix-hint');
+  if (modeSelect && stemsBox) {
+    modeSelect.addEventListener('change', () => {
+      const isStems = modeSelect.value === 'stems';
+      stemsBox.hidden = !isStems;
+      if (mixHint) {
+        mixHint.textContent = isStems
+          ? 'stems 直接把编辑后人声和伴奏相加，增益得自己平衡；分离开过增益的话比例可能不对。'
+          : 'delta 只把这段的人声变化量加到原曲上，区间外逐样本不变。';
+      }
+    });
+  }
+
   // 输出路径：浏览只能选文件，所以取它所在的目录，文件名保持不变
   const outInput = root.querySelector('#mix-out');
   const outBrowse = root.querySelector('#mix-out-browse');
@@ -855,13 +904,30 @@ function bindResultButtons(root) {
         toast('还没有编辑产物', 'err');
         return;
       }
-      submitJob('mix', {
+      const mode = (root.querySelector('#mix-mode') || {}).value || 'delta';
+      const params = {
         mix: mixSrc,
         vocals_original: original,
         vocals_edited: edited,
         out,
+        mode,
         gpu: state.gpu,
-      });
+      };
+
+      const acc = (root.querySelector('#mix-acc') || {}).value || '';
+      if (acc.trim()) params.accompaniment = acc.trim();
+
+      if (mode === 'stems') {
+        const readNum = (id, fallback) => {
+          const el = root.querySelector(id);
+          const v = el ? parseFloat(el.value) : NaN;
+          return Number.isFinite(v) ? v : fallback;
+        };
+        params.vocal_gain = readNum('#mix-vocal-gain', 0);
+        params.accomp_gain = readNum('#mix-accomp-gain', 0);
+      }
+
+      submitJob('mix', params);
     });
   }
 }

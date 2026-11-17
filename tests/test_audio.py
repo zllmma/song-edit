@@ -260,6 +260,35 @@ def test_replace_region_resamples() -> None:
 
 
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+def test_mix_autodetects_accompaniment() -> None:
+    """不传伴奏时应该自动找 vocals 同目录的 accompaniment.wav。
+
+    这不是便利功能：delta 模式靠伴奏反推「分离时两轨乘过多少增益」，
+    缺了它尺度会退化成 1.0，人声变化量就整体偏小。
+    """
+    from song_edit import mix as mix_mod
+
+    tmp = TMP / "mixacc"
+    tmp.mkdir(parents=True, exist_ok=True)
+
+    vocals = tone(2.0, freq=220.0, amp=0.3)
+    accomp = tone(2.0, freq=330.0, amp=0.2)
+    edited = tone(2.0, freq=225.0, amp=0.3)
+    # 模拟分离：两轨同步乘了 1.5 倍才得到原曲
+    mixed = Clip((vocals.samples + accomp.samples) * 1.5, SR)
+
+    audio.save(tmp / "vocals.wav", vocals)
+    audio.save(tmp / "accompaniment.wav", accomp)
+    audio.save(tmp / "edited.wav", edited)
+    audio.save(tmp / "mix.wav", mixed)
+
+    result = mix_mod.mix_back(
+        tmp / "mix.wav", tmp / "vocals.wav", tmp / "edited.wav", tmp / "out.wav",
+    )
+    assert abs(result.scale - 1.5) < 0.05, f"尺度没估对：{result.scale}"
+
+
 TESTS = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
 
 

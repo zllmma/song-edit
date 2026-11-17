@@ -127,6 +127,10 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
             argv += ["--accompaniment", str(p["accompaniment"])]
         if p.get("mode"):
             argv += ["--mode", str(p["mode"])]
+        if p.get("vocal_gain") is not None:
+            argv += ["--vocal-gain", _num(p["vocal_gain"])]
+        if p.get("accomp_gain") is not None:
+            argv += ["--accomp-gain", _num(p["accomp_gain"])]
 
     else:
         raise JobError(f"未知的任务类型：{kind!r}（支持 edit / melody / separate / mix）")
