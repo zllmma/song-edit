@@ -207,15 +207,20 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
         return {"start": body.start, "end": body.end, "min": mins, "max": maxs}
 
     @app.get("/api/media")
-    def media(path: str) -> FileResponse:
+    def media(path: str, download: bool = False) -> FileResponse:
+        """音频流。默认 inline 给 <audio> 播，带 download=1 就变成下载。
+
+        FileResponse 自带 Range 支持，播放器才能拖动进度条。
+        """
         p = resolve(path)
         if p.suffix.lower() not in AUDIO_EXTS:
             raise HTTPException(400, "不是音频文件")
         mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-        # FileResponse 自带 Range 支持，浏览器才能拖动播放条。
-        # 不用默认的 attachment，否则有的浏览器会当成下载而不是播放。
         return FileResponse(
-            p, media_type=mime, filename=p.name, content_disposition_type="inline",
+            p,
+            media_type=mime,
+            filename=p.name,
+            content_disposition_type="attachment" if download else "inline",
         )
 
     # ----------------------------------------------------------------------

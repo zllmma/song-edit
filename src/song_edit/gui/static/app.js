@@ -261,6 +261,7 @@ function updateButtons() {
   $('btn-melody').disabled = !(ready && state.melody);
   $('btn-play').disabled = !hasSelection();
   $('btn-back').disabled = state.history.length === 0;
+  $('btn-download').disabled = !state.path;
   $('btn-play-all').disabled = !state.path;
   $('btn-stop').disabled = !state.path;
 }
@@ -457,6 +458,20 @@ function ensureAudio(path) {
     audio.src = mediaUrl(path);
     audio.load();
   }
+}
+
+/** 把服务器上的音频存到本地。走的是 /api/media 的 attachment 模式。 */
+function downloadFile(path) {
+  if (!path) return;
+  const name = String(path).split('/').pop() || 'audio.wav';
+  const link = document.createElement('a');
+  link.href = mediaUrl(path) + '&download=1';
+  link.download = name;          // 同源时浏览器优先用这个名字
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  toast(`开始下载 ${name}`, 'ok');
 }
 
 function stopPlayback() {
@@ -658,6 +673,7 @@ function showEditResult(m) {
       <button data-play="${esc(m.input.path)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 原句</button>
       <button class="primary" data-play="${esc(out)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 新句</button>
       <button data-play="${esc(out)}" data-a="0" data-b="${m.output.duration_s}">▶ 整轨</button>
+      <button data-download="${esc(out)}">⤓ 下载</button>
     </div>
     <p class="hint-line" style="margin-top:10px">
       已自动切到这条结果，可以接着在上面选区间继续编辑；点顶部「← 返回」回到上一步。
@@ -689,6 +705,7 @@ function showMelodyResult(m) {
       <button data-play="${esc(m.input.path)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 原句</button>
       <button class="primary" data-play="${esc(out)}" data-a="${m.interval[0]}" data-b="${m.interval[1]}">▶ 新句</button>
       <button data-play="${esc(out)}" data-a="0" data-b="${m.output.duration_s}">▶ 整轨</button>
+      <button data-download="${esc(out)}">⤓ 下载</button>
     </div>
     <p class="hint-line" style="margin-top:10px">
       已自动切到这条结果，可以接着在上面选区间继续编辑；点顶部「← 返回」回到上一步。
@@ -717,6 +734,8 @@ function showSeparateResult(snap) {
       <button data-play="${esc(vocals)}" data-a="0" data-b="${state.duration || 30}">▶ 人声</button>
       <button data-play="${esc(accomp)}" data-a="0" data-b="${state.duration || 30}">▶ 伴奏</button>
       <button data-open="${esc(vocals)}">用这条人声轨</button>
+      <button data-download="${esc(vocals)}">⤓ 人声</button>
+      <button data-download="${esc(accomp)}">⤓ 伴奏</button>
     </div>
     <p class="hint-line" style="margin-top:10px">
       已自动切到人声轨，现在可以选 2–15 秒的区间改词或改旋律。
@@ -737,6 +756,7 @@ function showMixResult(r) {
     </div>
     <div class="row" style="margin-top:12px">
       <button class="primary" data-play="${esc(r.output)}" data-a="0" data-b="${(r.stats && r.stats.duration_s) || 30}">▶ 成品</button>
+      <button data-download="${esc(r.output)}">⤓ 下载</button>
       <button data-open="${esc(r.output)}">在波形里打开</button>
     </div>
   `);
@@ -786,6 +806,10 @@ function bindResultButtons(root) {
       if (path === state.path) playFrom(state.path, a, b);
       else playFrom(path, a, b);
     });
+  });
+
+  root.querySelectorAll('[data-download]').forEach((btn) => {
+    btn.addEventListener('click', () => downloadFile(btn.dataset.download));
   });
 
   root.querySelectorAll('[data-open]').forEach((btn) => {
@@ -1243,6 +1267,7 @@ async function refreshGpus() {
 /* ------------------------------------------------------------------ */
 function bindAll() {
   $('btn-open').addEventListener('click', () => openFile($('path').value.trim()));
+  $('btn-download').addEventListener('click', () => downloadFile(state.path));
   $('btn-back').addEventListener('click', () => {
     const previous = state.history.pop();
     if (previous) openFile(previous, { pushHistory: false, fromResult: true });

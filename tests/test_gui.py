@@ -266,6 +266,37 @@ def test_app_blocks_outside_paths() -> None:
     assert resp.status_code == 403, resp.status_code
 
 
+def test_media_disposition() -> None:
+    """默认 inline 给播放器；带 download=1 才是附件下载。"""
+    try:
+        from fastapi.testclient import TestClient
+    except Exception as exc:  # noqa: BLE001
+        print(f"    （跳过：{exc}）")
+        return
+
+    from song_edit.gui.app import create_app
+
+    sample = ROOT / "example" / "audio.wav"
+    if not sample.is_file():
+        print("    （跳过：没有示例音频）")
+        return
+
+    client = TestClient(create_app())
+    # 只读 1 个字节就够看响应头，别把 11MB 全拉一遍
+    ranged = {"Range": "bytes=0-0"}
+
+    play = client.get("/api/media", params={"path": "example/audio.wav"}, headers=ranged)
+    assert play.status_code == 206, play.status_code
+    assert play.headers["content-disposition"].startswith("inline")
+
+    save = client.get(
+        "/api/media", params={"path": "example/audio.wav", "download": 1}, headers=ranged
+    )
+    assert save.status_code == 206, save.status_code
+    assert save.headers["content-disposition"].startswith("attachment")
+    assert "audio.wav" in save.headers["content-disposition"]
+
+
 def test_app_serves_index() -> None:
     try:
         from fastapi.testclient import TestClient
