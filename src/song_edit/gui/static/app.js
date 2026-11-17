@@ -47,8 +47,16 @@ async function api(url, opts = {}) {
     let msg = `${resp.status} ${resp.statusText}`;
     try {
       const body = await resp.json();
-      if (body && body.detail) msg = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+      if (body && body.detail) {
+        msg = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+      }
     } catch (_) { /* 不是 JSON 就算了 */ }
+
+    // FastAPI 的路由是启动时固定的：改了后端但没重启，前端刷新能拿到新
+    // JS、却打到一个不存在的端点，只会看到干巴巴的 Not Found。
+    if (resp.status === 404 && url.startsWith('/api/')) {
+      msg += '\n（这个接口在后端不存在——如果刚更新过代码，重启 song-edit gui 再试）';
+    }
     throw new Error(msg);
   }
   const ct = resp.headers.get('content-type') || '';
