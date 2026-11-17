@@ -24,6 +24,13 @@ from . import separate as sep_mod
 from .validate import IntervalError, validate_interval
 from .yingmusic import SynthError, check_ready as ying_check_ready, validate_text_pair
 
+try:
+    from importlib.metadata import version as _pkg_version
+
+    __version__ = _pkg_version("song-edit")
+except Exception:                                            # noqa: BLE001
+    __version__ = "0.0.0+unknown"
+
 log = logging.getLogger("song_edit")
 
 
@@ -265,91 +272,224 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
 # --------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
+    """所有 help 文本集中在这里，改文案不用翻各个 cmd_* 函数。"""
+
+    # ---- 顶层 ----
     parser = argparse.ArgumentParser(
         prog="song-edit",
-        description="把一段纯人声里的指定区间改词重唱。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "歌曲编辑：拆轨 → 改词 / 改旋律 → 混回原曲。\n\n"
+            "改词走 YingMusic（保旋律），改旋律走 SoulX-SVS（保歌词），\n"
+            "分离用 MelBandRoformer，混音用差分法（区间外逐样本不变）。"
+        ),
+        epilog=(
+            "常用流程：\n"
+            "  song-edit check\n"
+            "  song-edit separate --input 歌.wav --out-dir outputs/song --gpu 2\n"
+            "  song-edit edit --vocals outputs/song/vocals.wav --start 69.66 --end 83.18 \\\n"
+            "      --ref-text \"原词一|原词二\" --gen-text \"新词一|新词二\" --gpu 2\n"
+            "  song-edit mix --mix 歌.wav --vocals-original outputs/song/vocals.wav \\\n"
+            "      --vocals-edited outputs/song/vocals_edited.wav \\\n"
+            "      --accompaniment outputs/song/accompaniment.wav --out 成品.wav\n\n"
+            "通用约定：\n"
+            "  * 编辑区间长度必须在 2–15 秒之间\n"
+            "  * 所有子命令的 --gpu N 指定物理显卡编号；不填则用环境里可见的卡\n"
+            "  * 加 --dry-run 只做校验或规划，不真正合成"
+        ),
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--version", action="version", version=f"song-edit {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="<命令>")
 
-    p = sub.add_parser("edit", help="改词重唱指定区间")
-    p.add_argument("--vocals", required=True, help="纯人声文件")
-    p.add_argument("--start", type=float, required=True, help="区间起点（秒）")
-    p.add_argument("--end", type=float, required=True, help="区间终点（秒）")
-    p.add_argument("--ref-text", required=True, help="该区间实际唱的原词，句子用 | 分隔")
-    p.add_argument("--gen-text", required=True, help="替换后的词，句子数与原词一致")
-    p.add_argument("--out", default=None, help="输出路径（默认写到工作区）")
-    p.add_argument("--workdir", default=None, help="中间产物目录")
-    p.add_argument("--gpu", type=int, default=None, help="绑定 GPU 编号")
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--nfe-step", type=int, default=32)
-    p.add_argument("--cfg", type=float, default=3.0)
-    p.add_argument("--t-shift", type=float, default=0.5)
-    p.add_argument("--max-stretch", type=float, default=0.15,
-                   help="允许的时长偏差，超过直接报错（默认 0.15 = ±15%%）")
-    p.add_argument("--dry-run", action="store_true", help="只校验，不生成")
-    p.add_argument("--json", action="store_true", help="输出完整 manifest")
-    p.add_argument("-v", "--verbose", action="store_true")
+    # ---- edit ----
+    p = sub.add_parser(
+        "edit",
+        help="改词重唱（保旋律，YingMusic）",
+        description="把一段人声里指定区间的歌词换掉，旋律和节奏保持原样。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "例子：\n"
+            "  song-edit edit --vocals vocals.wav --start 69.66 --end 83.18 \\\n"
+            "      --ref-text \"我愿变成童话里 你爱的那个天使|张开双手 变成翅膀守护你\" \\\n"
+            "      --gen-text \"我愿变成神话里 你爱的那个精灵|张开双手 变成翅膀陪伴你\"\n\n"
+            "说明：\n"
+            "  * 原词必须与音频里实际唱的一致；句间用 | 分隔，原词与新词句数相同\n"
+            "  * 生成片段与原区间时长偏差超过 --max-stretch 会直接报错\n"
+            "  * 输出与输入等长，区间外逐样本不变"
+        ),
+    )
+    p.add_argument("--vocals", required=True, metavar="WAV", help="纯人声文件（wav/mp3/flac）")
+    p.add_argument("--start", type=float, required=True, metavar="SEC",
+                   help="区间起点（秒），与 --end 的差需在 2–15 秒内")
+    p.add_argument("--end", type=float, required=True, metavar="SEC", help="区间终点（秒）")
+    p.add_argument("--ref-text", required=True, metavar="TEXT",
+                   help="该区间实际唱的原词，句子用 | 分隔")
+    p.add_argument("--gen-text", required=True, metavar="TEXT",
+                   help="替换后的词，句子数须与 --ref-text 一致")
+    p.add_argument("--out", metavar="PATH", help="输出路径（默认写到工作区）")
+    p.add_argument("--workdir", metavar="DIR", help="中间产物目录（默认 outputs/<文件名>/...）")
+    p.add_argument("--gpu", type=int, metavar="N", help="绑定物理 GPU 编号")
+    p.add_argument("--seed", type=int, default=42, help="随机种子，固定后结果可复现（默认 42）")
+    p.add_argument("--nfe-step", type=int, default=32, help="扩散采样步数，越大越慢越稳（默认 32）")
+    p.add_argument("--cfg", type=float, default=3.0, help="CFG 强度（默认 3.0）")
+    p.add_argument("--t-shift", type=float, default=0.5, help="采样时间偏移（默认 0.5）")
+    p.add_argument("--max-stretch", type=float, default=0.15, metavar="RATIO",
+                   help="允许的时长偏差比例，超过报错（默认 0.15，即 ±15%%）")
+    p.add_argument("--dry-run", action="store_true", help="只校验区间与文本，不加载模型")
+    p.add_argument("--json", action="store_true", help="输出完整 manifest（JSON）")
+    p.add_argument("-v", "--verbose", action="store_true", help="打印调试日志")
     p.set_defaults(func=cmd_edit)
 
-    p = sub.add_parser("check", help="检查改词 / 改旋律 / 分离三块的环境与权重")
-    p.set_defaults(func=cmd_check)
-
-    p = sub.add_parser("separate", help="把混音拆成人声 + 伴奏")
-    p.add_argument("--input", required=True, help="混音文件")
-    p.add_argument("--out-dir", required=True, help="输出目录")
-    p.add_argument("--gpu", type=int, default=None, help="绑定 GPU 编号")
-    p.add_argument("--device", default="cuda", choices=["cuda", "cpu", "auto"])
-    p.add_argument("--subtype", default="PCM_24", help="输出 wav 位深")
-    p.add_argument("--dry-run", action="store_true", help="只打印命令")
-    p.add_argument("--json", action="store_true", help="输出完整收据")
-    p.set_defaults(func=cmd_separate)
-
-    p = sub.add_parser("melody", help="改旋律（歌词不动，走 SoulX-SVS）")
-    p.add_argument("--vocals", required=True)
-    p.add_argument("--start", type=float, required=True)
-    p.add_argument("--end", type=float, required=True)
+    # ---- melody ----
+    p = sub.add_parser(
+        "melody",
+        help="改旋律（保歌词，SoulX-SVS）",
+        description=(
+            "把一段人声里指定区间的旋律换掉，歌词与节奏不动。\n"
+            "旋律以「音符槽」为单位修改，可用 --dry-run 查看每段的槽位数。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "例子：\n"
+            "  song-edit melody --vocals vocals.wav --start 69.66 --end 83.18 --transpose 5\n"
+            "  song-edit melody ... --invert             # 轮廓反转\n"
+            "  song-edit melody ... --retrograde         # 音高序列倒序\n"
+            "  song-edit melody ... --scale minor        # 映射到小调\n"
+            "  song-edit melody ... --dry-run            # 先看有多少个音符槽\n"
+            "  song-edit melody ... --notes \"58 60 62 65 ...\"\n\n"
+            "说明：\n"
+            "  * --notes 的数量 = 音符槽数（可写转音）或音节数；\n"
+            "    --dry-run 会同时给出两者，数量不符时也会直接提示\n"
+            "  * 默认自动挑一段独立 prompt（与被编辑区间不重叠）；\n"
+            "    自引用 prompt 会把局部旋律细节复制回去，不建议\n"
+            "  * 单个音符槽跳变超过 --max-jump 会告警：模型对大幅度跳音有平滑"
+        ),
+    )
+    p.add_argument("--vocals", required=True, metavar="WAV", help="纯人声文件")
+    p.add_argument("--start", type=float, required=True, metavar="SEC", help="区间起点（秒）")
+    p.add_argument("--end", type=float, required=True, metavar="SEC", help="区间终点（秒）")
     g = p.add_mutually_exclusive_group(required=True)
-    g.add_argument("--transpose", type=int, help="整体移调半音数")
-    g.add_argument("--scale", choices=["major", "minor", "pentatonic", "chromatic"])
-    g.add_argument("--invert", action="store_true", help="轮廓反转")
-    g.add_argument("--retrograde", action="store_true", help="音高序列倒序（节奏不动）")
-    g.add_argument("--notes", type=str,
-                   help="MIDI 音高，空格分隔。数量 = 音符槽数（可写转音）或音节数")
-    g.add_argument("--notes-file", type=str,
-                   help="从文件读音高（空格/换行/逗号分隔，# 开头为注释）")
-    p.add_argument("--prompt-wav", default=None,
+    g.add_argument("--transpose", type=int, metavar="N", help="整体移调 N 个半音（负数向下）")
+    g.add_argument("--scale", choices=["major", "minor", "pentatonic", "chromatic"],
+                   help="把每个音映射到指定音阶内")
+    g.add_argument("--invert", action="store_true", help="轮廓反转（以中位音高为轴）")
+    g.add_argument("--retrograde", action="store_true",
+                   help="音高序列倒序，节奏与时长原位不动")
+    g.add_argument("--notes", type=str, metavar="P1 P2 ...",
+                   help="逐个音符槽指定 MIDI 音高（数量 = 槽数或音节数）")
+    g.add_argument("--notes-file", type=str, metavar="FILE",
+                   help="从文件读音高（空格/换行/逗号分隔，# 为注释）")
+    p.add_argument("--prompt-wav", metavar="WAV",
                    help="音色参考。默认自动从同一人声里挑一段不与区间重叠的（约 20s 外）")
-    p.add_argument("--control", choices=["score", "melody"], default="score")
-    p.add_argument("--gpu", type=int, default=None)
-    p.add_argument("--out", default=None)
-    p.add_argument("--workdir", default=None)
-    p.add_argument("--max-stretch", type=float, default=0.05)
-    p.add_argument("--max-jump", type=int, default=7,
-                   help="单个音符槽跳变超过该半音数时告警（默认 7）")
-    p.add_argument("--no-fp16", action="store_true")
-    p.add_argument("--force-reprocess", action="store_true", help="忽略缓存的谱")
-    p.add_argument("--dry-run", action="store_true", help="只算音高，不合成")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--control", choices=["score", "melody"], default="score",
+                   help="score 按 MIDI 音符控制（默认），melody 按 F0 轮廓控制")
+    p.add_argument("--gpu", type=int, metavar="N", help="绑定物理 GPU 编号")
+    p.add_argument("--out", metavar="PATH", help="输出路径（默认写到工作区）")
+    p.add_argument("--workdir", metavar="DIR", help="中间产物目录")
+    p.add_argument("--max-stretch", type=float, default=0.05, metavar="RATIO",
+                   help="允许的时长偏差比例（默认 0.05）")
+    p.add_argument("--max-jump", type=int, default=7, metavar="SEMITONE",
+                   help="单槽跳变超过该半音数时告警（默认 7）")
+    p.add_argument("--no-fp16", action="store_true", help="关闭 FP16 推理（更慢，显存更大）")
+    p.add_argument("--force-reprocess", action="store_true", help="忽略缓存的谱，重新预处理")
+    p.add_argument("--dry-run", action="store_true", help="只算音高规划，不调用模型")
+    p.add_argument("--json", action="store_true", help="输出完整 manifest（JSON）")
     p.set_defaults(func=cmd_melody)
 
-    p = sub.add_parser("mix", help="把编辑后的人声混回原曲")
-    p.add_argument("--mix", required=True, help="原始混音")
-    p.add_argument("--vocals-original", required=True, help="原始人声轨")
-    p.add_argument("--vocals-edited", required=True, help="编辑后的人声轨")
-    p.add_argument("--out", required=True, help="输出路径")
-    p.add_argument("--accompaniment", default=None, help="伴奏轨（用于自动估尺度）")
-    p.add_argument("--mode", choices=["delta", "stems"], default="delta")
-    p.add_argument("--scale", type=float, default=None, help="手动指定尺度，覆盖自动估计")
-    p.add_argument("--vocal-gain", type=float, default=0.0, help="stems 模式下的人声增益 dB")
-    p.add_argument("--accomp-gain", type=float, default=0.0, help="stems 模式下的伴奏增益 dB")
-    p.add_argument("--ceiling", type=float, default=-0.1, help="输出峰值上限 dBFS")
+    # ---- separate ----
+    p = sub.add_parser(
+        "separate",
+        help="人声 / 伴奏分离",
+        description="用 MelBandRoformer 把一首混音拆成人声轨与伴奏轨。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "例子：\n"
+            "  song-edit separate --input song.wav --out-dir outputs/song --gpu 2\n"
+            "  song-edit separate --input song.wav --out-dir outputs/song --subtype FLOAT\n\n"
+            "产出：<out-dir>/vocals.wav 与 <out-dir>/accompaniment.wav（同采样率、同长度）\n"
+            "说明：源文件若有超过 0 dBFS 的峰值，两轨会**同乘一个增益**，保持相对平衡"
+        ),
+    )
+    p.add_argument("--input", required=True, metavar="WAV", help="要分离的混音文件")
+    p.add_argument("--out-dir", required=True, metavar="DIR", help="输出目录")
+    p.add_argument("--gpu", type=int, metavar="N", help="绑定物理 GPU 编号")
+    p.add_argument("--device", choices=["cuda", "cpu", "auto"], default="cuda",
+                   help="传给 worker 的 torch device（默认 cuda）")
+    p.add_argument("--subtype", default="PCM_24", metavar="FMT",
+                   help="输出位深：PCM_16 / PCM_24（默认）/ FLOAT")
+    p.add_argument("--dry-run", action="store_true", help="只打印将要执行的命令")
+    p.add_argument("--json", action="store_true", help="输出 worker 的完整收据（JSON）")
+    p.set_defaults(func=cmd_separate)
+
+    # ---- mix ----
+    p = sub.add_parser(
+        "mix",
+        help="把编辑后的人声混回原曲",
+        description=(
+            "两种模式：\n"
+            "  delta  原曲 + (编辑后人声 − 原始人声)，区间外逐样本不变（默认，推荐）\n"
+            "  stems  编辑后人声×增益 + 伴奏×增益，适合同时重调平衡"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "例子（delta，推荐）：\n"
+            "  song-edit mix --mix 原曲.wav \\\n"
+            "      --vocals-original outputs/song/vocals.wav \\\n"
+            "      --vocals-edited   outputs/song/vocals_edited.wav \\\n"
+            "      --accompaniment   outputs/song/accompaniment.wav \\\n"
+            "      --out 成品.wav\n\n"
+            "说明：\n"
+            "  * delta 模式会用最小二乘从 (人声+伴奏) 与 原曲 反推尺度，\n"
+            "    所以分离时是否降过增益都不需要手动补偿\n"
+            "  * --accompaniment 只用于估尺度；不提供时按 1.0 处理\n"
+            "  * 峰值超过 --ceiling 时整体降增益，不做硬限幅"
+        ),
+    )
+    p.add_argument("--mix", required=True, metavar="WAV", help="原始混音")
+    p.add_argument("--vocals-original", required=True, metavar="WAV",
+                   help="原始人声轨（分离产物）")
+    p.add_argument("--vocals-edited", required=True, metavar="WAV",
+                   help="编辑后的人声轨（edit / melody 的产物）")
+    p.add_argument("--out", required=True, metavar="PATH", help="成品输出路径")
+    p.add_argument("--accompaniment", metavar="WAV",
+                   help="伴奏轨，仅用于 delta 模式自动估计尺度")
+    p.add_argument("--mode", choices=["delta", "stems"], default="delta",
+                   help="delta=只加人声变化量（默认）；stems=两轨直接相加")
+    p.add_argument("--scale", type=float, metavar="S",
+                   help="手动指定人声→混音的尺度，覆盖自动估计")
+    p.add_argument("--vocal-gain", type=float, default=0.0, metavar="DB",
+                   help="stems 模式下的人声增益（dB，默认 0）")
+    p.add_argument("--accomp-gain", type=float, default=0.0, metavar="DB",
+                   help="stems 模式下的伴奏增益（dB，默认 0）")
+    p.add_argument("--ceiling", type=float, default=-0.1, metavar="DBFS",
+                   help="输出峰值上限（默认 -0.1 dBFS）")
     p.set_defaults(func=cmd_mix)
 
-    p = sub.add_parser("interval", help="只校验区间时长")
-    p.add_argument("--vocals", required=True)
-    p.add_argument("--start", type=float, required=True)
-    p.add_argument("--end", type=float, required=True)
+    # ---- interval ----
+    p = sub.add_parser(
+        "interval",
+        help="只校验区间时长",
+        description="检查区间是否在 2–15 秒内，不加载任何模型。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="例子：\n  song-edit interval --vocals vocals.wav --start 69.66 --end 83.18",
+    )
+    p.add_argument("--vocals", required=True, metavar="WAV", help="音频文件（只读文件头取时长）")
+    p.add_argument("--start", type=float, required=True, metavar="SEC", help="区间起点（秒）")
+    p.add_argument("--end", type=float, required=True, metavar="SEC", help="区间终点（秒）")
     p.set_defaults(func=cmd_interval)
+
+    # ---- check ----
+    p = sub.add_parser(
+        "check",
+        help="检查环境与权重",
+        description=(
+            "分别检查：改词（envs/yingmusic）、改旋律（envs/soulx）、"
+            "分离（envs/yingmusic + MelBandRoformer 权重）。\n"
+            "缺什么会直接给出修复命令。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.set_defaults(func=cmd_check)
 
     return parser
 

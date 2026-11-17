@@ -112,6 +112,14 @@ song-edit melody ... --dry-run                     # 只算不合成，打印音
 | `melody` | 改旋律（SoulX-SVS） |
 | `mix` | 差分混音回原曲 |
 
+每个子命令都有完整帮助和可复制示例：
+
+```bash
+song-edit --help            # 总览 + 常用流程
+song-edit melody --help     # 单命令的全部参数与示例
+song-edit --version
+```
+
 辅助脚本（不属于主流程）：
 
 | 脚本 | 作用 |
