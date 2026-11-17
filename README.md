@@ -28,9 +28,14 @@
 ### 1. 主环境（torch-free）
 
 ```bash
-uv sync --extra dsp          # numpy / soundfile / librosa / pyloudnorm
-uv sync --extra plot         # 可选：scripts/plot_f0.py 用
+uv sync --extra dsp                     # numpy / soundfile / librosa / pyloudnorm
+uv sync --extra dsp --extra plot        # 再加：scripts/plot_f0.py 用
+uv sync --extra dsp --extra gui         # 再加：web 界面
 ```
+
+> `uv sync` 是**严格同步**：它会把环境对齐到「这次声明的 extra」，没写的会被卸掉。
+> 所以加装功能时要把已有的 extra 一起写上，或者直接用
+> `uv pip install -e ".[dsp,gui]"` 一次装全。
 
 ### 2. 模型专用环境（每个上游库一个）
 
@@ -106,8 +111,8 @@ song-edit melody ... --dry-run                     # 只算不合成，打印音
 除了命令行，还有一套本地 web 界面：波形上拖区间、填词、拖音符、A/B 试听、一键混音。
 
 ```bash
-uv sync --extra gui          # 或 uv pip install -e ".[gui]"
-song-edit gui                # 默认 http://127.0.0.1:8770/
+uv sync --extra dsp --extra gui    # 注意两个都要写；或 uv pip install -e ".[dsp,gui]"
+song-edit gui                      # 默认 http://127.0.0.1:8770/
 ```
 
 **远程使用**（GPU 在服务器、人在别处）——服务默认只绑 `127.0.0.1`，
