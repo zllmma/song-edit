@@ -27,7 +27,6 @@ const state = {
   mode: 'notes',
   last: null,         // { kind, result }
   tab: 'lyric',
-  pct: { shown: 0, target: 0 },
   sourceMix: null,     // 从「打开整首歌 → 分离」走过来时记住原曲，混音默认填它
   separatedDir: null,  // 那次分离的产出目录，用来判断当前文件还是不是同一路
   history: [],         // 打开过的文件，给「← 返回」用
@@ -524,41 +523,28 @@ function appendLog(entries) {
   box.scrollTop = box.scrollHeight;
 }
 
-function setProgressUI(snap) {
-  state.pct.target = snap.pct || 0;
-  const bar = $('bar');
-  bar.className = 'bar-fill';
-  if (snap.status === 'done') bar.classList.add('done');
-  if (snap.status === 'failed') bar.classList.add('failed');
-
-  const stage = $('job-stage');
+/** 任务头：状态 + 当前阶段 + 已用时间。
+ *
+ * 这里刻意不放进度条：模型那一段（占全程 90%）内部没有中间输出，画出来的
+ * 百分比只能是按时间硬爬的，看着准其实不准。阶段文字和秒表才是真信息。
+ */
+function renderJobHead(snap) {
   const names = { queued: '排队中', running: '运行中', done: '完成', failed: '失败', cancelled: '已取消' };
+  const stage = $('job-stage');
+  stage.className = 'job-stage ' + (snap.status || '');
   stage.innerHTML = `<b>${esc(names[snap.status] || snap.status)}</b> · ${esc(snap.stage || '')}`;
-  $('job-elapsed').textContent = snap.elapsed_s ? snap.elapsed_s.toFixed(1) + ' s' : '';
+  $('job-elapsed').textContent = snap.elapsed_s ? `已用 ${snap.elapsed_s.toFixed(1)} s` : '';
 }
-
-// 进度条爬行：模型内部没有中间输出，靠这个让界面看起来是活的
-setInterval(() => {
-  if (state.pct.shown < state.pct.target) {
-    state.pct.shown = Math.min(state.pct.target, state.pct.shown + 0.012);
-  } else if (state.running) {
-    // 阶段内缓慢逼近下一档，永远不自己走到 100%
-    state.pct.shown = Math.min(state.pct.shown + 0.0016, Math.max(state.pct.target, 0.92));
-  }
-  $('bar').style.width = (state.pct.shown * 100).toFixed(1) + '%';
-}, 160);
 
 async function submitJob(kind, params) {
   if (state.job && state.job.source) state.job.source.close();
   if (params.gpu == null) delete params.gpu;
 
   clearLog();
-  state.pct.shown = 0;
-  state.pct.target = 0;
   state.running = true;
   $('btn-cancel').disabled = false;
   updateButtons();
-  setProgressUI({ status: 'queued', stage: '提交中', pct: 0, elapsed_s: 0 });
+  renderJobHead({ status: 'queued', stage: '提交中', elapsed_s: 0 });
 
   let job;
   try {
@@ -570,7 +556,7 @@ async function submitJob(kind, params) {
     state.running = false;
     $('btn-cancel').disabled = true;
     updateButtons();
-    setProgressUI({ status: 'failed', stage: err.message, pct: 0, elapsed_s: 0 });
+    renderJobHead({ status: 'failed', stage: err.message, elapsed_s: 0 });
     toast(err.message, 'err');
     return;
   }
@@ -588,7 +574,7 @@ function attachEvents(jobId, since) {
   source.onmessage = (ev) => {
     let snap;
     try { snap = JSON.parse(ev.data); } catch (_) { return; }
-    setProgressUI(snap);
+    renderJobHead(snap);
     if (snap.log && snap.log.length) appendLog(snap.log);
     state.cursor = snap.next_seq;
     if (snap.status === 'done' || snap.status === 'failed' || snap.status === 'cancelled') {
@@ -607,7 +593,6 @@ function attachEvents(jobId, since) {
 
 function finishJob(snap) {
   state.running = false;
-  state.pct.target = snap.pct || 1;
   $('btn-cancel').disabled = true;
   updateButtons();
 
