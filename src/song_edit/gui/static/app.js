@@ -140,7 +140,19 @@ function drawWave(cv, mins, maxs) {
   }
 }
 
+/** 正在播的就是当前打开的文件吗？换文件或暂停时播放头就不该出现。 */
+function isPlayingCurrent() {
+  return Boolean(audio.dataset.path) &&
+    audio.dataset.path === state.path &&
+    !audio.paused;
+}
+
 function drawOverlay() {
+  drawOverviewOverlay();
+  drawDetailOverlay();
+}
+
+function drawOverviewOverlay() {
   const { ctx, w, h } = fitCanvas($('overview-overlay'));
   ctx.clearRect(0, 0, w, h);
   if (!state.duration) return;
@@ -156,7 +168,7 @@ function drawOverlay() {
     ctx.fillRect(x1 - 1, 0, 2, h);
   }
 
-  if (audio.dataset.path && audio.dataset.path === state.path && !audio.paused) {
+  if (isPlayingCurrent()) {
     const x = (audio.currentTime / state.duration) * w;
     ctx.strokeStyle = '#7fd3ff';
     ctx.lineWidth = 1;
@@ -165,6 +177,32 @@ function drawOverlay() {
     ctx.lineTo(x + 0.5, h);
     ctx.stroke();
   }
+}
+
+/** 选区细节那条：坐标轴是 [sel.start, sel.end]，不是整首歌。 */
+function drawDetailOverlay() {
+  const { ctx, w, h } = fitCanvas($('detail-overlay'));
+  ctx.clearRect(0, 0, w, h);
+  if (!state.sel.active || !isPlayingCurrent()) return;
+
+  const span = state.sel.end - state.sel.start;
+  if (span <= 0.02) return;
+
+  const t = audio.currentTime;
+  if (t < state.sel.start || t > state.sel.end) return;
+
+  const x = ((t - state.sel.start) / span) * w;
+
+  // 已播过的一小段给层淡蓝，比一根孤零零的线更容易看出进度
+  ctx.fillStyle = 'rgba(127, 211, 255, .09)';
+  ctx.fillRect(0, 0, x, h);
+
+  ctx.strokeStyle = '#7fd3ff';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x + 0.5, 0);
+  ctx.lineTo(x + 0.5, h);
+  ctx.stroke();
 }
 
 /* ------------------------------------------------------------------ */
