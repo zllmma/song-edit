@@ -158,17 +158,38 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
     # ----------------------------------------------------------------------
     # 音频读取
     # ----------------------------------------------------------------------
+    # 界面同一时刻只看一个文件，把解码结果缓存一份：拖选区时不用反复读盘。
+    # MP3 每次 open 都要重新解析 ID3（慢，而且 libmpg123 会重复刷标签警告），
+    # 缓存之后放大选区是微秒级。只保留当前一个文件，245s 立体声约 86MB。
+    clip_cache: dict[str, tuple[tuple[int, int], audio.Clip]] = {}
+
+    def current_clip(path: Path) -> audio.Clip:
+        stat = path.stat()
+        signature = (stat.st_mtime_ns, stat.st_size)
+        cached = clip_cache.get(str(path))
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        clip = audio.load(path)
+        clip_cache.clear()
+        clip_cache[str(path)] = (signature, clip)
+        return clip
+
     @app.post("/api/probe")
     def probe(body: ProbeIn) -> dict[str, Any]:
+        """打开文件：元信息 + 全曲波形包络，一次读盘出全。"""
         p = resolve(body.path)
         if p.suffix.lower() not in AUDIO_EXTS:
             raise HTTPException(400, f"不支持的音频格式：{p.suffix or '(无后缀)'}")
         try:
-            info = audio.probe_info(p)
+            clip = current_clip(p)
         except Exception as exc:  # soundfile 对坏文件会抛各种异常
             raise HTTPException(400, f"读不了这个文件：{exc}") from exc
-        mins, maxs = audio.peaks(p, body.n)
-        return {"path": str(p), **info, "peaks": {"min": mins, "max": maxs}}
+        mins, maxs = audio.envelope(clip, body.n)
+        return {
+            "path": str(p),
+            **audio.describe(clip),
+            "peaks": {"min": mins, "max": maxs},
+        }
 
     @app.post("/api/peaks")
     def peaks(body: PeaksIn) -> dict[str, Any]:
@@ -176,7 +197,13 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
         p = resolve(body.path)
         if body.end <= body.start:
             raise HTTPException(400, "选区终点必须大于起点")
-        mins, maxs = audio.peaks(p, body.n, start=body.start, end=body.end)
+        try:
+            clip = current_clip(p)
+        except Exception as exc:
+            raise HTTPException(400, f"读不了这个文件：{exc}") from exc
+        if body.start >= clip.duration:
+            raise HTTPException(400, f"选区起点超出文件时长（{clip.duration:.2f}s）")
+        mins, maxs = audio.envelope(clip, body.n, start=body.start, end=body.end)
         return {"start": body.start, "end": body.end, "min": mins, "max": maxs}
 
     @app.get("/api/media")

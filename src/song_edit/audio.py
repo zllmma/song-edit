@@ -98,8 +98,8 @@ def probe_duration(path: str | Path) -> float:
     return info.frames / info.samplerate
 
 
-def peaks(
-    path: str | Path,
+def envelope(
+    clip: Clip,
     n_buckets: int = 1600,
     *,
     start: float | None = None,
@@ -107,27 +107,29 @@ def peaks(
 ) -> tuple[list[float], list[float]]:
     """把波形压成 n_buckets 个 (最小值, 最大值) 包络点，给界面画图用。
 
-    界面上「全曲概览」和「选区放大」是两个分辨率，所以这里支持 start/end
-    只统计一段。返回 (mins, maxs)，长度相同；样本数不足时桶数会变少，
-    调用方按 len() 判断即可。
-
     用最小值/最大值而不是单一幅值，是因为不对称波形（加了失真或单极性偏移）
     用幅值画会失真，而 min/max 是 DAW 里的标准画法。
+
+    start/end 是秒，只统计这一段——界面上「全曲概览」和「选区放大」是两个
+    分辨率。返回的 (mins, maxs) 长度相同；样本不足时桶数会变少，调用方按
+    len() 判断即可。
     """
     if n_buckets < 1:
         raise ValueError(f"n_buckets 必须为正，收到 {n_buckets}")
 
-    clip = to_mono(load(path))
-    mono = clip.samples[:, 0]
     sr = clip.sr
-    n_total = len(mono)
+    n_total = len(clip)
 
     i0 = 0 if start is None else int(round(max(0.0, start) * sr))
     i1 = n_total if end is None else int(round(end * sr))
-    i0 = min(i0, n_total)
+    i0 = min(max(i0, 0), n_total)
     i1 = min(max(i1, i0), n_total)
-    seg = mono[i0:i1]
-    n = len(seg)
+
+    # 先按索引切片再降声道：整首歌 86MB，选区可能只有十几秒，
+    # 每次都全量 mean 一遍会让「拖选区」明显卡顿。
+    seg = clip.samples[i0:i1]
+    mono = seg.mean(axis=1) if seg.shape[1] > 1 else seg[:, 0]
+    n = len(mono)
     if n == 0:
         return [], []
 
@@ -146,17 +148,40 @@ def peaks(
     return np.round(mins, 4).tolist(), np.round(maxs, 4).tolist()
 
 
-def probe_info(path: str | Path) -> dict:
-    """时长 / 采样率 / 声道数 / 峰值，界面加载文件时一次问全。"""
-    info = sf.info(str(path))
-    clip = load(path)
+def peaks(
+    path: str | Path,
+    n_buckets: int = 1600,
+    *,
+    start: float | None = None,
+    end: float | None = None,
+) -> tuple[list[float], list[float]]:
+    """envelope 的便捷版：自己读文件。界面请用 envelope 复用已读入的 Clip。"""
+    if n_buckets < 1:  # 参数错了就别去读盘
+        raise ValueError(f"n_buckets 必须为正，收到 {n_buckets}")
+    return envelope(load(path), n_buckets, start=start, end=end)
+
+
+def describe(clip: Clip) -> dict:
+    """界面上方那行元信息：时长 / 采样率 / 声道 / 峰值。"""
+    peak = peak_linear(clip)
     return {
-        "duration_s": info.frames / info.samplerate,
-        "sample_rate": info.samplerate,
-        "channels": info.channels,
-        "peak_dbfs": round(20 * float(np.log10(max(peak_linear(clip), 1e-12))), 2),
-        "format": info.format,
+        "duration_s": round(clip.duration, 6),
+        "sample_rate": clip.sr,
+        "channels": clip.channels,
+        "peak_dbfs": round(20 * float(np.log10(max(peak, 1e-12))), 2),
     }
+
+
+def probe(path: str | Path, n_buckets: int = 2000) -> dict:
+    """一次读盘拿到界面需要的全部信息：元信息 + 波形包络。
+
+    以前界面分两步问（元信息 + 包络），同一个文件要 open 三遍：sf.info 一遍、
+    算峰值一遍、算包络一遍。MP3 每遍还要重新解析 ID3，既慢又重复刷解码器的
+    警告，所以合并成一次读取。
+    """
+    clip = load(path)
+    mins, maxs = envelope(clip, n_buckets)
+    return {**describe(clip), "peaks": {"min": mins, "max": maxs}}
 
 
 # --------------------------------------------------------------------------

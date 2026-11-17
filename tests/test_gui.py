@@ -200,6 +200,42 @@ def test_peaks_clamps_bucket_count() -> None:
     assert len(mins) <= 1000
 
 
+def test_envelope_matches_peaks() -> None:
+    """envelope 和 peaks 必须是同一条路径算出来的，不能有微小差异。"""
+    TMP.mkdir(parents=True, exist_ok=True)
+    path = TMP / "env.wav"
+    audio.save(path, tone(2.0))
+    clip = audio.load(path)
+    assert audio.envelope(clip, 64) == audio.peaks(path, 64)
+
+
+def test_probe_reads_once() -> None:
+    """probe 一次读盘要同时给出元信息和包络。"""
+    TMP.mkdir(parents=True, exist_ok=True)
+    path = TMP / "probe.wav"
+    audio.save(path, tone(2.0, channels=2))
+
+    info = audio.probe(path, 64)
+    assert info["channels"] == 2
+    assert abs(info["duration_s"] - 2.0) < 1e-3
+    assert len(info["peaks"]["min"]) == 64
+    # 0.5 振幅的正弦，峰值就是 -6.02 dBFS
+    assert abs(info["peak_dbfs"] - (-6.02)) < 0.05
+
+
+def test_describe_peak_uses_all_channels() -> None:
+    """单声道峰值不能靠平均声道算，否则左右反相会被算成静音。"""
+    TMP.mkdir(parents=True, exist_ok=True)
+    path = TMP / "anti.wav"
+    a = tone(1.0, channels=1)
+    flip = np.stack([a.samples[:, 0], -a.samples[:, 0]], axis=1).astype(np.float32)
+    audio.save(path, Clip(flip, SR))
+
+    info = audio.describe(audio.load(path))
+    # 两声道完全反相，平均是 0，但真实峰值仍是 0.5
+    assert abs(info["peak_dbfs"] - (-6.02)) < 0.05
+
+
 def test_peaks_rejects_zero_buckets() -> None:
     try:
         audio.peaks("whatever.wav", 0)
