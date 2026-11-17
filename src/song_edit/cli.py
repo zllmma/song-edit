@@ -132,10 +132,18 @@ def _build_melody_plan(args: argparse.Namespace) -> MelodyPlan:
               if getattr(args, k) not in (None, False)]
     if getattr(args, "notes_file", None):
         chosen.append("notes")
-    if len(chosen) != 1:
+
+    if not chosen:
+        # 只跑 --dry-run 时允许不带操作：那就是「把谱面抽出来看看」
+        if getattr(args, "dry_run", False):
+            return MelodyPlan.identity()
         raise MelodyError(
-            f"必须且只能指定一个旋律操作，收到：{chosen or '无'}"
+            "必须指定一个旋律操作：--transpose / --scale / --invert / "
+            "--retrograde / --notes（只分析谱面就加 --dry-run）"
         )
+    if len(chosen) > 1:
+        raise MelodyError(f"只能指定一个旋律操作，收到：{chosen}")
+
     kind = chosen[0]
     if kind == "transpose":
         return MelodyPlan.transpose(args.transpose)
@@ -413,7 +421,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vocals", required=True, metavar="WAV", help="纯人声文件")
     p.add_argument("--start", type=float, required=True, metavar="SEC", help="区间起点（秒）")
     p.add_argument("--end", type=float, required=True, metavar="SEC", help="区间终点（秒）")
-    g = p.add_mutually_exclusive_group(required=True)
+    # 不是 required：单独跑 --dry-run 时不带操作 = 只把谱面抽出来看看。
+    # 真正「必须给一个操作」的检查在 _build_melody_plan 里，它能区分
+    # 「漏了操作」和「只想分析」两种情况。
+    g = p.add_mutually_exclusive_group()
     g.add_argument("--transpose", type=int, metavar="N", help="整体移调 N 个半音（负数向下）")
     g.add_argument("--scale", choices=["major", "minor", "pentatonic", "chromatic"],
                    help="把每个音映射到指定音阶内")

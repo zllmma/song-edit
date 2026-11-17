@@ -82,7 +82,11 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
             "--start", _num(p["start"]),
             "--end", _num(p["end"]),
         ]
-        if op == "transpose":
+        if op is None:
+            # 不指定操作 + dry_run = 只分析谱面，CLI 会自己用 identity
+            if not p.get("dry_run"):
+                raise JobError("melody 任务要么给旋律操作，要么带 dry_run 只分析")
+        elif op == "transpose":
             argv += ["--transpose", str(int(plan["value"]))]
         elif op == "scale":
             argv += ["--scale", str(plan["value"])]

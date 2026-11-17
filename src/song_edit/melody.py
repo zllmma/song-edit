@@ -47,6 +47,11 @@ class MelodyPlan:
         return cls("scale", name)
 
     @classmethod
+    def identity(cls) -> "MelodyPlan":
+        """不改任何音高。只用于「只分析谱面」的场景（--dry-run 且没给操作）。"""
+        return cls("none")
+
+    @classmethod
     def invert(cls) -> "MelodyPlan":
         return cls("invert")
 
@@ -61,6 +66,8 @@ class MelodyPlan:
         return cls("notes", [int(v) for v in values])
 
     def describe(self) -> str:
+        if self.kind == "none":
+            return "不修改（只分析）"
         if self.kind == "transpose":
             return f"整体移调 {self.value:+d} 半音"
         if self.kind == "scale":
@@ -106,6 +113,9 @@ def _nearest_in_scale(p: int, pcs: frozenset[int]) -> int:
 
 def apply_plan(plan: MelodyPlan, score: Score) -> dict[int, int]:
     """返回 {token_index: 新音高}，只包含需要改动的 token。"""
+    if plan.kind == "none":
+        return {}
+
     orig = score.token_pitches
     voiced = _voiced_indices(score)
     out: dict[int, int] = {}

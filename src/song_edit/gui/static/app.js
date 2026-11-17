@@ -1195,8 +1195,7 @@ function submitAnalyze() {
     vocals: state.path,
     start: state.sel.start,
     end: state.sel.end,
-    // dry-run 只是借道把谱面抽出来，plan 用什么都行，界面只取 orig
-    plan: { kind: 'transpose', value: 1 },
+    // 不带 plan：dry-run 时 CLI 用 identity，日志里才不会写「移调 +1 半音」
     dry_run: true,
     gpu: gpuValue(),
   });

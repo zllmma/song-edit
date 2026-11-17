@@ -99,6 +99,25 @@ def test_build_melody_dry_run() -> None:
     assert "--dry-run" in args
 
 
+def test_build_melody_analysis_only() -> None:
+    """不带操作 + dry_run = 只分析谱面，命令行里不该出现任何变换参数。"""
+    args = _cli_args(build_argv("melody", {
+        "vocals": "a.wav", "start": 1.0, "end": 5.0, "dry_run": True,
+    }))
+    assert "--dry-run" in args
+    for flag in ("--transpose", "--scale", "--invert", "--retrograde", "--notes"):
+        assert flag not in args, f"只分析时不该带 {flag}"
+
+
+def test_build_melody_needs_plan_or_dry_run() -> None:
+    try:
+        build_argv("melody", {"vocals": "a.wav", "start": 1.0, "end": 5.0})
+    except JobError as exc:
+        assert "dry_run" in str(exc)
+    else:
+        raise AssertionError("没操作又没 dry_run 应该拒绝")
+
+
 def test_build_separate() -> None:
     args = _cli_args(build_argv("separate", {
         "input": "song.wav", "out_dir": "out/sep", "device": "cuda", "gpu": 1,
