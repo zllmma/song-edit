@@ -134,6 +134,23 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
     app.state.manager = manager
     app.state.roots = roots
 
+    @app.middleware("http")
+    async def freshen_static(request: Request, call_next):
+        """前端资源不让浏览器自作主张缓存。
+
+        Starlette 只发 ETag / Last-Modified，没有 Cache-Control，浏览器会
+        按「距今多久」猜一个过期时间。结果就是改了 app.js、刷新页面却还是
+        旧代码，新加的按钮带着 HTML 里写死的 disabled，怎么点都没反应。
+
+        no-cache 不是「不缓存」，是「每次使用前必须拿 ETag 验一下」——
+        没变化就是 304，几乎没开销。
+        """
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     # ----------------------------------------------------------------------
     # 路径白名单
     # ----------------------------------------------------------------------

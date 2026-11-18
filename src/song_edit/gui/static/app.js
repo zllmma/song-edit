@@ -248,7 +248,7 @@ function hasSelection() {
 function updateSelInfo() {
   const el = $('selinfo');
   if (!state.sel.active) {
-    el.textContent = '未选区';
+    el.textContent = '未选区（拖波形或填时间）';
     el.className = '';
     $('detail-range').textContent = '';
     return;
