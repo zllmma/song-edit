@@ -19,6 +19,7 @@
     <input id="file" type="file" accept="audio/*" hidden>
     <button id="btn-sep" title="把整首歌拆成人声 + 伴奏">分离</button>
     <button id="btn-download" title="把当前打开的音频存到本地" disabled>下载</button>
+    <button id="btn-history" title="查看所有运行记录">历史</button>
     <select id="gpu" title="绑定物理 GPU"></select>
     <span id="fmeta" style="color:var(--dim);font-size:11px;font-family:var(--mono)"></span>
   </header>
@@ -203,6 +204,16 @@
         <button id="sep-run" class="primary">开始分离</button>
       </div>
     </div>
+  </div>
+</div>
+
+<div id="history-dialog" hidden>
+  <div class="modal-box" style="width:min(880px,94vw);max-height:82vh">
+    <div class="modal-head">
+      <span>运行历史</span>
+      <button id="hist-close">×</button>
+    </div>
+    <div id="hist-list" style="overflow-y:auto"></div>
   </div>
 </div>
 

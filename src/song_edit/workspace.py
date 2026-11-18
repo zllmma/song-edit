@@ -210,6 +210,69 @@ def read_index() -> list[dict[str, Any]]:
     return rows
 
 
+# --------------------------------------------------------------------------
+# 缓存清理
+# --------------------------------------------------------------------------
+def dir_size(path: Path) -> int:
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def cache_entries() -> list[Path]:
+    """`cache/<kind>/<sha8>/` 下的每一条。"""
+    root = OUTPUTS / "cache"
+    if not root.is_dir():
+        return []
+    return sorted(p for kind in root.iterdir() if kind.is_dir()
+                  for p in kind.iterdir() if p.is_dir())
+
+
+def referenced_cache() -> set[Path]:
+    """所有 manifest 里 artifacts.pre 指到的目录——这些不能删。"""
+    refs: set[Path] = set()
+    for meta in OUTPUTS.glob(f"*/*/*/{MANIFEST}"):
+        try:
+            art = json.loads(meta.read_text(encoding="utf-8")).get("artifacts") or {}
+        except (json.JSONDecodeError, OSError):
+            continue
+        # 一次运行会用到两份缓存：被编辑片段的、音色参考片段的
+        for key in ("pre", "prompt_pre"):
+            value = art.get(key)
+            if not value:
+                continue
+            try:
+                refs.add(Path(value).resolve())
+            except OSError:
+                continue
+    return refs
+
+
+def cache_stats() -> dict[str, Any]:
+    entries = cache_entries()
+    refs = referenced_cache()
+    orphans = [e for e in entries if e.resolve() not in refs]
+    return {
+        "entries": len(entries),
+        "referenced": len(entries) - len(orphans),
+        "orphans": len(orphans),
+        "total_bytes": sum(dir_size(e) for e in entries),
+        "orphan_bytes": sum(dir_size(e) for e in orphans),
+    }
+
+
+def prune_cache(*, dry_run: bool = False) -> dict[str, Any]:
+    """删掉没有被任何 run 引用的缓存。只影响下次预处理的速度。"""
+    import shutil
+
+    refs = referenced_cache()
+    orphans = [e for e in cache_entries() if e.resolve() not in refs]
+    freed = 0
+    for entry in orphans:
+        freed += dir_size(entry)
+        if not dry_run:
+            shutil.rmtree(entry, ignore_errors=True)
+    return {"removed": len(orphans), "freed_bytes": freed, "dry_run": dry_run}
+
+
 def rebuild_index() -> int:
     """扫所有 manifest 重建索引。返回写入条数。"""
     if INDEX.is_file():

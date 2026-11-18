@@ -355,6 +355,33 @@ def cmd_edit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fmt_size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def cmd_cache(args: argparse.Namespace) -> int:
+    if args.prune:
+        result = workspace.prune_cache(dry_run=args.dry_run)
+        verb = "将删掉" if args.dry_run else "已删掉"
+        print(f"{verb} {result['removed']} 个缓存条目，"
+              f"释放 {_fmt_size(result['freed_bytes'])}")
+        if args.dry_run:
+            print("（dry-run，没有真正删除；去掉 --dry-run 才执行）")
+        return 0
+
+    stats = workspace.cache_stats()
+    print(f"缓存 {stats['entries']} 个条目，共 {_fmt_size(stats['total_bytes'])}")
+    print(f"  被引用 {stats['referenced']} 个")
+    print(f"  孤儿   {stats['orphans']} 个，{_fmt_size(stats['orphan_bytes'])}")
+    if stats["orphans"]:
+        print("\n清掉这些孤儿：song-edit cache --prune")
+    return 0
+
+
 def cmd_gui(args: argparse.Namespace) -> int:
     try:
         import uvicorn
@@ -610,6 +637,27 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.set_defaults(func=cmd_check)
+
+    # ---- cache ----
+    p = sub.add_parser(
+        "cache",
+        help="查看或清理预处理缓存",
+        description=(
+            "改旋律的谱面缓存在 outputs/cache/ 下，按片段内容寻址，跨运行复用。\n"
+            "删掉只影响下次预处理的速度，不影响任何已经产出的 wav。"
+        ),
+        epilog=(
+            "例子：\n"
+            "  song-edit cache              # 看占用\n"
+            "  song-edit cache --prune      # 删掉没被任何运行引用的\n"
+            "  song-edit cache --prune --dry-run"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--prune", action="store_true",
+                   help="删掉没有被任何运行引用的缓存条目")
+    p.add_argument("--dry-run", action="store_true", help="只报告，不真删")
+    p.set_defaults(func=cmd_cache)
 
     # ---- gui ----
     p = sub.add_parser(

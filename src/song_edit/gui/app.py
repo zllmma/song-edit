@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .. import audio, curve
+from .. import audio, curve, workspace
 from .jobs import REPO, JobError, JobManager
 
 AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif"})
@@ -396,6 +396,20 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
             "residual_head": res_head,
             "residual_tail": res_tail,
         }
+
+    @app.get("/api/history")
+    def history(limit: int = 200) -> list[dict[str, Any]]:
+        """运行历史。读 index.jsonl，不扫盘。"""
+        rows = workspace.read_index()
+        rows.reverse()                      # 最新的在前
+        out: list[dict[str, Any]] = []
+        for row in rows[: max(1, min(limit, 1000))]:
+            item = dict(row)
+            rel = item.get("out")
+            if rel:
+                item["out"] = str((workspace.OUTPUTS / rel).resolve())
+            out.append(item)
+        return out
 
     @app.post("/api/melody/curve")
     def melody_curve(body: CurveIn) -> dict[str, Any]:

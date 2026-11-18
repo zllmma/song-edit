@@ -364,13 +364,40 @@ pre.log .sys { color: #6b7a90; }
 .toast.ok { border-left-color: var(--ok); }
 @keyframes slide { from { transform: translateY(8px); opacity: 0; } }
 
+.hist-row {
+  display: grid;
+  grid-template-columns: 56px 84px 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 7px 12px;
+  border-bottom: 1px solid #1a1e25;
+  font-size: 12px;
+  cursor: pointer;
+}
+.hist-row:hover { background: var(--panel-2); }
+.hist-kind {
+  font-size: 10px;
+  padding: 2px 0;
+  border-radius: 3px;
+  text-align: center;
+  color: #cbd5e3;
+}
+.hist-kind.k-separate { background: #24303f; color: #8fb8e0; }
+.hist-kind.k-edit { background: #2f2a20; color: #e0c08f; }
+.hist-kind.k-melody { background: #252f22; color: #b5d08f; }
+.hist-kind.k-mix { background: #2f2430; color: #d0a0d0; }
+.hist-when { color: var(--dim); font-family: var(--mono); font-size: 11px; }
+.hist-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-actions { display: flex; gap: 4px; }
+.hist-actions button { height: 22px; padding: 0 7px; font-size: 11px; }
+
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #2c313b; border-radius: 5px; }
 ::-webkit-scrollbar-thumb:hover { background: #3a4150; }
 
 /* ---------------- 浏览弹窗 ---------------- */
-#browser, #sep-dialog {
+#browser, #sep-dialog, #history-dialog {
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, .62);
