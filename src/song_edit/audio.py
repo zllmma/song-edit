@@ -557,6 +557,72 @@ def match_loudness(
 # --------------------------------------------------------------------------
 # 组装辅助
 # --------------------------------------------------------------------------
+def align_voiced(
+    new_audio: Clip,
+    reference: Clip,
+    *,
+    match_reference_loudness: bool = True,
+    max_stretch: float = 0.0,
+) -> tuple[Clip, float, dict]:
+    """把生成片段按「发声段」对齐到参考区间，两端补静音。
+
+    不能简单地 trim 完再拉伸到整段长度——那等于把静音的时间也分摊到歌声
+    上。实测留 0.84 秒静音时，歌声被拉长 14.6%，明显走样。
+
+    这里的做法是：只把「生成的发声段」缩放到「参考的发声段」，静音部分按
+    参考区间的位置补零。这样拉伸比反映的是真实的内容长度差。
+
+    返回 (对齐后的片段, 拉伸比, 细节)。
+    """
+    ref_bounds = voiced_bounds(reference)
+    if ref_bounds is None:
+        raise ValueError("参考区间整段是静音，没法对齐")
+    gen_bounds = voiced_bounds(new_audio)
+    if gen_bounds is None:
+        raise ValueError("生成的片段是静音，无法拼接")
+
+    r0 = int(round(ref_bounds[0] * reference.sr))
+    r1 = int(round(ref_bounds[1] * reference.sr))
+    r0 = min(max(r0, 0), len(reference))
+    r1 = min(max(r1, r0), len(reference))
+    target_len = r1 - r0
+    if target_len <= 0:
+        raise ValueError("参考区间的发声段为空")
+
+    g0 = int(round(gen_bounds[0] * new_audio.sr))
+    g1 = int(round(gen_bounds[1] * new_audio.sr))
+    voiced = Clip(new_audio.samples[g0:g1].copy(), new_audio.sr)
+    if len(voiced) == 0:
+        raise ValueError("生成的片段是静音，无法拼接")
+
+    fitted, rate = fit_to_length(
+        voiced, target_len, tolerance_samples=int(0.005 * reference.sr),
+    )
+    if max_stretch > 0 and abs(rate - 1.0) > max_stretch:
+        raise ValueError(
+            f"生成片段发声段 {len(voiced) / reference.sr:.2f}s，"
+            f"参考发声段 {target_len / reference.sr:.2f}s，"
+            f"偏差 {rate - 1:+.1%} 超过允许的 ±{max_stretch:.0%}，"
+            "建议调整新词字数或重选区间"
+        )
+
+    if match_reference_loudness:
+        ref_voiced = Clip(reference.samples[r0:r1].copy(), reference.sr)
+        fitted = match_loudness(fitted, ref_voiced)
+
+    out = np.zeros((len(reference), reference.channels), dtype=np.float32)
+    out[r0:r0 + len(fitted)] = fitted.samples
+
+    detail = {
+        "ref_voiced_s": round(target_len / reference.sr, 4),
+        "gen_voiced_s": round(len(voiced) / reference.sr, 4),
+        "ref_head_silence_s": round(ref_bounds[0], 4),
+        "ref_tail_silence_s": round(reference.duration - ref_bounds[1], 4),
+        "stretch_ratio": round(rate, 5),
+    }
+    return Clip(out, reference.sr), rate, detail
+
+
 def replace_region(
     base: Clip,
     start: float,
@@ -567,7 +633,11 @@ def replace_region(
     match_reference_loudness: bool = True,
     max_stretch: float = 0.0,
 ) -> tuple[Clip, dict]:
-    """完整走一遍「适配 + 拼接」，返回 (结果, 报告)。
+    """完整走一遍「对齐 + 拼接」，返回 (结果, 报告)。
+
+    对齐是按「发声段」做的（见 align_voiced）：只缩放真正唱歌的部分，
+    两端静音按参考区间的位置补零。所以 stretch_ratio 现在反映的是内容
+    长度的真实差异，不再被静音时长污染。
 
     Args:
         max_stretch: >0 时，拉伸比超出该范围就拒绝，避免把词拉变形。
@@ -586,20 +656,13 @@ def replace_region(
     if new_audio.channels != base.channels:
         new_audio = to_channels(new_audio, base.channels)
 
-    trimmed = trim_silence(new_audio)
-    if len(trimmed) == 0:
-        raise ValueError("生成的片段是静音，无法拼接")
-
-    fitted, rate = fit_to_length(trimmed, region_len, tolerance_samples=int(0.005 * base.sr))
-    if max_stretch > 0 and abs(rate - 1.0) > max_stretch:
-        raise ValueError(
-            f"生成片段时长偏差 {rate - 1:+.1%} 超过允许的 ±{max_stretch:.0%}，"
-            "建议调整新词字数或重选区间"
-        )
-
-    if match_reference_loudness:
-        original_region = Clip(base.samples[i0:i1].copy(), base.sr)
-        fitted = match_loudness(fitted, original_region)
+    reference = Clip(base.samples[i0:i1].copy(), base.sr)
+    fitted, rate, detail = align_voiced(
+        new_audio,
+        reference,
+        match_reference_loudness=match_reference_loudness,
+        max_stretch=max_stretch,
+    )
 
     mixed = splice(base, fitted, start, end, crossfade_s=crossfade_s)
     report = {
@@ -607,11 +670,11 @@ def replace_region(
         "region_len_samples": region_len,
         "region_len_s": round(region_len / base.sr, 4),
         "generated_len_s": round(new_audio.duration, 4),
-        "trimmed_len_s": round(trimmed.duration, 4),
         "stretch_ratio": round(rate, 5),
         "crossfade_s": crossfade_s,
         "loudness_matched": match_reference_loudness,
         "output_len_samples": len(mixed),
+        **detail,
     }
     return mixed, report
 

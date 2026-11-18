@@ -143,7 +143,8 @@ def test_replace_region() -> None:
 
     assert len(out) == len(base)
     assert audio.assert_outside_unchanged(base, out, 2.0, 4.0)
-    for key in ("region", "stretch_ratio", "output_len_samples", "trimmed_len_s"):
+    for key in ("region", "stretch_ratio", "output_len_samples",
+                "gen_voiced_s", "ref_voiced_s", "ref_head_silence_s"):
         assert key in report, key
     assert report["output_len_samples"] == len(base)
     assert abs(report["stretch_ratio"] - 1.0) < 0.06, report["stretch_ratio"]
@@ -155,7 +156,7 @@ def test_replace_region_rejects_bad_stretch() -> None:
     try:
         audio.replace_region(base, 1.0, 3.0, too_short, max_stretch=0.2)
     except ValueError as e:
-        assert "时长偏差" in str(e), e
+        assert "偏差" in str(e), e
     else:
         raise AssertionError("应该因为拉伸比过大而拒绝")
 
@@ -261,6 +262,45 @@ def test_replace_region_resamples() -> None:
 
 # --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
+def test_align_voiced_ignores_silence_padding() -> None:
+    """参考区间两端有静音时，只缩放发声段，不能把歌声一起拉长。
+
+    旧做法是 trim 完再拉伸到整段长度：这里 4 秒的歌声会被拉到 8 秒，
+    拉伸比 2.0，完全走样。
+    """
+    ref = concat(silence(2.0), tone(4.0, amp=0.3), silence(2.0))
+    gen = concat(silence(0.5), tone(4.0, freq=330.0, amp=0.3), silence(0.5))
+
+    fitted, rate, detail = audio.align_voiced(gen, ref, max_stretch=0.1)
+
+    assert len(fitted) == len(ref)
+    assert abs(rate - 1.0) < 0.02, f"发声段一样长却拉了 {rate:.3f} 倍"
+    assert abs(detail["ref_head_silence_s"] - 2.0) < 0.05, detail
+    assert abs(detail["gen_voiced_s"] - 4.0) < 0.05, detail
+
+
+def test_align_voiced_without_silence() -> None:
+    """参考区间贴紧发声时，行为退化成「按内容长度对齐」。"""
+    ref = tone(4.0)
+    gen = concat(silence(0.2), tone(3.9, amp=0.3), silence(0.2))
+
+    fitted, rate, detail = audio.align_voiced(gen, ref, max_stretch=0.1)
+
+    assert len(fitted) == len(ref)
+    assert abs(rate - 4.0 / 3.9) < 0.02, rate
+    assert detail["ref_head_silence_s"] < 0.05, detail
+
+
+def test_align_voiced_rejects_silent_generation() -> None:
+    ref = tone(3.0)
+    try:
+        audio.align_voiced(silence(3.0), ref)
+    except ValueError as exc:
+        assert "静音" in str(exc)
+    else:
+        raise AssertionError("全静音的生成片段应该被拒绝")
+
+
 def test_voiced_bounds() -> None:
     """首尾静音的边界判定：trim 和 GUI 的「去静音」共用同一份逻辑。"""
     quiet = silence(0.5)
