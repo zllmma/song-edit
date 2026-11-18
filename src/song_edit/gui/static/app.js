@@ -291,6 +291,7 @@ async function trimSelection() {
         path: state.path,
         start: state.sel.start,
         end: state.sel.end,
+        threshold_db: parseFloat($('trim-threshold').value),
       }),
     });
 
@@ -306,10 +307,20 @@ async function trimSelection() {
 
     const head = data.removed_head;
     const tail = data.removed_tail;
+    const left = Math.max(data.residual_head || 0, data.residual_tail || 0);
+
     if (head < 0.005 && tail < 0.005) {
       toast('两端本来就没有静音');
     } else if (data.duration < 2) {
       toast(`去完只剩 ${data.duration.toFixed(2)}s，短于 2s 下限`, 'err');
+    } else if (left > 0.15) {
+      // 到边界了还剩一截：多半是底噪还在阈值之上，提示换严格档
+      toast(
+        `去掉了 ${head.toFixed(2)}s / ${tail.toFixed(2)}s，` +
+        `但两端还各剩 ${(data.residual_head || 0).toFixed(2)}s / ` +
+        `${(data.residual_tail || 0).toFixed(2)}s 没裁掉，可以换「严格 −32」再试`,
+        'err',
+      );
     } else {
       toast(`去掉开头 ${head.toFixed(2)}s、结尾 ${tail.toFixed(2)}s`, 'ok');
     }

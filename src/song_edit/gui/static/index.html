@@ -50,6 +50,11 @@
       </span>
       <button id="btn-trim" title="把选区两端贴到实际发声的位置，中间不动"
               disabled>✂ 去首尾静音</button>
+      <select id="trim-threshold" title="静音判定阈值：越高裁得越狠，但也可能切掉轻的气声">
+        <option value="-40">标准 −40</option>
+        <option value="-32">严格 −32</option>
+        <option value="-48">宽松 −48</option>
+      </select>
       <span class="sep">|</span>
       <span id="selinfo">未选区</span>
       <span class="sep">|</span>

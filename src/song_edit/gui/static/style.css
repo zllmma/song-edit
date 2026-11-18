@@ -140,6 +140,12 @@ select {
   background: var(--panel-2);
 }
 .transport .nudge:hover:not(:disabled) { color: var(--text); border-color: #3a4150; }
+#trim-threshold {
+  height: 24px;
+  padding: 0 2px;
+  font-size: 11px;
+  color: var(--dim);
+}
 .transport .time-in input::-webkit-outer-spin-button,
 .transport .time-in input::-webkit-inner-spin-button { opacity: .35; }
 #selinfo { font-family: var(--mono); }

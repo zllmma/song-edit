@@ -376,12 +376,25 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
 
         new_start = round(body.start + bounds[0], 3)
         new_end = round(body.start + bounds[1], 3)
+
+        # 再量一次，看还有多少没裁掉。判断依据是「这个阈值下已经到边界了，
+        # 但实际还有更低电平的残留」——用户可以据此换更严格的档位。
+        residual = audio.voiced_bounds(
+            audio.slice_clip(clip, new_start, new_end), margin_s=0.0,
+        )
+        res_head = res_tail = 0.0
+        if residual is not None:
+            res_head = round(residual[0], 3)
+            res_tail = round((new_end - new_start) - residual[1], 3)
+
         return {
             "start": new_start,
             "end": new_end,
             "removed_head": round(bounds[0], 3),
             "removed_tail": round(body.end - body.start - bounds[1], 3),
             "duration": round(new_end - new_start, 3),
+            "residual_head": res_head,
+            "residual_tail": res_tail,
         }
 
     @app.post("/api/melody/curve")
