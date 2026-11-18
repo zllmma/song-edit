@@ -15,9 +15,9 @@ import logging
 import sys
 from pathlib import Path
 
-from . import audio
+from . import audio, workspace
 from .constants import MAX_INTERVAL_S, MIN_INTERVAL_S
-from .pipeline import EditError, default_workdir, edit_melody, edit_vocals
+from .pipeline import EditError, edit_melody, edit_vocals
 from . import mix as mix_mod
 from .melody import MelodyError, MelodyPlan
 from . import separate as sep_mod
@@ -57,8 +57,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
+def _separate_out_dir(args: argparse.Namespace) -> Path:
+    """没指定输出目录时，落到 outputs/<歌名>/stems/。"""
+    if args.out_dir:
+        return Path(args.out_dir)
+    source = Path(args.input)
+    return workspace.title_dir(workspace.title_for(source)) / "stems"
+
+
 def cmd_separate(args: argparse.Namespace) -> int:
-    out_dir = Path(args.out_dir)
+    out_dir = _separate_out_dir(args)
     if args.dry_run:
         print("（dry-run，不会真正分离）")
         print(f"  输入   {args.input}")
@@ -66,6 +74,11 @@ def cmd_separate(args: argparse.Namespace) -> int:
         print(f"  GPU    {args.gpu if args.gpu is not None else '默认'}")
         print(f"  命令   {' '.join(sep_mod.build_command(Path(args.input), out_dir, device=args.device))}")
         return 0
+    if not args.out_dir:
+        workspace.ensure_title(
+            workspace.title_for(Path(args.input)), source=args.input,
+        )
+
     try:
         result = sep_mod.separate_tracks(
             args.input, out_dir, gpu=args.gpu, device=args.device, subtype=args.subtype
@@ -74,8 +87,34 @@ def cmd_separate(args: argparse.Namespace) -> int:
         print(f"✖ {exc}", file=sys.stderr)
         return 1
 
+    # 分离也记一条索引：GUI 的列表要能列出「这首歌分离过」
+    try:
+        title = workspace.detect_title(result.vocals) or workspace.title_for(Path(args.input))
+        workspace.append_index({
+            "run": workspace.new_run_id("separate", None, {"input": str(Path(args.input).resolve())}),
+            "title": title,
+            "kind": "separate",
+            "out": str(result.vocals.resolve().relative_to(workspace.OUTPUTS.resolve())),
+            "stems": {
+                "vocals": str(result.vocals.resolve()),
+                "accompaniment": str(result.accompaniment.resolve()),
+            },
+            "duration_s": result.duration_s,
+        })
+    except (ValueError, OSError):
+        pass   # 用户自己指定的 out-dir 在 outputs 外时不索引
+
     if args.json:
-        print(json.dumps(result.receipt, ensure_ascii=False, indent=2))
+        print(json.dumps({
+            "vocals": str(result.vocals.resolve()),
+            "accompaniment": str(result.accompaniment.resolve()),
+            "sample_rate": result.sr,
+            "channels": result.channels,
+            "duration_s": result.duration_s,
+            "gain_applied": result.gain_applied,
+            "elapsed_s": result.elapsed_s,
+            "receipt": result.receipt,
+        }, ensure_ascii=False, indent=2))
         return 0
     print(f"✅ 分离完成：{out_dir}")
     print(f"   人声   {result.vocals}")
@@ -87,13 +126,26 @@ def cmd_separate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mix_out_path(args: argparse.Namespace) -> Path:
+    """没指定输出时就落到 outputs/<歌名>/mixes/<run_id>/final_mix.wav。"""
+    if args.out:
+        return Path(args.out)
+    source = Path(args.vocals_original)
+    title = workspace.detect_title(source)
+    if title is None:
+        title = workspace.title_for(source)
+    run_id = workspace.new_run_id("mix", None, {"mode": args.mode})
+    return workspace.run_dir(title, "mixes", run_id) / "final_mix.wav"
+
+
 def cmd_mix(args: argparse.Namespace) -> int:
+    out_path = _mix_out_path(args)
     try:
         result = mix_mod.mix_back(
             args.mix,
             args.vocals_original,
             args.vocals_edited,
-            args.out,
+            out_path,
             accompaniment_path=args.accompaniment,
             mode=args.mode,
             scale=args.scale,
@@ -105,10 +157,24 @@ def cmd_mix(args: argparse.Namespace) -> int:
         print(f"✖ {exc}", file=sys.stderr)
         return 1
 
+    try:
+        title = workspace.detect_title(out_path) or workspace.title_for(Path(args.vocals_original))
+        workspace.append_index({
+            "run": out_path.parent.name,
+            "title": title,
+            "kind": "mix",
+            "mode": result.mode,
+            "out": str(out_path.resolve().relative_to(workspace.OUTPUTS.resolve())),
+            "duration_s": result.stats["duration_s"],
+            "params": {"mode": args.mode, "scale": result.scale},
+        })
+    except (ValueError, OSError):
+        pass
+
     if args.json:
         print(json.dumps({
             "version": 1,
-            "output": str(Path(args.out).resolve()),
+            "output": str(out_path.resolve()),
             "mode": result.mode,
             "scale": result.scale,
             "peak_before_dbfs": round(result.peak_before_dbfs, 2),
@@ -118,7 +184,7 @@ def cmd_mix(args: argparse.Namespace) -> int:
         }, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"✅ 混音完成：{args.out}")
+    print(f"✅ 混音完成：{out_path}")
     print(f"   模式     {result.mode}   尺度 s={result.scale}")
     print(f"   时长     {result.stats['duration_s']}s")
     print(f"   峰值     {result.peak_before_dbfs:+.2f} → {result.peak_after_dbfs:+.2f} dBFS"
@@ -244,7 +310,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         except (IntervalError, ValueError) as exc:
             print(f"✖ {exc}")
             return 1
-        wd = args.workdir or default_workdir(Path(args.vocals), start, end, args.seed)
+        wd = args.workdir or "自动（outputs/<歌名>/edits/<时间戳>_<区间>_<参数>/）"
         print("（dry-run，不会真正生成）")
         print(f"  输入   {args.vocals}  {dur:.2f}s")
         print(f"  区间   {start:.2f} – {end:.2f}s（{end - start:.2f}s）")
@@ -462,7 +528,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--input", required=True, metavar="WAV", help="要分离的混音文件")
-    p.add_argument("--out-dir", required=True, metavar="DIR", help="输出目录")
+    p.add_argument("--out-dir", metavar="DIR",
+                   help="输出目录（默认 outputs/<歌名>/stems/）")
     p.add_argument("--gpu", type=int, metavar="N", help="绑定物理 GPU 编号")
     p.add_argument("--device", choices=["cuda", "cpu", "auto"], default="cuda",
                    help="传给 worker 的 torch device（默认 cuda）")
@@ -501,7 +568,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="原始人声轨（分离产物）")
     p.add_argument("--vocals-edited", required=True, metavar="WAV",
                    help="编辑后的人声轨（edit / melody 的产物）")
-    p.add_argument("--out", required=True, metavar="PATH", help="成品输出路径")
+    p.add_argument("--out", metavar="PATH",
+                   help="成品输出路径（默认 outputs/<歌名>/mixes/<时间戳>_mix_<hash>/final_mix.wav）")
     p.add_argument("--accompaniment", metavar="WAV",
                    help="伴奏轨，仅用于 delta 模式自动估计尺度")
     p.add_argument("--mode", choices=["delta", "stems"], default="delta",

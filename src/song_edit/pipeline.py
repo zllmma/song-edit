@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import audio
+from . import audio, workspace
 from .audio import DEFAULT_CROSSFADE_S, DEFAULT_SR, Clip
 from .melody import MelodyPlan
 from .validate import validate_interval
@@ -33,7 +33,6 @@ from .yingmusic import (
 log = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_OUT_ROOT = REPO / "outputs"
 
 PROGRESS_ENV = "SONG_EDIT_PROGRESS"
 
@@ -82,9 +81,62 @@ def _file_fingerprint(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
-def default_workdir(vocals_path: Path, start: float, end: float, seed: int) -> Path:
-    job = f"{start:.2f}-{end:.2f}_s{seed}"
-    return DEFAULT_OUT_ROOT / vocals_path.stem / job
+def _prepare_run(
+    vocals_path: Path,
+    kind: str,
+    interval: tuple[float, float],
+    params: dict,
+    *,
+    workdir: str | Path | None,
+) -> tuple[Path, str | None, str | None]:
+    """决定这次运行往哪写，返回 (目录, run_id, title)。
+
+    显式给了 workdir 就完全听用户的（不推断 title、也不写索引）；
+    否则落到 `outputs/<title>/edits/<run_id>/`——每次运行一个不可变目录，
+    同区间换参数不会互相覆盖。
+    """
+    if workdir is not None:
+        path = Path(workdir)
+        path.mkdir(parents=True, exist_ok=True)
+        return path, None, None
+
+    title = workspace.detect_title(vocals_path)
+    source = None
+    if title is None:
+        title = workspace.title_for(vocals_path)
+        source = vocals_path
+    workspace.ensure_title(title, source=source)
+
+    run_id = workspace.new_run_id(kind, interval, params)
+    return workspace.run_dir(title, "edits", run_id), run_id, title
+
+
+def _make_index_entry(
+    manifest: dict,
+    *,
+    run_id: str,
+    title: str,
+    kind: str,
+    out_path: Path,
+    params: dict,
+    warnings: list[str],
+) -> dict:
+    """索引里的一行摘要。GUI 列表读这个，不扫盘。"""
+    try:
+        rel = out_path.resolve().relative_to(workspace.OUTPUTS.resolve())
+    except (ValueError, OSError):
+        rel = out_path
+    return {
+        "run": run_id,
+        "title": title,
+        "kind": kind,
+        "interval": manifest["interval"],
+        "params": params,
+        "out": str(rel),
+        "duration_s": manifest["output"]["duration_s"],
+        "warnings": warnings,
+        "splice": manifest.get("splice", {}),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -134,8 +186,17 @@ def edit_vocals(
 
     start, end = validate_interval(start, end, audio_duration=base.duration)
 
-    workdir = Path(workdir) if workdir else default_workdir(vocals_path, start, end, seed)
-    workdir.mkdir(parents=True, exist_ok=True)
+    params = {
+        "ref_text": ref_text,
+        "gen_text": gen_text,
+        "seed": seed,
+        "nfe_step": nfe_step,
+        "cfg_strength": cfg_strength,
+        "t_shift": t_shift,
+    }
+    workdir, run_id, title = _prepare_run(
+        vocals_path, "edit", (start, end), params, workdir=workdir,
+    )
 
     # 2) 切出要重唱的那一段（两端各 10ms 淡入淡出，避免切点爆音）
     _progress("slice", 0.06, f"切出 {start:.2f}–{end:.2f}s")
@@ -237,6 +298,14 @@ def edit_vocals(
         "timings_s": timings,
         "warnings": warn,
     }
+    if run_id and title:
+        entry = _make_index_entry(
+            manifest, run_id=run_id, title=title, kind="edit",
+            out_path=out_path, params=params, warnings=warn,
+        )
+        manifest["index"] = entry
+        workspace.append_index(entry)
+
     if save_intermediates:
         (workdir / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -321,10 +390,6 @@ def pick_prompt_window(base: Clip, span: tuple[float, float], *, min_gap_s: floa
     return max(cands, key=lambda w: _voiced_ratio(audio.slice_clip(base, *w)))
 
 
-def default_melody_workdir(vocals_path: Path, start: float, end: float) -> Path:
-    return DEFAULT_OUT_ROOT / vocals_path.stem / f"melody_{start:.2f}-{end:.2f}"
-
-
 def edit_melody(
     vocals_path: str | Path,
     start: float,
@@ -376,20 +441,25 @@ def edit_melody(
     timings["load"] = round(time.time() - t0, 3)
     start, end = validate_interval(start, end, audio_duration=base.duration)
 
-    workdir = Path(workdir) if workdir else default_melody_workdir(vocals_path, start, end)
-    workdir.mkdir(parents=True, exist_ok=True)
+    params = {
+        "plan": {"kind": plan.kind, "value": plan.value},
+        "control": control,
+        "fp16": fp16,
+    }
+    workdir, run_id, title = _prepare_run(
+        vocals_path, "melody", (start, end), params, workdir=workdir,
+    )
 
-    # 1) 切出要改的片段
+    # 1) 切出要改的片段。segment.wav 同时是缓存键，所以总是落盘
     _progress("slice", 0.05, f"切出 {start:.2f}–{end:.2f}s")
     t0 = time.time()
     segment = audio.slice_clip(base, start, end)
     seg_path = workdir / "segment.wav"
-    if save_intermediates:
-        audio.save(seg_path, segment)
+    audio.save(seg_path, segment)
     timings["slice"] = round(time.time() - t0, 3)
 
-    # 2) 谱（缓存）
-    pre_dir = workdir / "pre"
+    # 2) 谱。按片段内容寻址，放在 outputs/cache/pre/ 下跨 run 复用
+    pre_dir = workspace.cache_dir("pre", seg_path)
     meta_path = pre_dir / "metadata.json"
     t0 = time.time()
     if meta_path.is_file() and not force_reprocess:
@@ -462,7 +532,7 @@ def edit_melody(
     prompt_info: dict = {}
     if prompt_wav is not None:
         prompt_audio = Path(prompt_wav)
-        prompt_pre = workdir / "prompt_pre"
+        prompt_pre = workspace.cache_dir("pre", prompt_audio)
         if (prompt_pre / "metadata.json").is_file() and not force_reprocess:
             prompt_meta = prompt_pre / "metadata.json"
         else:
@@ -479,7 +549,7 @@ def edit_melody(
             prompt_audio = workdir / "prompt.wav"
             if not prompt_audio.exists() or force_reprocess:
                 audio.save(prompt_audio, audio.slice_clip(base, *win))
-            prompt_pre = workdir / "prompt_pre"
+            prompt_pre = workspace.cache_dir("pre", prompt_audio)
             if (prompt_pre / "metadata.json").is_file() and not force_reprocess:
                 prompt_meta = prompt_pre / "metadata.json"
             else:
@@ -569,7 +639,23 @@ def edit_melody(
         },
         "timings_s": timings,
         "warnings": warn,
+        "artifacts": {
+            "run_dir": str(workdir),
+            "segment": str(seg_path),
+            "pre": str(pre_dir),
+            "target": str(target_path),
+            "synthesis": str(gen.path),
+        },
     }
+
+    if run_id and title:
+        entry = _make_index_entry(
+            manifest, run_id=run_id, title=title, kind="melody",
+            out_path=out_path, params=params, warnings=warn,
+        )
+        manifest["index"] = entry
+        workspace.append_index(entry)
+
     if save_intermediates:
         (workdir / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

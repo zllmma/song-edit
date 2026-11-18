@@ -146,12 +146,30 @@ def _follow_stats(target: Curve, actual: Curve) -> dict:
     }
 
 
-def melody_curves(workdir: str | Path) -> dict:
-    """读一个改旋律工作区，返回三条曲线 + 跟随度统计。"""
-    workdir = Path(workdir)
-    pre = workdir / "pre" / "metadata.json"
-    target = workdir / "target.json"
-    generated = workdir / "svs" / "generated.wav"
+def _artifacts(run_dir: Path) -> tuple[Path, Path, Path]:
+    """从 manifest 里找出 谱面 / 目标谱 / 合成音频 的位置。
+
+    新结构把预处理缓存放到了 outputs/cache/pre/<sha>/，路径不能靠拼；
+    老结构（pre/ 就在工作区里）也能读，所以 artifacts 缺失时回退。
+    """
+    manifest_path = run_dir / "manifest.json"
+    art: dict = {}
+    if manifest_path.is_file():
+        try:
+            art = json.loads(manifest_path.read_text(encoding="utf-8")).get("artifacts") or {}
+        except json.JSONDecodeError:
+            art = {}
+
+    pre_dir = Path(art.get("pre") or run_dir / "pre")
+    target = Path(art.get("target") or run_dir / "target.json")
+    synthesis = Path(art.get("synthesis") or run_dir / "svs" / "generated.wav")
+    return pre_dir / "metadata.json", target, synthesis
+
+
+def melody_curves(run_dir: str | Path) -> dict:
+    """读一次改旋律运行的目录，返回三条曲线 + 跟随度统计。"""
+    run_dir = Path(run_dir)
+    pre, target, generated = _artifacts(run_dir)
 
     for path, what in ((pre, "原曲谱"), (target, "目标谱"), (generated, "合成音频")):
         if not path.is_file():

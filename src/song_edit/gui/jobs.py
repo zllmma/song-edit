@@ -107,12 +107,9 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
             argv += ["--dry-run"]
 
     elif kind == "separate":
-        argv = [
-            "separate",
-            "--input", str(p["input"]),
-            "--out-dir", str(p["out_dir"]),
-            "--json",
-        ]
+        argv = ["separate", "--input", str(p["input"]), "--json"]
+        if p.get("out_dir"):
+            argv += ["--out-dir", str(p["out_dir"])]
         if p.get("device"):
             argv += ["--device", str(p["device"])]
 

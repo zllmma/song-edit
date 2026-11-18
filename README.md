@@ -68,29 +68,33 @@ scripts/libs.py sync         # 按锁还原（默认只打印命令）
 
 ## 快速开始
 
+产物按「一首歌一个目录、一次运行一个不可变子目录」组织，具体见下面的
+「产物目录」一节。
+
 ```bash
 # 0) 检查环境
 song-edit check
 
-# 1) 分离
-song-edit separate --input 歌.wav --out-dir outputs/song --gpu 2
+# 1) 分离（缺省落到 outputs/<歌名>_<hash>/stems/）
+song-edit separate --input 歌.wav --gpu 2
 
 # 2) 改词（保留原旋律，区间 2–15s）
 song-edit edit \
-  --vocals outputs/song/vocals.wav \
+  --vocals outputs/歌_a1b2c3d4/stems/vocals.wav \
   --start 69.66 --end 83.18 \
   --ref-text "我愿变成童话里 你爱的那个天使|张开双手 变成翅膀守护你" \
   --gen-text "我愿变成神话里 你爱的那个精灵|张开双手 变成翅膀陪伴你" \
-  --gpu 2 --out outputs/song/vocals_edited.wav
+  --gpu 2
 
-# 3) 混回原曲
+# 3) 混回原曲（缺省落到 outputs/<歌名>_<hash>/mixes/<时间戳>_mix_<hash>/）
 song-edit mix \
   --mix 歌.wav \
-  --vocals-original outputs/song/vocals.wav \
-  --vocals-edited   outputs/song/vocals_edited.wav \
-  --accompaniment   outputs/song/accompaniment.wav \
-  --out outputs/song/final.wav
+  --vocals-original outputs/歌_a1b2c3d4/stems/vocals.wav \
+  --vocals-edited \
+  outputs/歌_a1b2c3d4/edits/20261118-081502_69.66-83.18_edit_1e57/edited_vocals.wav
 ```
+
+`<歌名>_<hash>` 和 run 目录名都会打印在命令输出里，`ls outputs/` 也一眼能看到。
 
 改旋律：
 
@@ -203,6 +207,38 @@ song-edit/
 ├── models.lock.json    权重清单
 └── libs.lock.json      上游库版本锁
 ```
+
+---
+
+## 产物目录
+
+```
+outputs/
+├── index.jsonl                      每次运行追加一行摘要
+├── cache/                           整个目录可以删，只影响下次重跑速度
+│   └── pre/<片段sha8>/              ASR 谱面 + F0
+└── <歌名>_<hash>/                   一首歌一个，与输入文件名无关
+    ├── title.json                   源文件与 sha
+    ├── stems/{vocals,accompaniment}.wav
+    ├── edits/20261118-081502_69.66-83.18_transpose2_a3f1/
+    │   ├── manifest.json            参数、sha256、耗时、产物路径
+    │   ├── segment.wav
+    │   ├── target.json
+    │   ├── svs/generated.wav
+    │   └── edited_vocals.wav
+    └── mixes/20261118-090045_full_mix_5b2e/final_mix.wav
+```
+
+几条设计取舍：
+
+- **title 从源混音派生**，一次分离之后固定。旧结构按输入文件名分目录，
+  编辑一次之后输入从 `vocals.wav` 变成 `edited_vocals.wav`，同一首歌会被
+  拆成两棵树。
+- **run 目录不可变**，同区间换参数不会互相覆盖，目录名里带时间、区间和
+  参数，`ls` 就能看懂。
+- **缓存和产物分开**，`cache/` 按片段内容寻址，跨 run 复用；删了只影响速度。
+- **`index.jsonl` 是唯一索引**，GUI 的列表和清理都读它，不扫盘；坏了可以
+  从各 run 的 `manifest.json` 重建。
 
 ---
 

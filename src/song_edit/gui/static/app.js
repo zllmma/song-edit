@@ -861,10 +861,9 @@ function showSeparateResult(snap) {
   const r = snap.result || {};
   const area = $('result-area');
   area.innerHTML = '';
-  // 产出路径是固定约定，比解析 worker receipt 可靠
-  const dir = ((snap.params && snap.params.out_dir) || '').replace(/\/$/, '');
-  const vocals = dir ? `${dir}/vocals.wav` : (r.vocals || '');
-  const accomp = dir ? `${dir}/accompaniment.wav` : (r.accompaniment || '');
+  // --json 现在直接给绝对路径，不用再靠 out_dir 拼
+  const vocals = r.vocals || '';
+  const accomp = r.accompaniment || '';
   area.appendChild(card('分离完成', `
     <div class="kv">
       <div class="k">人声</div><div class="v">${esc(vocals)}</div>
@@ -881,6 +880,7 @@ function showSeparateResult(snap) {
       已自动切到人声轨，现在可以选 2–15 秒的区间改词或改旋律。
     </p>
   `));
+  state.separatedDir = dirOf(vocals);
   bindResultButtons(area);
   openFile(vocals, { pushHistory: true, fromResult: true });
 }
@@ -1631,7 +1631,8 @@ async function checkSeparateTarget() {
   const warn = $('sep-warn');
   const target = $('sep-outdir').value.trim();
   if (!target) {
-    warn.textContent = '';
+    warn.textContent = '留空会自动放到 outputs/<歌名>/stems/';
+    warn.style.color = 'var(--dim)';
     return;
   }
   try {
@@ -1760,11 +1761,12 @@ function bindAll() {
 
   $('sep-run').addEventListener('click', () => {
     if (!state.path) return;
-    const outDir = $('sep-outdir').value.trim() || 'outputs/audio/separated';
+    const outDir = $('sep-outdir').value.trim();
     state.sourceMix = state.path;   // 混音时默认填它
-    state.separatedDir = outDir;
     $('sep-dialog').hidden = true;
-    submitJob('separate', { input: state.path, out_dir: outDir, gpu: gpuValue() });
+    const params = { input: state.path, gpu: gpuValue() };
+    if (outDir) params.out_dir = outDir;   // 留空 = 后端自动落到 stems/
+    submitJob('separate', params);
   });
 
   const closeSeparate = () => { $('sep-dialog').hidden = true; };
