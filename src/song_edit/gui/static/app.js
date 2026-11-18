@@ -278,6 +278,49 @@ function syncInputs() {
   endEl.value = fmtSec(state.sel.end);
 }
 
+/** 把选区两端贴到真正发声的地方。中间不动，只收两头。 */
+async function trimSelection() {
+  if (!hasSelection()) return;
+  const btn = $('btn-trim');
+  btn.disabled = true;
+  btn.textContent = '计算中…';
+  try {
+    const data = await api('/api/trim', {
+      method: 'POST',
+      body: JSON.stringify({
+        path: state.path,
+        start: state.sel.start,
+        end: state.sel.end,
+      }),
+    });
+
+    state.sel.start = data.start;
+    state.sel.end = data.end;
+    state.sel.active = true;
+
+    drawOverlay();
+    updateSelInfo();
+    syncInputs();
+    refreshDetail();
+    invalidateMelody();
+
+    const head = data.removed_head;
+    const tail = data.removed_tail;
+    if (head < 0.005 && tail < 0.005) {
+      toast('两端本来就没有静音');
+    } else if (data.duration < 2) {
+      toast(`去完只剩 ${data.duration.toFixed(2)}s，短于 2s 下限`, 'err');
+    } else {
+      toast(`去掉开头 ${head.toFixed(2)}s、结尾 ${tail.toFixed(2)}s`, 'ok');
+    }
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    btn.disabled = !hasSelection();
+    btn.textContent = '✂ 去首尾静音';
+  }
+}
+
 /** 微调选区的一个端点。50ms 一档，按毫秒取整避免连点累积浮点误差。 */
 function nudgeSelection(side, delta) {
   if (!hasSelection()) return false;
@@ -339,6 +382,7 @@ function updateButtons() {
   document.querySelectorAll('.transport .nudge').forEach((btn) => {
     btn.disabled = !hasSelection();
   });
+  $('btn-trim').disabled = !hasSelection();
   $('btn-play-all').disabled = !state.path;
   $('btn-stop').disabled = !state.path;
 }
@@ -1583,6 +1627,8 @@ async function refreshGpus() {
 /* ------------------------------------------------------------------ */
 function bindAll() {
   $('btn-open').addEventListener('click', () => openFile($('path').value.trim()));
+  $('btn-trim').addEventListener('click', trimSelection);
+
   document.querySelectorAll('.transport .nudge').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (!nudgeSelection(btn.dataset.side, parseFloat(btn.dataset.delta))) return;

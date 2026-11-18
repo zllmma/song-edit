@@ -261,6 +261,26 @@ def test_replace_region_resamples() -> None:
 
 # --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
+def test_voiced_bounds() -> None:
+    """首尾静音的边界判定：trim 和 GUI 的「去静音」共用同一份逻辑。"""
+    quiet = silence(0.5)
+    loud = tone(1.0, amp=0.3)
+    clip = Clip(np.concatenate([quiet.samples, loud.samples, quiet.samples]), SR)
+
+    bounds = audio.voiced_bounds(clip, margin_s=0.0)
+    assert bounds is not None
+    lo, hi = bounds
+    # 20ms 一帧，允许半帧误差
+    assert abs(lo - 0.5) <= 0.025, lo
+    assert abs(hi - 1.5) <= 0.025, hi
+
+    # 留余量时两端各往外推，但不会越界
+    padded = audio.voiced_bounds(clip, margin_s=0.2)
+    assert padded is not None and padded[0] <= 0.31 and padded[1] >= 1.69
+
+    assert audio.voiced_bounds(silence(1.0)) is None
+
+
 def test_mix_autodetects_accompaniment() -> None:
     """不传伴奏时应该自动找 vocals 同目录的 accompaniment.wav。
 

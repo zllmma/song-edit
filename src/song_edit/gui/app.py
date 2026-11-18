@@ -56,6 +56,14 @@ class CurveIn(BaseModel):
     output: str
 
 
+class TrimIn(BaseModel):
+    path: str
+    start: float
+    end: float
+    threshold_db: float = -40.0
+    margin_ms: float = 20.0
+
+
 def _collapse_roots(roots: list[str | Path]) -> list[Path]:
     """把根目录列表去重、去嵌套，只留最外层的那几个。
 
@@ -344,6 +352,38 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
     # ----------------------------------------------------------------------
     # 任务
     # ----------------------------------------------------------------------
+    @app.post("/api/trim")
+    def trim_selection(body: TrimIn) -> dict[str, Any]:
+        """把选区两端贴到真正发声的地方，中间不动。"""
+        p = resolve(body.path)
+        if body.end <= body.start:
+            raise HTTPException(400, "选区终点必须大于起点")
+        try:
+            clip = current_clip(p)
+        except Exception as exc:
+            raise HTTPException(400, f"读不了这个文件：{exc}") from exc
+
+        segment = audio.slice_clip(clip, body.start, body.end)
+        bounds = audio.voiced_bounds(
+            segment,
+            threshold_db=body.threshold_db,
+            margin_s=body.margin_ms / 1000.0,
+        )
+        if bounds is None:
+            raise HTTPException(
+                400, f"这段里没检测到声音（阈值 {body.threshold_db:g} dBFS）"
+            )
+
+        new_start = round(body.start + bounds[0], 3)
+        new_end = round(body.start + bounds[1], 3)
+        return {
+            "start": new_start,
+            "end": new_end,
+            "removed_head": round(bounds[0], 3),
+            "removed_tail": round(body.end - body.start - bounds[1], 3),
+            "duration": round(new_end - new_start, 3),
+        }
+
     @app.post("/api/melody/curve")
     def melody_curve(body: CurveIn) -> dict[str, Any]:
         """拿一条改旋律结果，返回原曲 / 期望 / 实际三条旋律曲线。

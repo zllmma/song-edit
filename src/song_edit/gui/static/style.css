@@ -108,8 +108,10 @@ select {
 
 .transport {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
+  row-gap: 6px;
   margin: 6px 0 2px;
   font-size: 12px;
   color: var(--dim);

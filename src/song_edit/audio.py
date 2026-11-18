@@ -276,16 +276,21 @@ def slice_clip(
     return Clip(seg, clip.sr)
 
 
-def trim_silence(
+def voiced_bounds(
     clip: Clip,
     *,
     threshold_db: float = -40.0,
     frame_s: float = 0.02,
     margin_s: float = 0.01,
-) -> Clip:
-    """裁掉首尾静音。按 20ms 帧看峰值，保留一点余量避免削掉气口。"""
+) -> tuple[float, float] | None:
+    """首尾有声部分的边界（秒，相对 clip 开头）。全静音返回 None。
+
+    按 frame_s 一帧看峰值，两头各留 margin_s 余量避免削掉气口。
+    这是 trim_silence 和「选区贴边」功能共用的判定，别各写一套。
+    """
     if len(clip) == 0:
-        return clip
+        return None
+
     frame = max(1, int(frame_s * clip.sr))
     mono = np.abs(clip.samples).max(axis=1)
     n_frames = (len(mono) + frame - 1) // frame
@@ -296,11 +301,31 @@ def trim_silence(
     thr = 10.0 ** (threshold_db / 20.0)
     loud = np.flatnonzero(frame_peak > thr)
     if loud.size == 0:
-        return Clip(np.zeros_like(clip.samples), clip.sr)
+        return None
 
     margin = int(margin_s * clip.sr)
     i0 = max(0, int(loud[0]) * frame - margin)
     i1 = min(len(clip), (int(loud[-1]) + 1) * frame + margin)
+    return i0 / clip.sr, i1 / clip.sr
+
+
+def trim_silence(
+    clip: Clip,
+    *,
+    threshold_db: float = -40.0,
+    frame_s: float = 0.02,
+    margin_s: float = 0.01,
+) -> Clip:
+    """裁掉首尾静音。按 20ms 帧看峰值，保留一点余量避免削掉气口。"""
+    bounds = voiced_bounds(
+        clip, threshold_db=threshold_db, frame_s=frame_s, margin_s=margin_s,
+    )
+    if bounds is None:
+        # 全静音：保持等长（调用方通常按长度对齐），只把内容清零
+        return Clip(np.zeros_like(clip.samples), clip.sr)
+
+    i0 = int(round(bounds[0] * clip.sr))
+    i1 = int(round(bounds[1] * clip.sr))
     return Clip(clip.samples[i0:i1].copy(), clip.sr)
 
 
