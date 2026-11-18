@@ -119,9 +119,10 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
             "--mix", str(p["mix"]),
             "--vocals-original", str(p["vocals_original"]),
             "--vocals-edited", str(p["vocals_edited"]),
-            "--out", str(p["out"]),
-            "--json",
         ]
+        if p.get("out"):
+            argv += ["--out", str(p["out"])]
+        argv.append("--json")
         if p.get("accompaniment"):
             argv += ["--accompaniment", str(p["accompaniment"])]
         if p.get("mode"):

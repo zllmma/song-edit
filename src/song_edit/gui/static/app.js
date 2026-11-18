@@ -944,7 +944,8 @@ function mixBlock() {
 
       <label class="field">输出路径</label>
       <div class="row" style="gap:6px;flex-wrap:nowrap">
-        <input id="mix-out" type="text" spellcheck="false" value="outputs/audio/final_mix.wav"
+        <input id="mix-out" type="text" spellcheck="false"
+               placeholder="留空 = outputs/<歌名>/mixes/<时间戳>_mix_<hash>/"
                style="${PATH_INPUT_STYLE}">
         <button type="button" id="mix-out-browse">浏览</button>
       </div>
@@ -1173,7 +1174,7 @@ function bindResultButtons(root) {
   if (mixBtn) {
     mixBtn.addEventListener('click', () => {
       const mixSrc = $('mix-src').value.trim();
-      const out = $('mix-out').value.trim() || 'outputs/audio/final_mix.wav';
+      const out = $('mix-out').value.trim();   // 留空 = 后端自动放到 mixes/<run>/
       if (!mixSrc) {
         toast('先填原始混音路径', 'err');
         return;
@@ -1191,10 +1192,10 @@ function bindResultButtons(root) {
         mix: mixSrc,
         vocals_original: original,
         vocals_edited: edited,
-        out,
         mode,
         gpu: state.gpu,
       };
+      if (out) params.out = out;
 
       const acc = (root.querySelector('#mix-acc') || {}).value || '';
       if (acc.trim()) params.accompaniment = acc.trim();
