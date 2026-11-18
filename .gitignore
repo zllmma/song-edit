@@ -11,3 +11,6 @@ wheels/
 uv.lock
 
 AGENTS.md
+
+# 运行产物（分离 / 编辑 / 混音都落在这里）
+outputs/
