@@ -68,8 +68,12 @@ class MelodyPlan:
 
 # --------------------------------------------------------------------------
 def _voiced_indices(score: Score) -> list[int]:
-    phonemes = score.segment["phoneme"].split()
-    return [i for i, ph in enumerate(phonemes) if ph != REST_PHONEME]
+    """发声音符槽 = 音节里那些有效音高的 token。
+
+    直接从 syllables 派生，保证「音节数」和「槽数」永远对得上——
+    以前是各自按 phoneme 扫一遍，遇到无效音高就会错位。
+    """
+    return sorted(tok for syl in score.syllables for tok in syl.token_indices)
 
 
 def slot_indices(score: Score) -> list[int]:
@@ -159,7 +163,9 @@ def check_range(
     low, high = min(pitches), max(pitches)
     if low < HARD_LO or high > HARD_HI:
         raise MelodyError(
-            f"音高 {low}–{high} 超出 MIDI 合理范围 {HARD_LO}–{HARD_HI}"
+            f"音高 {low}–{high} 超出 MIDI 合理范围 {HARD_LO}–{HARD_HI}。\n"
+            "  轮廓反转最容易撞这个：它以中位音高为轴镜像，音域跨度大的时候\n"
+            "  低音会被翻到很高。换个区间、或者改用 --transpose 试试。"
         )
     if low >= lo - tolerance and high <= hi + tolerance:
         return

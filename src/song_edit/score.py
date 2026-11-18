@@ -89,6 +89,10 @@ def parse_segment(segment: dict) -> Score:
     for i, (ph, p, t, tx) in enumerate(zip(phonemes, pitches, types, texts)):
         if ph == REST_PHONEME:
             continue
+        # 音素识别出来了但音高没测到（气声、耳语）。当休止处理，
+        # 否则移调会把它变成 0+n 这个假音高，check_range 直接炸。
+        if p <= 0:
+            continue
         if t == CONTINUATION_TYPE and syllables:
             syllables[-1].token_indices.append(i)
             syllables[-1].pitches.append(p)

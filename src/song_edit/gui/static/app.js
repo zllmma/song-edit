@@ -744,7 +744,10 @@ function finishJob(snap) {
   updateButtons();
 
   if (snap.status === 'failed') {
-    toast('任务失败：' + (snap.error || '看日志'), 'err');
+    // 退出码本身没信息量，把日志里最后一条 ✖ 捞出来
+    const lastError = [...(snap.log || [])].reverse()
+      .find((e) => /^[✖❌]/.test(e.text));
+    toast('任务失败：' + (lastError ? lastError.text.replace(/^[✖❌]\s*/, '') : (snap.error || '看日志')), 'err');
     return;
   }
   if (snap.status === 'cancelled') {
@@ -1653,6 +1656,85 @@ async function checkSeparateTarget() {
 }
 
 /* ------------------------------------------------------------------ */
+/* 历史                                                                */
+/* ------------------------------------------------------------------ */
+const KIND_NAMES = { separate: '分离', edit: '改词', melody: '改旋律', mix: '混音' };
+
+async function openHistory() {
+  const list = $('hist-list');
+  $('history-dialog').hidden = false;
+  list.innerHTML = '<div class="br-row">加载中…</div>';
+  try {
+    const rows = await api('/api/history?limit=300');
+    if (!rows.length) {
+      list.innerHTML = '<div class="br-row">还没有任何运行记录</div>';
+      return;
+    }
+    list.innerHTML = '';
+    rows.forEach((row) => list.appendChild(historyRow(row)));
+  } catch (err) {
+    list.innerHTML = '';
+    toast(err.message, 'err');
+  }
+}
+
+function historyRow(row) {
+  const el = document.createElement('div');
+  el.className = 'hist-row';
+
+  const kind = document.createElement('span');
+  kind.className = 'hist-kind k-' + row.kind;
+  kind.textContent = KIND_NAMES[row.kind] || row.kind;
+
+  const when = document.createElement('span');
+  when.className = 'hist-when';
+  when.textContent = String(row.created_at || '').replace('T', ' ').slice(5, 16);
+
+  const main = document.createElement('span');
+  main.className = 'hist-main';
+  const bits = [];
+  if (row.interval) {
+    bits.push(`${row.interval[0].toFixed(2)}–${row.interval[1].toFixed(2)}s`);
+  }
+  // run id 形如 20261118-083634_69.66-83.18_transpose2_0059，第 3 段是参数
+  const label = String(row.run || '').split('_')[2];
+  // 分离/混音的 run 里这段是 kind 本身，没必要重复显示
+  if (label && label !== 'full' && label !== row.kind) bits.push(label);
+  main.textContent = bits.join('  ') || row.title || '';
+  main.title = row.out || '';
+
+  const actions = document.createElement('span');
+  actions.className = 'hist-actions';
+  if (row.out) {
+    const play = document.createElement('button');
+    play.textContent = '▶';
+    play.title = '试听（前 30 秒）';
+    play.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      playFrom(row.out, 0, Math.min(30, row.duration_s || 30));
+    });
+
+    const open = document.createElement('button');
+    open.textContent = '↗';
+    open.title = '在波形里打开';
+    open.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      $('history-dialog').hidden = true;
+      openFile(row.out);
+    });
+    actions.append(play, open);
+  }
+
+  el.append(kind, when, main, actions);
+  el.addEventListener('click', () => {
+    if (!row.out) return;
+    $('history-dialog').hidden = true;
+    openFile(row.out);
+  });
+  return el;
+}
+
+/* ------------------------------------------------------------------ */
 /* GPU                                                                 */
 /* ------------------------------------------------------------------ */
 async function refreshGpus() {
@@ -1691,6 +1773,12 @@ function bindAll() {
   });
 
   $('btn-download').addEventListener('click', () => downloadFile(state.path));
+
+  $('btn-history').addEventListener('click', openHistory);
+  $('hist-close').addEventListener('click', () => { $('history-dialog').hidden = true; });
+  $('history-dialog').addEventListener('click', (e) => {
+    if (e.target.id === 'history-dialog') $('history-dialog').hidden = true;
+  });
   $('btn-back').addEventListener('click', () => {
     const previous = state.history.pop();
     if (previous) openFile(previous, { pushHistory: false, fromResult: true });

@@ -472,6 +472,11 @@ def edit_melody(
     _progress("plan", 0.38, "计算新音高")
 
     score = load_score(meta_path)
+    if not score.syllables:
+        raise EditError(
+            "这段没有识别出有效音节（音高全是 0，可能是气声或纯静音）。"
+            "换个区间再试。"
+        )
     orig_pitches = [s.pitch for s in score.syllables]
 
     # 3) 算新音高
@@ -485,7 +490,7 @@ def edit_melody(
     try:
         check_range(new_pitches, lo=lo, hi=hi)
     except MelodyError as exc:
-        raise EditError(str(exc)) from exc
+        raise EditError(f"{exc}\n（当前操作：{plan.describe()}）") from exc
 
     stats = summarise(orig_pitches, new_pitches)
     log.info("旋律：%s | 音节 %d | 中位 %s → %s",
@@ -643,6 +648,7 @@ def edit_melody(
             "run_dir": str(workdir),
             "segment": str(seg_path),
             "pre": str(pre_dir),
+            "prompt_pre": str(prompt_pre),
             "target": str(target_path),
             "synthesis": str(gen.path),
         },
