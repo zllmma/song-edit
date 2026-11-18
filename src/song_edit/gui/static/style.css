@@ -370,7 +370,7 @@ pre.log .sys { color: #6b7a90; }
 ::-webkit-scrollbar-thumb:hover { background: #3a4150; }
 
 /* ---------------- 浏览弹窗 ---------------- */
-#browser {
+#browser, #sep-dialog {
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, .62);

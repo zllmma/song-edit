@@ -1614,6 +1614,43 @@ async function browseTo(path) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 分离                                                                */
+/* ------------------------------------------------------------------ */
+function openSeparateDialog() {
+  if (!state.path) {
+    toast('先打开一个混音文件', 'err');
+    return;
+  }
+  $('sep-input').textContent = state.path;
+  $('sep-dialog').hidden = false;
+  checkSeparateTarget();
+}
+
+/** 目标目录已存在就提醒会覆盖——以前这是 window.confirm 干的活。 */
+async function checkSeparateTarget() {
+  const warn = $('sep-warn');
+  const target = $('sep-outdir').value.trim();
+  if (!target) {
+    warn.textContent = '';
+    return;
+  }
+  try {
+    await api('/api/browse?path=' + encodeURIComponent(target));
+    warn.textContent = '⚠ 这个目录已存在，里面的 vocals.wav / accompaniment.wav 会被覆盖';
+    warn.style.color = 'var(--sel)';
+  } catch (err) {
+    const msg = String((err && err.message) || '');
+    if (msg.includes('不在允许范围')) {
+      warn.textContent = '⚠ 这个位置不在允许范围内，换个目录或用 --allow-root 放开';
+      warn.style.color = 'var(--err)';
+    } else {
+      warn.textContent = '（目录不存在，会自动创建）';
+      warn.style.color = 'var(--dim)';
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* GPU                                                                 */
 /* ------------------------------------------------------------------ */
 async function refreshGpus() {
@@ -1709,18 +1746,32 @@ function bindAll() {
 
   $('gpu').addEventListener('change', () => { state.gpu = gpuValue(); });
 
-  $('btn-sep').addEventListener('click', () => {
-    if (!state.path) {
-      toast('先打开一个混音文件', 'err');
-      return;
-    }
-    const outDir = 'outputs/audio/separated';
-    if (!window.confirm(
-      `把 ${state.path}\n拆成人声 + 伴奏，输出到 ${outDir}\n（该目录已存在会被覆盖）`,
-    )) return;
+  $('btn-sep').addEventListener('click', () => openSeparateDialog());
+
+  $('sep-browse').addEventListener('click', () => {
+    const target = $('sep-outdir').value.trim();
+    openBrowser(target || dirOf(state.path || ''), (picked) => {
+      $('sep-outdir').value = dirOf(picked) || picked;
+      checkSeparateTarget();
+    });
+  });
+
+  $('sep-outdir').addEventListener('input', checkSeparateTarget);
+
+  $('sep-run').addEventListener('click', () => {
+    if (!state.path) return;
+    const outDir = $('sep-outdir').value.trim() || 'outputs/audio/separated';
     state.sourceMix = state.path;   // 混音时默认填它
     state.separatedDir = outDir;
+    $('sep-dialog').hidden = true;
     submitJob('separate', { input: state.path, out_dir: outDir, gpu: gpuValue() });
+  });
+
+  const closeSeparate = () => { $('sep-dialog').hidden = true; };
+  $('sep-close').addEventListener('click', closeSeparate);
+  $('sep-cancel').addEventListener('click', closeSeparate);
+  $('sep-dialog').addEventListener('click', (e) => {
+    if (e.target.id === 'sep-dialog') closeSeparate();
   });
 
   $('btn-play').addEventListener('click', () => {

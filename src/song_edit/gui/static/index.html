@@ -174,6 +174,38 @@
   </div>
 </div>
 
+<div id="sep-dialog" hidden>
+  <div class="modal-box" style="width:min(560px,92vw)">
+    <div class="modal-head">
+      <span>分离人声 / 伴奏</span>
+      <button id="sep-close">×</button>
+    </div>
+    <div style="padding:14px">
+      <label class="field">输入</label>
+      <div id="sep-input" class="kv-v" style="font-family:var(--mono);font-size:11px;
+           word-break:break-all;color:var(--text)"></div>
+
+      <label class="field">输出目录</label>
+      <div class="row" style="gap:6px;flex-wrap:nowrap">
+        <input id="sep-outdir" type="text" spellcheck="false"
+               value="outputs/audio/separated" style="flex:1;min-width:0;height:28px;
+               padding:0 8px;background:var(--bg);border:1px solid var(--line);
+               border-radius:4px;color:var(--text);font-family:var(--mono);font-size:12px">
+        <button type="button" id="sep-browse">浏览</button>
+      </div>
+
+      <p class="hint-line" id="sep-warn" style="margin:10px 0 0;min-height:18px"></p>
+      <p class="hint-line" style="margin:6px 0 0">产出 vocals.wav 和 accompaniment.wav，
+        分离完成后会自动切到人声轨。</p>
+
+      <div class="row" style="margin-top:14px;justify-content:flex-end;gap:8px">
+        <button id="sep-cancel">取消</button>
+        <button id="sep-run" class="primary">开始分离</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toasts"></div>
 <script src="/static/app.js"></script>
 </body>
