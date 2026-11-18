@@ -106,6 +106,70 @@ check('dirOf 空串返回空', () => dirOf(''), '');
 check('dirOf 尾部斜杠', () => dirOf('outputs/audio/'), 'outputs/audio');
 
 // ==========================================================================
+// nudgeSelection：±50ms 微调选区端点
+// ==========================================================================
+const nudgeSrc = extract(/function nudgeSelection\(side, delta\) \{[\s\S]*?\n\}/, 'nudgeSelection');
+
+function makeNudge(start, end, duration = 244.968, active = true) {
+  const st = { duration, sel: { start, end, active } };
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const hasSelection = () => st.sel.active && st.sel.end - st.sel.start > 0.02;
+  const fn = new Function(
+    'state', 'clamp', 'hasSelection',
+    `${nudgeSrc}\nreturn nudgeSelection;`,
+  )(st, clamp, hasSelection);
+  return { st, fn };
+}
+
+check('起点 +50ms', () => {
+  const { st, fn } = makeNudge(10, 23.52);
+  fn('start', 0.05);
+  return st.sel.start;
+}, 10.05);
+
+check('起点连点 3 次不累积浮点误差', () => {
+  const { st, fn } = makeNudge(10, 23.52);
+  fn('start', 0.05); fn('start', 0.05); fn('start', 0.05);
+  return st.sel.start;
+}, 10.15);
+
+check('起点不能小于 0', () => {
+  const { st, fn } = makeNudge(0.03, 10);
+  fn('start', -0.05);
+  return st.sel.start;
+}, 0);
+
+check('起点不能顶到终点', () => {
+  const { st, fn } = makeNudge(10, 10.1);
+  fn('start', 0.05); fn('start', 0.05); fn('start', 0.05);
+  return st.sel.start;
+}, 10.08);
+
+check('终点 +50ms', () => {
+  const { st, fn } = makeNudge(10, 23.52);
+  fn('end', 0.05);
+  return st.sel.end;
+}, 23.57);
+
+check('终点不能超过文件时长', () => {
+  const { st, fn } = makeNudge(240, 244.95);
+  fn('end', 0.05);
+  return st.sel.end;
+}, 244.968);
+
+check('终点不能压到起点', () => {
+  const { st, fn } = makeNudge(10, 10.1);
+  fn('end', -0.05); fn('end', -0.05); fn('end', -0.05);
+  return st.sel.end;
+}, 10.02);
+
+check('没有选区时不动', () => {
+  const { st, fn } = makeNudge(0, 0, 244.968, false);
+  const changed = fn('start', 0.05);
+  return [changed, st.sel.start];
+}, [false, 0]);
+
+// ==========================================================================
 // 旋律预览：invert / retrograde 的前端算法要和后端算得一样
 // ==========================================================================
 const medianSrc = extract(/function median\(values\) \{[\s\S]*?\n\}/, 'median');

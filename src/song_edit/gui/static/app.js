@@ -278,6 +278,21 @@ function syncInputs() {
   endEl.value = fmtSec(state.sel.end);
 }
 
+/** 微调选区的一个端点。50ms 一档，按毫秒取整避免连点累积浮点误差。 */
+function nudgeSelection(side, delta) {
+  if (!hasSelection()) return false;
+  const round3 = (v) => Math.round(v * 1000) / 1000;
+
+  if (side === 'start') {
+    const next = round3(state.sel.start + delta);
+    state.sel.start = clamp(next, 0, state.sel.end - 0.02);
+  } else {
+    const next = round3(state.sel.end + delta);
+    state.sel.end = clamp(next, state.sel.start + 0.02, state.duration);
+  }
+  return true;
+}
+
 /** 输入框 -> 选区。只填一头时用另一头兜底，不用两个都填完才生效。 */
 function applyTimeInputs() {
   if (!state.duration) return;
@@ -321,6 +336,9 @@ function updateButtons() {
   $('btn-play').disabled = !hasSelection();
   $('btn-back').disabled = state.history.length === 0;
   $('btn-download').disabled = !state.path;
+  document.querySelectorAll('.transport .nudge').forEach((btn) => {
+    btn.disabled = !hasSelection();
+  });
   $('btn-play-all').disabled = !state.path;
   $('btn-stop').disabled = !state.path;
 }
@@ -1565,6 +1583,17 @@ async function refreshGpus() {
 /* ------------------------------------------------------------------ */
 function bindAll() {
   $('btn-open').addEventListener('click', () => openFile($('path').value.trim()));
+  document.querySelectorAll('.transport .nudge').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!nudgeSelection(btn.dataset.side, parseFloat(btn.dataset.delta))) return;
+      drawOverlay();
+      updateSelInfo();
+      syncInputs();
+      refreshDetail();
+      invalidateMelody();
+    });
+  });
+
   $('btn-download').addEventListener('click', () => downloadFile(state.path));
   $('btn-back').addEventListener('click', () => {
     const previous = state.history.pop();
