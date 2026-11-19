@@ -3,8 +3,8 @@
 结果写到 `--out` 指定的 JSON 文件，stdout 留给模型自己的日志——FireRedAsr2System
 加载时话很多，混在 stdout 里没法解析。
 
-只开 VAD + ASR：LID（语种识别）和 PUNC（标点）的权重没下，而且输入本来就是
-中文人声、断句按 VAD 段来就够用了。
+开 VAD + ASR + PUNC。LID（语种识别）关着——输入本来就是中文人声。
+标点模型缺失时主进程会传 --no-punc，退化成整段一行。
 """
 from __future__ import annotations
 
@@ -18,13 +18,15 @@ def main() -> int:
     parser.add_argument("--out", required=True, help="结果 JSON 写到哪")
     parser.add_argument("--no-vad", action="store_true",
                         help="整段当一句话，不按静音切")
+    parser.add_argument("--no-punc", action="store_true",
+                        help="不加标点（标点模型缺失时用）")
     args = parser.parse_args()
 
     from fireredasr2s import FireRedAsr2System, FireRedAsr2SystemConfig
 
     config = FireRedAsr2SystemConfig()
-    config.enable_lid = False
-    config.enable_punc = False
+    config.enable_lid = False          # 输入本来就是中文人声
+    config.enable_punc = not args.no_punc
     if args.no_vad:
         config.enable_vad = False
 

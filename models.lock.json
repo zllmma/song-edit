@@ -186,6 +186,23 @@
       "used_by": [
         "asr"
       ]
+    },
+    "firered-punc": {
+      "title": "FireRedPunc（中英文标点预测）",
+      "path": "pretrained/FireRedPunc",
+      "repo": "FireRedTeam/FireRedPunc",
+      "rev": "main",
+      "required": [
+        "model.pth.tar",
+        "configuration.json",
+        "chinese-lert-base/config.json"
+      ],
+      "links": [
+        "libs/FireRedASR2S/pretrained_models/FireRedPunc"
+      ],
+      "used_by": [
+        "asr"
+      ]
     }
   }
 }

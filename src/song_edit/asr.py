@@ -3,14 +3,17 @@
 走 `envs/asr` 的子进程（FireRedASR2S，py3.11 + torch 2.10），和别的模型
 一样不 import 进主进程——主包保持 torch-free。
 
-只开 VAD + ASR：LID 和 PUNC 的权重没下（见 models.lock.json），而输入本来
-就是中文人声、断句按 VAD 段来就够。代价是识别结果没有标点，连续唱的一段
-会被当成一行——用户自己换行就行。
+开 VAD + ASR + PUNC：标点模型给出「我愿变成童话里，你爱的那个天使，……」
+这种带逗号的文本，正好对应歌词的分句，所以 lines_of() 按标点拆成一行一句。
+LID（语种识别）仍关着——输入本来就是中文人声。
+
+标点模型缺失时会自动降级成 --no-punc，结果就退化成整段一行。
 """
 from __future__ import annotations
 
 import json
 import logging
+import re
 import os
 import subprocess
 import sys
@@ -27,6 +30,7 @@ ENV_PYTHON = REPO / "envs" / "asr" / ".venv" / "bin" / "python"
 LIB_DIR = REPO / "libs" / "FireRedASR2S"
 WORKER = REPO / "workers" / "transcribe.py"
 MODELS = LIB_DIR / "pretrained_models"
+PUNC_MODEL = MODELS / "FireRedPunc"
 
 # FireRedASR2 期望 16kHz 单声道
 ASR_SR = 16000
@@ -50,6 +54,11 @@ def check_ready() -> list[str]:
         if not (MODELS / rel).is_dir():
             problems.append(f"缺少权重：{MODELS / rel}")
     return problems
+
+
+def has_punctuation_model() -> bool:
+    """标点模型在不在。没有也能识别，只是结果不带标点。"""
+    return (PUNC_MODEL / "configuration.json").is_file()
 
 
 def _prepare_segment(
@@ -105,6 +114,8 @@ def transcribe_segment(
 
         # cwd 必须是库根：配置里的模型路径是相对 libs/FireRedASR2S 的
         cmd = [str(ENV_PYTHON), str(WORKER), str(wav), "--out", str(out)]
+        if not has_punctuation_model():
+            cmd.append("--no-punc")
         try:
             proc = subprocess.run(
                 cmd, cwd=str(LIB_DIR), env=env,
@@ -121,6 +132,8 @@ def transcribe_segment(
 
         result = json.loads(out.read_text(encoding="utf-8"))
 
+    result["punctuated"] = has_punctuation_model()
+    result["lines"] = lines_of(result)
     result["interval"] = [round(float(start), 3), round(float(end), 3)]
     result["input_s"] = info["duration_s"]
     result["elapsed_s"] = round(time.time() - t0, 2)
@@ -129,11 +142,23 @@ def transcribe_segment(
     return result
 
 
+# 断句用的标点。顿号不算——那是并列词，拆开反而碎了
+_SPLIT_RE = re.compile(r"[，。！？；,.!?;]+")
+
+
 def lines_of(result: dict) -> list[str]:
-    """把结果拆成「每行一句」，给前端直接填进 textarea。"""
+    """拆成「每行一句」，给前端直接填进 textarea。
+
+    标点模型给的是「我愿变成童话里，你爱的那个天使，……」这种，逗号正好
+    对应歌词的分句。拆完把标点去掉——原词是用来跟唱词对照的，标点没用。
+    """
     sentences = [s.get("text", "").strip() for s in result.get("sentences") or []]
-    sentences = [s for s in sentences if s]
-    if sentences:
-        return sentences
-    text = (result.get("text") or "").strip()
-    return [text] if text else []
+    if not sentences:
+        sentences = [(result.get("text") or "").strip()]
+
+    out: list[str] = []
+    for sentence in sentences:
+        if not sentence:
+            continue
+        out.extend(part.strip() for part in _SPLIT_RE.split(sentence) if part.strip())
+    return out

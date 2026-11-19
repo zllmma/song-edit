@@ -63,6 +63,9 @@ def cmd_check(args: argparse.Namespace) -> int:
                 print(f"  ✖ {p}")
         else:
             print(f"{title}：✅ 就绪")
+
+    if not asr.has_punctuation_model():
+        print("  ⚠ 标点模型 FireRedPunc 未安装：识别结果不会有标点，会整段一行")
     return 1 if bad else 0
 
 

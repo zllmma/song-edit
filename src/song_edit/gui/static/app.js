@@ -971,9 +971,8 @@ function guessMixPath() {
 
 /** ASR 结果直接写进「原词」框，每行一句。 */
 function fillTranscript(result) {
-  const lines = (result.sentences || [])
-    .map((s) => (s.text || '').trim())
-    .filter(Boolean);
+  // 后端按标点拆好了，直接用
+  const lines = (result.lines || []).filter(Boolean);
   const text = lines.length ? lines.join('\n') : (result.text || '').trim();
   if (!text) {
     toast('没识别出内容（这段可能是纯音乐或静音）', 'err');
