@@ -106,6 +106,15 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
         if p.get("dry_run"):
             argv += ["--dry-run"]
 
+    elif kind == "asr":
+        argv = [
+            "transcribe",
+            "--vocals", str(p["vocals"]),
+            "--start", _num(p["start"]),
+            "--end", _num(p["end"]),
+            "--json",
+        ]
+
     elif kind == "separate":
         argv = ["separate", "--input", str(p["input"]), "--json"]
         if p.get("out_dir"):

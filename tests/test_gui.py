@@ -98,6 +98,17 @@ def test_build_melody_dry_run() -> None:
     assert "--dry-run" in args
 
 
+def test_build_asr() -> None:
+    args = _cli_args(build_argv("asr", {
+        "vocals": "v.wav", "start": 69.66, "end": 83.18, "gpu": 1,
+    }))
+    assert args[0] == "transcribe"
+    assert "--json" in args
+    assert args[args.index("--start") + 1] == "69.66"
+    assert args[args.index("--end") + 1] == "83.18"
+    assert args[args.index("--gpu") + 1] == "1"
+
+
 def test_build_melody_analysis_only() -> None:
     """不带操作 + dry_run = 只分析谱面，命令行里不该出现任何变换参数。"""
     args = _cli_args(build_argv("melody", {

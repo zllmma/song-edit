@@ -44,7 +44,16 @@ def _init_logging(verbose: bool) -> None:
 
 # --------------------------------------------------------------------------
 def cmd_check(args: argparse.Namespace) -> int:
-    groups = [("改词重唱", ying_check_ready()), ("音轨分离", sep_mod.check_ready())]
+    from .backends import soulx_svs
+
+    from . import asr
+
+    groups = [
+        ("改词重唱", ying_check_ready()),
+        ("改旋律", soulx_svs.check_ready()),
+        ("音轨分离", sep_mod.check_ready()),
+        ("唱词识别", asr.check_ready()),
+    ]
     bad = 0
     for title, problems in groups:
         if problems:
@@ -355,6 +364,26 @@ def cmd_edit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    from . import asr
+
+    try:
+        result = asr.transcribe_segment(args.vocals, args.start, args.end, gpu=args.gpu)
+    except asr.AsrError as exc:
+        print(f"✖ {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    lines = asr.lines_of(result)
+    print(f"✅ {len(lines)} 句（音频 {result['input_s']}s，耗时 {result['elapsed_s']}s）")
+    for i, line in enumerate(lines, 1):
+        print(f"  {i}. {line}")
+    return 0
+
+
 def _fmt_size(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
@@ -637,6 +666,28 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.set_defaults(func=cmd_check)
+
+    # ---- transcribe ----
+    p = sub.add_parser(
+        "transcribe",
+        help="识别一段人声唱的是什么词",
+        description=(
+            "用 FireRedASR2S 把一段人声转成文字，改词时可以直接当「原词」用。\n"
+            "只开 VAD + ASR，输出没有标点；连续唱的一段会是一行。"
+        ),
+        epilog=(
+            "例子：\n"
+            "  song-edit transcribe --vocals stems/vocals.wav --start 69.66 --end 83.18\n"
+            "  song-edit transcribe ... --json"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--vocals", required=True, metavar="WAV", help="纯人声文件")
+    p.add_argument("--start", type=float, required=True, metavar="SEC", help="区间起点（秒）")
+    p.add_argument("--end", type=float, required=True, metavar="SEC", help="区间终点（秒）")
+    p.add_argument("--gpu", type=int, metavar="N", help="绑定物理 GPU 编号")
+    p.add_argument("--json", action="store_true", help="输出完整结果（JSON）")
+    p.set_defaults(func=cmd_transcribe)
 
     # ---- cache ----
     p = sub.add_parser(

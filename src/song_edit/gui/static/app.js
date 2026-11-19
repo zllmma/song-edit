@@ -394,6 +394,7 @@ function updateButtons() {
     btn.disabled = !hasSelection();
   });
   $('btn-trim').disabled = !hasSelection();
+  $('btn-asr').disabled = !(selValid() && !state.running);
   $('btn-play-all').disabled = !state.path;
   $('btn-stop').disabled = !state.path;
 }
@@ -768,6 +769,8 @@ function finishJob(snap) {
     showEditResult(result);
   } else if (snap.kind === 'mix') {
     showMixResult(result);
+  } else if (snap.kind === 'asr') {
+    fillTranscript(result);
   } else if (snap.kind === 'separate') {
     showSeparateResult(snap);
   }
@@ -964,6 +967,21 @@ function mixBlock() {
 function guessMixPath() {
   // 从「打开整首歌 → 分离」走过来的话，原曲路径还留着；否则让用户浏览
   return state.sourceMix || '';
+}
+
+/** ASR 结果直接写进「原词」框，每行一句。 */
+function fillTranscript(result) {
+  const lines = (result.sentences || [])
+    .map((s) => (s.text || '').trim())
+    .filter(Boolean);
+  const text = lines.length ? lines.join('\n') : (result.text || '').trim();
+  if (!text) {
+    toast('没识别出内容（这段可能是纯音乐或静音）', 'err');
+    return;
+  }
+  $('ref-text').value = text;
+  updateLyricCheck();
+  toast(`识别完成：${lines.length || 1} 句，耗时 ${result.elapsed_s}s`, 'ok');
 }
 
 /* ------------------------------------------------------------------ */
@@ -1760,6 +1778,19 @@ async function refreshGpus() {
 function bindAll() {
   $('btn-open').addEventListener('click', () => openFile($('path').value.trim()));
   $('btn-trim').addEventListener('click', trimSelection);
+
+  $('btn-asr').addEventListener('click', () => {
+    if (!selValid()) {
+      toast(hasSelection() ? '区间要在 2–15 秒之间' : '先在波形上选一段', 'err');
+      return;
+    }
+    submitJob('asr', {
+      vocals: state.path,
+      start: state.sel.start,
+      end: state.sel.end,
+      gpu: gpuValue(),
+    });
+  });
 
   document.querySelectorAll('.transport .nudge').forEach((btn) => {
     btn.addEventListener('click', () => {

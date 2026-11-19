@@ -81,7 +81,12 @@
 
       <!-- ============ 改词 ============ -->
       <div id="tab-lyric">
-        <label class="field">原词 <span class="hint">这一段现在唱的是什么，每行一句</span></label>
+        <label class="field" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <span>原词 <span class="hint">这一段现在唱的是什么，每行一句</span></span>
+          <button type="button" id="btn-asr" disabled
+                  style="height:22px;padding:0 8px;font-size:11px"
+                  title="用 FireRedASR2S 识别这段唱词">自动识别</button>
+        </label>
         <textarea id="ref-text" spellcheck="false" placeholder="春眠不觉晓&#10;处处闻啼鸟"></textarea>
 
         <label class="field">新词 <span class="hint">句数必须和原词一致</span></label>
