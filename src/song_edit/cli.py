@@ -47,6 +47,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     from .backends import soulx_svs
 
     from . import asr
+    from .agent import describe as agent_describe
 
     groups = [
         ("改词重唱", ying_check_ready()),
@@ -66,6 +67,13 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     if not asr.has_punctuation_model():
         print("  ⚠ 标点模型 FireRedPunc 未安装：识别结果不会有标点，会整段一行")
+
+    # AI 助手是可选的：缺 key 只影响指令框，前面四项照样能用
+    agent = agent_describe()
+    if agent["available"]:
+        print(f"AI 助手：✅ {agent['model']}（key {agent['key_hint']}）")
+    else:
+        print(f"AI 助手：未配置 {agent['env_var']}，界面的指令框会灰掉（不影响上面四项）")
     return 1 if bad else 0
 
 

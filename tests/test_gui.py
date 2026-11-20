@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 import traceback
 from pathlib import Path
@@ -345,6 +346,129 @@ def test_app_serves_index() -> None:
     client = TestClient(create_app())
     assert client.get("/").status_code == 200
     assert client.get("/api/health").json()["ok"] is True
+
+
+
+# --------------------------------------------------------------------------
+# AI 助手：配置、事件流、参数校验
+# --------------------------------------------------------------------------
+def _sse(text: str) -> list[dict]:
+    """把 SSE 响应体切回事件列表（和前端 sseParse 同一套规则）。"""
+    out: list[dict] = []
+    for frame in text.split("\n\n"):
+        for line in frame.split("\n"):
+            if line.startswith("data:"):
+                payload = line[5:].strip()
+                if payload:
+                    out.append(json.loads(payload))
+    return out
+
+
+def _agent_client(runner=None):
+    """建一个只用来打 /api/agent 的客户端；没装 fastapi 就返回 None。"""
+    try:
+        from fastapi.testclient import TestClient
+    except Exception as exc:  # noqa: BLE001
+        print(f"    （跳过：{exc}）")
+        return None
+
+    from song_edit.gui.app import create_app
+
+    if runner is not None:
+        return TestClient(create_app(agent_runner=runner))
+    return TestClient(create_app())
+
+
+AGENT_BODY = {
+    "path": "example/audio.wav",
+    "start": 69.66,
+    "end": 83.18,
+    "message": "把这两句改成夜来风雨声，花落知多少",
+}
+
+
+def test_agent_info_shape() -> None:
+    """界面靠这个接口决定指令框点不点得亮，字段缺一个就白屏。"""
+    client = _agent_client()
+    if client is None:
+        return
+    info = client.get("/api/agent/info").json()
+    for key in ("available", "model", "base_url", "env_var"):
+        assert key in info, info
+    assert isinstance(info["available"], bool)
+    assert "api_key" not in info, "别把 key 回给前端"
+
+
+def test_agent_chat_streams_plan() -> None:
+    if not (ROOT / "example" / "audio.wav").is_file():
+        print("    （跳过：没有示例音频）")
+        return
+
+    seen: dict = {}
+
+    def runner(request, emit):
+        seen.update(request)
+        emit({"type": "status", "text": "思考中…"})
+        emit({"type": "tool", "name": "get_lyrics", "text": "识别这段的唱词…"})
+        emit({"type": "tool_done", "name": "get_lyrics", "ok": True, "text": "识别到 2 句"})
+        emit({"type": "plan", "plan": {
+            "action": "lyric", "say": "换成夜来风雨声",
+            "lyric": {"ref": ["春眠不觉晓"], "gen": ["夜来风雨声"]},
+            "melody": None, "score": None, "warnings": [],
+        }})
+
+    client = _agent_client(runner)
+    if client is None:
+        return
+
+    body = dict(AGENT_BODY, message="  把这两句改掉  ",
+                history=[{"role": "user", "content": "上一句"}])
+    resp = client.post("/api/agent/chat", json=body)
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("text/event-stream")
+
+    events = _sse(resp.text)
+    assert [e["type"] for e in events] == ["status", "tool", "tool_done", "plan", "end"]
+    assert events[3]["plan"]["action"] == "lyric"
+
+    # 路由把路径解析成绝对路径、把指令去掉首尾空白，才交给 agent
+    assert seen["path"].endswith("example/audio.wav")
+    assert seen["message"] == "把这两句改掉"
+    assert seen["history"] == [{"role": "user", "content": "上一句"}]
+    assert (seen["start"], seen["end"]) == (69.66, 83.18)
+
+
+def test_agent_chat_turns_crash_into_error_event() -> None:
+    """线程里的异常不能变成空响应，前端得看得见原因。"""
+    if not (ROOT / "example" / "audio.wav").is_file():
+        print("    （跳过：没有示例音频）")
+        return
+
+    def boom(request, emit):
+        raise RuntimeError("没配置 DEEPSEEK_API_KEY")
+
+    client = _agent_client(boom)
+    if client is None:
+        return
+    events = _sse(client.post("/api/agent/chat", json=AGENT_BODY).text)
+    assert [e["type"] for e in events] == ["error", "end"]
+    assert "DEEPSEEK_API_KEY" in events[0]["message"]
+
+
+def test_agent_chat_rejects_bad_input() -> None:
+    if not (ROOT / "example" / "audio.wav").is_file():
+        print("    （跳过：没有示例音频）")
+        return
+
+    client = _agent_client(lambda request, emit: None)
+    if client is None:
+        return
+
+    empty = client.post("/api/agent/chat", json=dict(AGENT_BODY, message="   "))
+    assert empty.status_code == 400, empty.status_code
+
+    flipped = client.post("/api/agent/chat", json=dict(AGENT_BODY, start=90.0, end=89.0))
+    assert flipped.status_code == 400, flipped.status_code
 
 
 # --------------------------------------------------------------------------

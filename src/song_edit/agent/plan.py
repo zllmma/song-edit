@@ -1,0 +1,210 @@
+"""把模型给的参数整理成「表单计划」，顺手挡住填进去也生成不出来的情况。
+
+Phase A 不执行、不验证结果，所以这里的职责只有一件事：**在用户点「生成」
+之前把能提前发现的错误顶回去**，让模型当场改了重来。典型的三类：
+
+- 新词句数和原词对不上（CLI 会直接拒绝，YingMusic 对齐会乱）
+- notes 个数既不等于音节数、也不等于音符槽数（后端只会抛一大段模板）
+- 移调 0 半音（等于没改，模型偶尔会这么填）
+
+message 一律面向模型，要求「照着改就能过」，不说废话。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+ACTIONS = ("lyric", "melody", "none")
+MELODY_MODES = ("transpose", "invert", "retrograde", "notes")
+MAX_SEMITONES = 24
+
+# 和 melody.HARD_LO / HARD_HI 一致；超出这个范围的音高上游模型唱不出来
+HARD_LO, HARD_HI = 24, 96
+
+
+class PlanError(ValueError):
+    """计划不合法。message 会原样回给模型。"""
+
+
+def _lines(value: Any) -> list[str]:
+    """把「每行一句」的几种写法统一成 list[str]。
+
+    模型有时候给数组，有时候给一个带换行的字符串，还有时候句子里带 `|`
+    （CLI 用 `|` 拼句子）。这里一并接受，省得为了格式反复来回。
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = value.replace("|", "\n").splitlines()
+    elif isinstance(value, (list, tuple)):
+        parts = []
+        for item in value:
+            parts.extend(str(item).replace("|", "\n").splitlines())
+    else:
+        raise PlanError(f"句子必须是数组，收到 {type(value).__name__}")
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def _as_int(value: Any, what: str) -> int:
+    if isinstance(value, bool):                       # bool 是 int 的子类，别放过去
+        raise PlanError(f"{what} 要整数，收到布尔值")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().lstrip("+-").isdigit():
+        return int(value.strip())
+    raise PlanError(f"{what} 要整数，收到 {value!r}")
+
+
+def _normalize_lyric(raw: dict, transcript: list[str] | None) -> dict:
+    lyric = raw.get("lyric") or {}
+    if not isinstance(lyric, dict):
+        raise PlanError("lyric 要给对象：{ref: [...], gen: [...]}")
+
+    gen = _lines(lyric.get("gen"))
+    if not gen:
+        raise PlanError("改词必须给 lyric.gen（新词），一行一句")
+
+    ref = _lines(lyric.get("ref"))
+    if not ref:
+        # 原词让模型自己写等于让它编，必须来自 ASR 或用户
+        if not transcript:
+            raise PlanError(
+                "还没有原词。先调用 get_lyrics 识别这段唱词，"
+                "把返回的 lines 原样填进 lyric.ref；不要自己编原词。"
+            )
+        ref = list(transcript)
+
+    if len(ref) != len(gen):
+        raise PlanError(
+            f"句数必须一致：原词 {len(ref)} 句，新词 {len(gen)} 句。"
+            f"新词要么拆成 {len(ref)} 句，要么先确认原词是不是识别错了。"
+        )
+    return {"ref": ref, "gen": gen}
+
+
+def _normalize_melody(raw: dict, score: dict | None) -> dict:
+    melody = raw.get("melody") or {}
+    if not isinstance(melody, dict):
+        raise PlanError("melody 要给对象：{mode: ..., transpose/notes: ...}")
+
+    mode = str(melody.get("mode") or "").strip()
+    if mode not in MELODY_MODES:
+        raise PlanError(f"melody.mode 必须是 {MELODY_MODES} 之一，收到 {mode!r}")
+
+    if mode == "transpose":
+        n = _as_int(melody.get("transpose"), "melody.transpose")
+        if n == 0:
+            raise PlanError("移调 0 半音等于没改，换个非 0 的整数")
+        if abs(n) > MAX_SEMITONES:
+            raise PlanError(f"移调 {n:+d} 半音超出 ±{MAX_SEMITONES}，模型唱不出来")
+        return {"mode": mode, "transpose": n, "notes": None}
+
+    if mode == "notes":
+        values = melody.get("notes")
+        if not isinstance(values, (list, tuple)) or not values:
+            raise PlanError("melody.notes 要给音高数组，比如 [62, 64, 65]")
+        notes = [_as_int(v, "melody.notes 里的音高") for v in values]
+
+        if score is None:
+            raise PlanError(
+                "要逐音符指定音高，必须先调用 get_score 拿到音符槽，"
+                "再照着返回的 slot_pitches 改。"
+            )
+        n_syl = int(score.get("n_syllables") or 0)
+        n_slot = int(score.get("n_slots") or 0)
+        if len(notes) not in (n_syl, n_slot):
+            template = " ".join(str(p) for p in _slot_pitches(score))
+            raise PlanError(
+                f"notes 个数不对：这段 {n_syl} 个音节 / {n_slot} 个音符槽，"
+                f"你给了 {len(notes)} 个。\n"
+                f"  给 {n_slot} 个 = 逐个音符槽（可写转音）\n"
+                f"  给 {n_syl} 个 = 逐音节（转音沿用原唱）\n"
+                f"  现有音符槽是：{template}"
+            )
+        _check_range(notes)
+        return {"mode": mode, "transpose": None, "notes": notes}
+
+    return {"mode": mode, "transpose": None, "notes": None}
+
+
+def _slot_pitches(score: dict) -> list[int]:
+    """音符槽的现有音高，直接来自 dry-run 的 slots（界面也是按这个画柱子的）。"""
+    return [int(row["orig"]) for row in (score.get("slots") or []) if row.get("orig", 0) > 0]
+
+
+def _check_range(pitches: list[int]) -> None:
+    if not pitches:
+        return
+    lo, hi = min(pitches), max(pitches)
+    if lo < HARD_LO or hi > HARD_HI:
+        raise PlanError(
+            f"音高 {lo}–{hi} 超出 MIDI 合理范围 {HARD_LO}–{HARD_HI}，"
+            "生成会直接失败。整体挪回去再改。"
+        )
+
+
+def normalize(
+    raw: dict,
+    *,
+    score: dict | None = None,
+    transcript: list[str] | None = None,
+) -> dict:
+    """校验并规整模型给的 submit_plan 参数。
+
+    Args:
+        raw: 模型传进来的原始参数。
+        score: dry-run 的谱面 manifest；改旋律时应该已经拿到。
+        transcript: 已识别的原词（自动识别工具的结果）。
+
+    Returns:
+        可以直接 JSON 给前端的计划：action / say / lyric / melody / warnings。
+        （score 由调用方补上，这里不掺和。）
+
+    Raises:
+        PlanError: 参数不能用，消息直接回给模型。
+    """
+    if not isinstance(raw, dict):
+        raise PlanError("submit_plan 的参数必须是对象")
+
+    action = str(raw.get("action") or "").strip()
+    if action not in ACTIONS:
+        raise PlanError(f"action 必须是 {ACTIONS} 之一，收到 {action!r}")
+
+    say = str(raw.get("say") or "").strip()
+    if not say:
+        raise PlanError("say 不能为空：用一句话告诉用户你改了什么")
+
+    plan: dict[str, Any] = {
+        "action": action,
+        "say": say,
+        "lyric": None,
+        "melody": None,
+        "warnings": [],
+    }
+
+    if action == "lyric":
+        plan["lyric"] = _normalize_lyric(raw, transcript)
+
+    elif action == "melody":
+        plan["melody"] = _normalize_melody(raw, score)
+        new_pitches = _result_pitches(plan["melody"], score)
+        if new_pitches:
+            lo, hi = min(new_pitches), max(new_pitches)
+            if lo < HARD_LO or hi > HARD_HI:
+                # 不挡住：CLI 那边有更准的音域检查，这里只提醒
+                plan["warnings"].append(
+                    f"新音高 {lo}–{hi} 接近 MIDI 边界，生成可能失败"
+                )
+
+    return plan
+
+
+def _result_pitches(melody: dict, score: dict | None) -> list[int]:
+    """算一下改完之后大概是什么音高，只用来给提醒。"""
+    if melody["mode"] == "notes":
+        return list(melody["notes"] or [])
+    if melody["mode"] == "transpose" and score is not None:
+        n = melody["transpose"]
+        return [p + n for p in _slot_pitches(score)]
+    return []

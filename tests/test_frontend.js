@@ -276,6 +276,63 @@ check('属性被改坏时能纠正回来', () => {
 }, 800);
 
 // ==========================================================================
+// AI 指令：SSE 切帧、计划摘要、逐音节展开
+// ==========================================================================
+const sseSrc = extract(/function sseParse\(buffer\) \{[\s\S]*?\n\}/, 'sseParse');
+const sseParse = new Function(`${sseSrc}\nreturn sseParse;`)();
+
+check('SSE：两帧一起到', () => {
+  const r = sseParse('data: {"type":"status"}\n\ndata: {"type":"plan"}\n\n');
+  return [r.events.map((e) => e.type), r.rest];
+}, [['status', 'plan'], '']);
+
+check('SSE：半截帧留在 rest 里', () => {
+  const r = sseParse('data: {"type":"tool","text":"识别"}\n\ndata: {"type":"pl');
+  return [r.events.length, r.rest];
+}, [1, 'data: {"type":"pl']);
+
+check('SSE：中文和多行不像 JSON 的帧不炸', () => {
+  const r = sseParse('data: {"say":"升三度"}\n\n: keep-alive\n\n');
+  return [r.events.length, r.events[0].say, r.rest];
+}, [1, '升三度', '']);
+
+const summarySrc = extract(/function agentPlanSummary\(plan\) \{[\s\S]*?\n\}/, 'agentPlanSummary');
+const agentPlanSummary = new Function(`${summarySrc}\nreturn agentPlanSummary;`)();
+
+check('摘要：改旋律移调带正负号', () => [
+  agentPlanSummary({ action: 'melody', melody: { mode: 'transpose', transpose: 3 } }),
+  agentPlanSummary({ action: 'melody', melody: { mode: 'transpose', transpose: -2 } }),
+], ['改旋律：整体移调 +3 半音', '改旋律：整体移调 -2 半音']);
+
+check('摘要：其余三种模式', () => [
+  agentPlanSummary({ action: 'melody', melody: { mode: 'invert' } }),
+  agentPlanSummary({ action: 'melody', melody: { mode: 'retrograde' } }),
+  agentPlanSummary({ action: 'melody', melody: { mode: 'notes', notes: [1, 2, 3] } }),
+], ['改旋律：轮廓反转', '改旋律：音高倒序', '改旋律：逐音指定 3 个音高']);
+
+check('摘要：改词数句子，none 是空串', () => [
+  agentPlanSummary({ action: 'lyric', lyric: { gen: ['一', '二'] } }),
+  agentPlanSummary({ action: 'none', say: '你想改成什么？' }),
+  agentPlanSummary(null),
+], ['改词：2 句新词', '', '']);
+
+const expandSrc = extract(/function expandSyllablePitches\(notes, slots\) \{[\s\S]*?\n\}/, 'expandSyllablePitches');
+const expandSyllablePitches = new Function(`${expandSrc}\nreturn expandSyllablePitches;`)();
+
+// 春(60,62) 眠(64) 不(65,67)：逐音节给 [72,74,76]，转音沿用原唱音程
+const SLOTS = [
+  { i: 0, syl: 0, orig: 60 }, { i: 1, syl: 0, orig: 62 },
+  { i: 2, syl: 1, orig: 64 },
+  { i: 3, syl: 2, orig: 65 }, { i: 4, syl: 2, orig: 67 },
+];
+
+check('逐音节展开成逐槽：转音跟随', () => expandSyllablePitches([72, 74, 76], SLOTS),
+  [72, 74, 74, 76, 78]);
+
+check('逐音节展开：缺项时保留原音高', () => expandSyllablePitches([72], SLOTS),
+  [72, 74, 64, 65, 67]);
+
+// ==========================================================================
 let failed = 0;
 for (const r of results) {
   if (!r.ok) failed += 1;

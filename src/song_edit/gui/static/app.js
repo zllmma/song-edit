@@ -30,6 +30,12 @@ const state = {
   sourceMix: null,     // 从「打开整首歌 → 分离」走过来时记住原曲，混音默认填它
   separatedDir: null,  // 那次分离的产出目录，用来判断当前文件还是不是同一路
   history: [],         // 打开过的文件，给「← 返回」用
+
+  ai: null,            // /api/agent/info 的结果（有没有 key）
+  aiHistory: [],       // 回给模型的纯文本对话
+  aiKey: null,         // 上面那串对话属于哪个 (文件, 区间)，换了就重开
+  aiPending: null,     // 正在显示的工具气泡
+  aiRunning: false,
 };
 
 const audio = new Audio();
@@ -382,6 +388,17 @@ function applyTimeInputs() {
   invalidateMelody();
 }
 
+function setTab(name) {
+  state.tab = name;
+  document.querySelectorAll('.tabs button').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === name);
+  });
+  $('tab-lyric').hidden = name !== 'lyric';
+  $('tab-melody').hidden = name !== 'melody';
+  // 隐藏的容器尺寸是 0，切回来得等布局完成再画
+  if (name === 'melody') setTimeout(drawRoll, 0);
+}
+
 function updateButtons() {
   const ready = selValid() && !state.running;
   $('btn-edit').disabled = !ready;
@@ -397,6 +414,13 @@ function updateButtons() {
   $('btn-asr').disabled = !(selValid() && !state.running);
   $('btn-play-all').disabled = !state.path;
   $('btn-stop').disabled = !state.path;
+
+  // 指令框：得先选好区间，而且服务端配了 key。生成任务在跑时不收新指令，
+  // 免得两个人都去抢同一个任务队列。
+  const aiReady = Boolean(state.ai && state.ai.available)
+    && ready && !state.aiRunning;
+  $('ai-input').disabled = !aiReady;
+  $('ai-send').disabled = !aiReady;
 }
 
 function bindSelection() {
@@ -1556,6 +1580,265 @@ function submitMelody() {
 }
 
 /* ------------------------------------------------------------------ */
+/* AI 指令（只解析、只填表，生成还是用户点按钮）                          */
+/* ------------------------------------------------------------------ */
+async function loadAgentInfo() {
+  const hint = $('ai-hint');
+  try {
+    state.ai = await api('/api/agent/info');
+  } catch (_) {
+    // 多半是后端还没重启（新路由不在），别让人以为是 key 没配
+    state.ai = { available: false };
+    hint.textContent = 'AI 接口不可用，重启 song-edit gui 再试';
+    hint.classList.add('warn');
+    updateButtons();
+    return;
+  }
+  if (!state.ai || !state.ai.available) {
+    hint.textContent = '未配置 DEEPSEEK_API_KEY（不影响其他功能）';
+    hint.classList.add('warn');
+  } else {
+    hint.textContent = `一句话说怎么改 · ${state.ai.model}`;
+  }
+  updateButtons();
+}
+
+/** 把 SSE 文本切成事件。返回 [已完整的帧, 剩下的半截]，半截要留到下次拼。
+ *  data 一定是一行 JSON（服务端 json.dumps 会把换行转义），所以按空行切帧就够。 */
+function sseParse(buffer) {
+  const events = [];
+  let rest = buffer;
+  while (true) {
+    const cut = rest.indexOf('\n\n');
+    if (cut < 0) break;
+    const frame = rest.slice(0, cut);
+    rest = rest.slice(cut + 2);
+    for (const line of frame.split('\n')) {
+      if (!line.startsWith('data:')) continue;
+      const text = line.slice(5).trim();
+      if (!text) continue;
+      try {
+        events.push(JSON.parse(text));
+      } catch (_) {
+        // 半截帧：服务端一次写完一帧，理论上不会出现，真出现了也只丢这一帧
+      }
+    }
+  }
+  return { events, rest };
+}
+
+/** 表单里填了什么，用一句人话说出来。 */
+function agentPlanSummary(plan) {
+  if (!plan) return '';
+  if (plan.action === 'lyric' && plan.lyric) {
+    return `改词：${(plan.lyric.gen || []).length} 句新词`;
+  }
+  if (plan.action === 'melody' && plan.melody) {
+    const m = plan.melody;
+    if (m.mode === 'transpose') {
+      const n = m.transpose;
+      return `改旋律：整体移调 ${n > 0 ? '+' : ''}${n} 半音`;
+    }
+    if (m.mode === 'invert') return '改旋律：轮廓反转';
+    if (m.mode === 'retrograde') return '改旋律：音高倒序';
+    if (m.mode === 'notes') return `改旋律：逐音指定 ${(m.notes || []).length} 个音高`;
+  }
+  return '';
+}
+
+/** 逐音节给音高时，把转音槽展开成逐槽：转音沿用原唱的音程。
+ *  和后端 melody.apply_plan 里 len(values) == n_syl 那条分支一致。 */
+function expandSyllablePitches(notes, slots) {
+  const first = {};
+  slots.forEach((s) => {
+    if (first[s.syl] === undefined) first[s.syl] = s.orig;
+  });
+  return slots.map((s) => {
+    const base = notes[s.syl];
+    if (typeof base !== 'number') return s.orig;
+    return base + (s.orig - first[s.syl]);
+  });
+}
+
+/** 把计划灌进现有表单。返回是否真的填了东西。 */
+function applyAgentPlan(plan) {
+  if (!plan) return false;
+
+  if (plan.action === 'lyric' && plan.lyric) {
+    setTab('lyric');
+    $('ref-text').value = (plan.lyric.ref || []).join('\n');
+    $('gen-text').value = (plan.lyric.gen || []).join('\n');
+    updateLyricCheck();
+    $('tab-lyric').scrollIntoView({ block: 'nearest' });
+    return true;
+  }
+
+  if (plan.action === 'melody' && plan.melody) {
+    setTab('melody');
+    // 谱面是模型调 get_score 时顺手带回来的：有它钢琴卷帘立刻能画，
+    // 用户不用再点一次「① 分析」，也不用再等一轮预处理。
+    if (plan.score) onAnalyzed(plan.score);
+    const mel = plan.melody;
+    setMode(mel.mode);
+
+    if (mel.mode === 'transpose' && $('p-transpose')) {
+      $('p-transpose').value = mel.transpose;
+      refreshModePreview();
+    } else if (mel.mode === 'notes' && Array.isArray(mel.notes) && plan.score) {
+      const slots = plan.score.slots || [];
+      state.slotPitches = mel.notes.length === slots.length
+        ? mel.notes.slice()
+        : expandSyllablePitches(mel.notes, slots);
+      drawRoll();
+    }
+    $('wrap-roll').scrollIntoView({ block: 'nearest' });
+    return true;
+  }
+  return false;
+}
+
+function aiBubble(text, kind = 'bot') {
+  const log = $('ai-log');
+  const el = document.createElement('div');
+  el.className = 'ai-msg ' + kind;
+  el.textContent = text;
+  log.appendChild(el);
+  log.hidden = false;
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+
+function aiStatus(text) {
+  const el = $('ai-status');
+  el.textContent = text || '';
+  el.hidden = !text;
+}
+
+function handleAgentEvent(ev) {
+  if (!ev || !ev.type) return;
+
+  if (ev.type === 'status') {
+    aiStatus(ev.text);
+  } else if (ev.type === 'tool') {
+    state.aiPending = aiBubble(ev.text, 'dim');
+  } else if (ev.type === 'tool_done') {
+    if (state.aiPending) {
+      state.aiPending.textContent = `${ev.ok ? '✓' : '✖'} ${ev.text}`;
+      if (!ev.ok) state.aiPending.className = 'ai-msg err';
+      state.aiPending = null;
+    }
+    aiStatus('思考中…');
+  } else if (ev.type === 'plan') {
+    aiStatus('');
+    state.aiPending = null;
+    const plan = ev.plan || {};
+    const filled = applyAgentPlan(plan);
+    const say = (plan.say || '').trim();
+    if (say) aiBubble(say, 'bot');
+
+    const summary = agentPlanSummary(plan);
+    if (filled) {
+      aiBubble(`已填入表单 · ${summary}。看一眼没问题就点下面的生成按钮。`, 'dim');
+      toast(`已填入${summary}`, 'ok');
+      if (summary) state.aiHistory.push({ role: 'assistant', content: `${say}（${summary}）` });
+    } else if (say) {
+      // 只是回答/反问：下一轮它得记得自己问过什么
+      state.aiHistory.push({ role: 'assistant', content: say });
+    }
+    if (Array.isArray(plan.warnings) && plan.warnings.length) {
+      aiBubble(plan.warnings.join('\n'), 'dim');
+    }
+    updateButtons();
+  } else if (ev.type === 'error') {
+    aiStatus('');
+    state.aiPending = null;
+    aiBubble(ev.message, 'err');
+  } else if (ev.type === 'end') {
+    aiStatus('');
+  }
+}
+
+async function aiSend() {
+  if (state.aiRunning || !state.path) return;
+  const input = $('ai-input');
+  const message = input.value.trim();
+  if (!message) return;
+  if (!selValid()) {
+    toast(hasSelection() ? '区间要在 2–15 秒之间' : '先在波形上选一段', 'err');
+    return;
+  }
+
+  // 换了文件或区间，上一段对话就没意义了
+  const key = `${state.path}|${state.sel.start}|${state.sel.end}`;
+  if (state.aiKey !== key) {
+    state.aiKey = key;
+    state.aiHistory = [];
+  }
+  state.aiHistory.push({ role: 'user', content: message });
+  if (state.aiHistory.length > 6) state.aiHistory = state.aiHistory.slice(-6);
+
+  input.value = '';
+  state.aiRunning = true;
+  aiBubble(message, 'me');
+  aiStatus('思考中…');
+  updateButtons();
+
+  try {
+    const resp = await fetch('/api/agent/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: state.path,
+        start: state.sel.start,
+        end: state.sel.end,
+        message,
+        history: state.aiHistory.slice(0, -1),
+        gpu: gpuValue(),
+      }),
+    });
+    if (!resp.ok) {
+      let msg = `${resp.status} ${resp.statusText}`;
+      try {
+        const body = await resp.json();
+        if (body && body.detail) {
+          msg = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+        }
+      } catch (_) { /* 不是 JSON 就算了 */ }
+      throw new Error(msg);
+    }
+
+    if (!resp.body || !resp.body.getReader) {
+      // 老浏览器没有流式 body：整包到手再切帧，功能一样只是没有过程反馈
+      sseParse(await resp.text()).events.forEach(handleAgentEvent);
+    } else {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parsed = sseParse(buffer);
+        buffer = parsed.rest;
+        parsed.events.forEach(handleAgentEvent);
+      }
+    }
+  } catch (err) {
+    aiStatus('');
+    aiBubble(err.message, 'err');
+    // 这一轮没成功，把刚才那句从历史里摘掉，免得重试时模型看到两遍同样的指令
+    if (state.aiHistory.length && state.aiHistory[state.aiHistory.length - 1].role === 'user') {
+      state.aiHistory.pop();
+    }
+  } finally {
+    state.aiRunning = false;
+    state.aiPending = null;
+    aiStatus('');
+    updateButtons();
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* 改词句子数提示                                                      */
 /* ------------------------------------------------------------------ */
 function updateLyricCheck() {
@@ -1934,14 +2217,15 @@ function bindAll() {
   });
 
   document.querySelectorAll('.tabs button').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.tabs button').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      state.tab = btn.dataset.tab;
-      $('tab-lyric').hidden = state.tab !== 'lyric';
-      $('tab-melody').hidden = state.tab !== 'melody';
-      if (state.tab === 'melody') setTimeout(drawRoll, 0);
-    });
+    btn.addEventListener('click', () => setTab(btn.dataset.tab));
+  });
+
+  $('ai-send').addEventListener('click', aiSend);
+  $('ai-input').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.isComposing) {
+      ev.preventDefault();
+      aiSend();
+    }
   });
 
   $('ref-text').addEventListener('input', updateLyricCheck);
@@ -1982,6 +2266,7 @@ window.addEventListener('load', async () => {
   updateLyricCheck();
   updateSelInfo();
   updateButtons();
+  loadAgentInfo();
 
   const preset = new URLSearchParams(location.search).get('path');
   if (preset) {

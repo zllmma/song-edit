@@ -74,6 +74,21 @@
 
   <main>
     <aside class="panel">
+      <!-- ============ AI 指令 ============ -->
+      <div class="ai-box">
+        <div class="ai-head">
+          <span class="ai-title">🤖 指令</span>
+          <span class="hint" id="ai-hint">选中一段后用一句话说怎么改</span>
+        </div>
+        <div id="ai-log" class="ai-log" hidden></div>
+        <div class="ai-row">
+          <input id="ai-input" type="text" spellcheck="false" disabled
+                 placeholder="比如：升高三度，唱得更亮一点">
+          <button id="ai-send" class="primary" disabled>发送</button>
+        </div>
+        <div id="ai-status" class="ai-status" hidden></div>
+      </div>
+
       <div class="tabs">
         <button data-tab="lyric" class="active">改词</button>
         <button data-tab="melody">改旋律</button>

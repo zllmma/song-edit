@@ -14,16 +14,18 @@ import mimetypes
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import audio, curve, workspace
+from ..agent import AgentError, DeepSeekLLM, SegmentTools, describe as agent_describe, run_chat
 from .jobs import REPO, JobError, JobManager
 
 AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif"})
@@ -62,6 +64,17 @@ class TrimIn(BaseModel):
     end: float
     threshold_db: float = -40.0
     margin_ms: float = 20.0
+
+
+class AgentIn(BaseModel):
+    """一句指令。history 只放纯文本，见 agent/loop.py 里的说明。"""
+
+    path: str
+    start: float
+    end: float
+    message: str
+    history: list[dict[str, Any]] = Field(default_factory=list)
+    gpu: int | None = None
 
 
 def _collapse_roots(roots: list[str | Path]) -> list[Path]:
@@ -120,16 +133,56 @@ def _gpu_list(ttl: float = 5.0) -> list[dict[str, Any]]:
     return gpus
 
 
-def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int = 1) -> FastAPI:
+def create_app(
+    *,
+    extra_roots: tuple[str | Path, ...] = (),
+    max_concurrent: int = 1,
+    agent_runner: Callable[[dict[str, Any], Callable[[dict[str, Any]], None]], dict[str, Any]]
+    | None = None,
+) -> FastAPI:
     """建一个应用实例。
 
     extra_roots: 额外允许读写的目录。
                  默认放开项目目录 + 家目录（项目本身就在家目录底下，会被折叠成
                  家目录一项），日常找歌够用了；要摸别的地方用 --allow-root。
+    agent_runner: 一轮 AI 指令解析。默认接 DeepSeek（缺 key 就报错），
+                  测试里可以塞一个假的进来，不必联网。
     """
     roots = _collapse_roots([REPO, Path.home(), *extra_roots])
     manager = JobManager(max_concurrent=max_concurrent)
     static_dir = Path(__file__).parent / "static"
+
+    # 识别/谱面结果跨请求复用：一次 ASR 冷启动 40 秒，多轮对话里不该重跑
+    agent_cache: dict[tuple, Any] = {}
+
+    def default_agent_runner(
+        request: dict[str, Any], emit: Callable[[dict[str, Any]], None]
+    ) -> dict[str, Any]:
+        client = DeepSeekLLM.from_env()
+        if not client.available:
+            raise AgentError(
+                "没配置 DEEPSEEK_API_KEY，AI 助手用不了。"
+                "在启动服务的终端里 export 一下再重启。"
+            )
+        tools = SegmentTools(
+            manager,
+            path=request["path"],
+            start=request["start"],
+            end=request["end"],
+            gpu=request.get("gpu"),
+            cache=agent_cache,
+            emit=emit,
+        )
+        return run_chat(
+            path=request["path"],
+            start=request["start"],
+            end=request["end"],
+            message=request["message"],
+            history=request.get("history"),
+            llm=client,
+            tools=tools,
+            emit=emit,
+        )
 
     app = FastAPI(
         title="song-edit",
@@ -141,6 +194,7 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
     )
     app.state.manager = manager
     app.state.roots = roots
+    app.state.agent_runner = agent_runner or default_agent_runner
 
     @app.middleware("http")
     async def freshen_static(request: Request, call_next):
@@ -348,6 +402,74 @@ def create_app(*, extra_roots: tuple[str | Path, ...] = (), max_concurrent: int 
 
         parent = "" if any(target == r for r in roots) else str(target.parent)
         return {"cwd": str(target), "parent": parent, "entries": entries}
+
+    # ----------------------------------------------------------------------
+    # AI 助手：一句话 -> 表单参数
+    # ----------------------------------------------------------------------
+    @app.get("/api/agent/info")
+    def agent_info() -> dict[str, Any]:
+        """界面用它决定要不要把指令框点亮，顺便提示 key 配没配。"""
+        return agent_describe()
+
+    @app.post("/api/agent/chat")
+    async def agent_chat(body: AgentIn) -> StreamingResponse:
+        """解析一句指令，把事件流回去。
+
+        用 SSE 是因为中间会经历「思考中 -> 识别唱词(几十秒) -> 分析谱面 -> 结果」，
+        一次 JSON 请求会让人干等且看不出卡在哪。格式和任务日志那套一样。
+        """
+        p = resolve(body.path)
+        if body.end <= body.start:
+            raise HTTPException(400, "区间终点必须大于起点")
+        message = (body.message or "").strip()
+        if not message:
+            raise HTTPException(400, "先说要怎么改")
+
+        request = {
+            "path": str(p),
+            "start": body.start,
+            "end": body.end,
+            "message": message,
+            "history": body.history,
+            "gpu": body.gpu,
+        }
+        runner = app.state.agent_runner
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        def emit(event: dict[str, Any]) -> None:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+            except RuntimeError:            # 事件循环已经关了（服务在退出）
+                pass
+
+        def work() -> None:
+            try:
+                runner(request, emit)
+            except Exception as exc:        # noqa: BLE001 —— 线程里的异常必须变成事件
+                emit({"type": "error", "message": str(exc) or type(exc).__name__})
+            finally:
+                emit({"type": "end"})
+
+        # 调模型和跑工具子进程都是阻塞的，扔到线程里，事件靠队列回到事件循环
+        threading.Thread(target=work, name="agent-chat", daemon=True).start()
+
+        async def stream():
+            while True:
+                event = await queue.get()
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                if event.get("type") == "end":
+                    return
+
+        return StreamingResponse(
+            stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # ----------------------------------------------------------------------
     # 任务
