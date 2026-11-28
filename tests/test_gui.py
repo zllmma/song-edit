@@ -455,6 +455,36 @@ def test_agent_chat_turns_crash_into_error_event() -> None:
     assert "DEEPSEEK_API_KEY" in events[0]["message"]
 
 
+def test_pitch_suggestions_validate_model_edits() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    client = _agent_client(lambda *_: None)
+    if client is None:
+        return
+    slots = [{"pitch": p, "group": i, "start_s": i * 0.5, "duration_s": 0.5}
+             for i, p in enumerate([60, 63, 64, 60, 62, 64])]
+    url = "/api/melody/pitch-suggestions"
+    model = SimpleNamespace(available=True)
+
+    def mock_reply(messages):
+        assert json.loads(messages[-1]["content"])[1] == [1, 63, 1, 0.5, 0.5]
+        return SimpleNamespace(content='{"edits": [[1, 62]]}')
+
+    model.chat = mock_reply
+    with patch("song_edit.gui.app.DeepSeekLLM.from_env", return_value=model):
+        response = client.post(url, json={"slots": slots})
+        assert response.status_code == 200, response.text
+        assert response.json() == {"pitches": [60, 62, 64, 60, 62, 64], "changed": 1}
+        for malformed in ('{"edits": [[1, 59]]}', '{"edits": [[1, 62], [1, 64]]}',
+                          '{"edits": [[true, 62]]}', '{"edits": [[6, 62]]}'):
+            model.chat = lambda _, reply=malformed: SimpleNamespace(content=reply)
+            assert client.post(url, json={"slots": slots}).status_code == 502
+        assert client.post(url, json={"slots": slots, "path": "/example.wav"}).status_code == 422
+        model.available = False
+        assert client.post(url, json={"slots": slots}).status_code == 503
+
+
 def test_agent_chat_rejects_bad_input() -> None:
     if not (ROOT / "example" / "audio.wav").is_file():
         print("    （跳过：没有示例音频）")

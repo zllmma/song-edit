@@ -22,10 +22,12 @@ from typing import Any, Callable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .. import audio, curve, workspace
 from ..agent import AgentError, DeepSeekLLM, SegmentTools, describe as agent_describe, run_chat
+from ..agent.llm import LlmError
+from ..agent.pitch_suggestion import suggest_pitches
 from .jobs import REPO, JobError, JobManager
 
 AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif"})
@@ -56,6 +58,21 @@ class JobIn(BaseModel):
 
 class CurveIn(BaseModel):
     output: str
+
+
+class PitchSlotIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pitch: int = Field(strict=True, ge=1, le=127)
+    group: int = Field(strict=True, ge=0, lt=256)
+    start_s: float | None = Field(default=None, ge=0, le=30)
+    duration_s: float | None = Field(default=None, gt=0, le=30)
+
+
+class PitchSuggestionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slots: list[PitchSlotIn] = Field(min_length=3, max_length=256)
 
 
 class TrimIn(BaseModel):
@@ -410,6 +427,20 @@ def create_app(
     def agent_info() -> dict[str, Any]:
         """界面用它决定要不要把指令框点亮，顺便提示 key 配没配。"""
         return agent_describe()
+
+    @app.post("/api/melody/pitch-suggestions")
+    def melody_pitch_suggestions(body: PitchSuggestionIn) -> dict[str, Any]:
+        client = DeepSeekLLM.from_env()
+        if not client.available:
+            raise HTTPException(503, "AI 音高建议需要配置 DEEPSEEK_API_KEY。")
+        notes = [
+            [i, slot.pitch, slot.group, slot.start_s, slot.duration_s]
+            for i, slot in enumerate(body.slots)
+        ]
+        try:
+            return suggest_pitches(client, notes)
+        except LlmError as exc:
+            raise HTTPException(502, str(exc)) from exc
 
     @app.post("/api/agent/chat")
     async def agent_chat(body: AgentIn) -> StreamingResponse:

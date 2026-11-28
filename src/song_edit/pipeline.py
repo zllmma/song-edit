@@ -337,6 +337,18 @@ def _slot_rows(score, token_pitches: dict[int, int]) -> list[dict]:
         for tok in syl.token_indices:
             tok_to_syl[tok] = si
 
+    pitches = score.token_pitches
+    try:
+        durations = [float(d) for d in score.segment.get("duration", "").split()]
+    except ValueError:
+        durations = []
+    timing = {}
+    if len(durations) == len(pitches) and all(math.isfinite(d) and d >= 0 for d in durations):
+        start = 0.0
+        for tok, duration in enumerate(durations):
+            timing[tok] = {"start_s": round(start, 4), "duration_s": round(duration, 4)}
+            start += duration
+
     rows = []
     for k, tok in enumerate(slot_indices(score)):
         si = tok_to_syl.get(tok)
@@ -345,8 +357,9 @@ def _slot_rows(score, token_pitches: dict[int, int]) -> list[dict]:
             "tok": tok,
             "syl": si,
             "text": score.syllables[si].text if si is not None else "",
-            "orig": score.token_pitches[tok],
-            "new": token_pitches.get(tok, score.token_pitches[tok]),
+            "orig": pitches[tok],
+            "new": token_pitches.get(tok, pitches[tok]),
+            **timing.get(tok, {}),
         })
     return rows
 

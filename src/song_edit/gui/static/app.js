@@ -24,6 +24,7 @@ const state = {
   running: false,
   melody: null,       // dry-run 的 manifest
   slotPitches: [],
+  suggestingPitch: false,
   mode: 'notes',
   last: null,         // { kind, result }
   tab: 'lyric',
@@ -404,6 +405,7 @@ function updateButtons() {
   $('btn-edit').disabled = !ready;
   $('btn-analyze').disabled = !ready;
   $('btn-melody').disabled = !(ready && state.melody);
+  updatePitchSuggestionButton(ready);
   $('btn-play').disabled = !hasSelection();
   $('btn-back').disabled = state.history.length === 0;
   $('btn-download').disabled = !state.path;
@@ -1265,6 +1267,7 @@ function bindResultButtons(root) {
 function onAnalyzed(m) {
   state.melody = m;
   state.slotPitches = m.slots.map((s) => s.orig);
+  $('pitch-suggestion-status').textContent = '';
   renderMelodyInfo(m);
   // 顺序要紧：先把面板展开，canvas 才有尺寸，setMode 里的 drawRoll 才画得出东西
   $('melody-editor').hidden = false;
@@ -1305,7 +1308,67 @@ function setMode(mode) {
   }
 
   refreshModePreview();
+  updatePitchSuggestionButton(selValid() && !state.running);
   drawRoll();
+}
+
+function updatePitchSuggestionButton(ready) {
+  const button = $('btn-suggest-pitch');
+  const count = state.melody?.slots.length || 0;
+  button.disabled = !(ready && state.ai?.available && state.mode === 'notes'
+    && count >= 3 && count <= 256 && !state.suggestingPitch);
+  button.textContent = state.suggestingPitch ? '正在生成建议…' : 'AI 音高建议（试验）';
+  button.title = !state.ai?.available ? '需要配置 DeepSeek API' :
+    state.mode !== 'notes' ? '切回「拖音符」模式使用' :
+    count < 3 || count > 256 ? '需要 3–256 个音符槽' : '';
+  const status = $('pitch-suggestion-status');
+  if (!status.textContent) {
+    status.textContent = '将音高、时值和音节分组发送给已配置的 AI 服务。候选可在卷帘上检查和修改。';
+  }
+}
+
+async function suggestPitch() {
+  if ($('btn-suggest-pitch').disabled || !state.melody) return;
+  const analyzed = state.melody;
+  const before = [...state.slotPitches];
+  const slots = analyzed.slots.map((slot) => ({
+    pitch: slot.orig,
+    group: slot.syl,
+    start_s: slot.start_s ?? null,
+    duration_s: slot.duration_s > 0 ? slot.duration_s : null,
+  }));
+  const status = $('pitch-suggestion-status');
+  state.suggestingPitch = true;
+  updateButtons();
+  status.textContent = '正在分析音符上下文…';
+  try {
+    const result = await api('/api/melody/pitch-suggestions', {
+      method: 'POST',
+      body: JSON.stringify({ slots }),
+    });
+    if (state.melody !== analyzed) return;
+    if (state.running || state.mode !== 'notes'
+        || before.some((pitch, i) => pitch !== state.slotPitches[i])) {
+      status.textContent = '卷帘或任务已变化，本次建议未应用。';
+      return;
+    }
+    // 手动编辑过的槽优先，AI 只填仍保留原谱的槽。
+    let changed = 0;
+    state.slotPitches = before.map((pitch, i) => {
+      if (pitch !== slots[i].pitch || pitch === result.pitches[i]) return pitch;
+      changed++;
+      return result.pitches[i];
+    });
+    drawRoll();
+    status.textContent = changed
+      ? `已建议调整 ${changed} 个音。可拖动微调或双击单音还原，再点击生成试听。`
+      : '没有可应用到未手动编辑音符的建议。';
+  } catch (error) {
+    if (state.melody === analyzed) status.textContent = error.message;
+  } finally {
+    state.suggestingPitch = false;
+    updateButtons();
+  }
 }
 
 /** 轮廓反转：以音节主音高的中位数为轴做镜像。和后端 apply_plan 的式子一致。
@@ -2233,6 +2296,7 @@ function bindAll() {
 
   $('btn-edit').addEventListener('click', submitEdit);
   $('btn-analyze').addEventListener('click', submitAnalyze);
+  $('btn-suggest-pitch').addEventListener('click', suggestPitch);
   $('btn-melody').addEventListener('click', submitMelody);
 
   document.querySelectorAll('#mode-pills button').forEach((btn) => {
