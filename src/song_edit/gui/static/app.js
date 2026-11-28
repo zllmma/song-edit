@@ -18,6 +18,7 @@ const state = {
   duration: 0,
   info: null,
   peaks: { min: [], max: [] },
+  detailPeaks: null,
   sel: { start: 0, end: 0, active: false },
   drag: null,
   job: null,          // { id, source: EventSource }
@@ -134,7 +135,7 @@ function drawWave(cv, mins, maxs) {
 
   const cols = Math.max(1, Math.ceil(w));
   const amp = mid - 3;
-  ctx.fillStyle = '#3f7fbf';
+  ctx.fillStyle = '#689de9';
   for (let x = 0; x < cols; x++) {
     const a = Math.floor((x * n) / cols);
     let b = Math.floor(((x + 1) * n) / cols);
@@ -255,7 +256,7 @@ function hasSelection() {
 function updateSelInfo() {
   const el = $('selinfo');
   if (!state.sel.active) {
-    el.textContent = '未选区（拖波形或填时间）';
+    el.textContent = '未选区';
     el.className = '';
     $('detail-range').textContent = '';
     return;
@@ -335,7 +336,7 @@ async function trimSelection() {
     toast(err.message, 'err');
   } finally {
     btn.disabled = !hasSelection();
-    btn.textContent = '✂ 去首尾静音';
+    btn.textContent = '去首尾静音';
   }
 }
 
@@ -392,7 +393,9 @@ function applyTimeInputs() {
 function setTab(name) {
   state.tab = name;
   document.querySelectorAll('.tabs button').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.tab === name);
+    const active = btn.dataset.tab === name;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   });
   $('tab-lyric').hidden = name !== 'lyric';
   $('tab-melody').hidden = name !== 'melody';
@@ -401,18 +404,27 @@ function setTab(name) {
 }
 
 function updateButtons() {
+  const selected = hasSelection();
   const ready = selValid() && !state.running;
+  $('wave-empty').hidden = Boolean(state.path);
+  $('selinfo').hidden = !state.path;
+  $('selection-detail').hidden = !selected;
+  $('selection-tools').hidden = !state.path;
+  $('btn-cancel').hidden = !state.running;
+  $('editor-selection').textContent = selValid()
+    ? $('detail-range').textContent
+    : '先选择 2–15 秒的人声片段';
   $('btn-edit').disabled = !ready;
   $('btn-analyze').disabled = !ready;
   $('btn-melody').disabled = !(ready && state.melody);
   updatePitchSuggestionButton(ready);
-  $('btn-play').disabled = !hasSelection();
+  $('btn-play').disabled = !selected;
   $('btn-back').disabled = state.history.length === 0;
   $('btn-download').disabled = !state.path;
   document.querySelectorAll('.transport .nudge').forEach((btn) => {
-    btn.disabled = !hasSelection();
+    btn.disabled = !selected;
   });
-  $('btn-trim').disabled = !hasSelection();
+  $('btn-trim').disabled = !selected;
   $('btn-asr').disabled = !(selValid() && !state.running);
   $('btn-play-all').disabled = !state.path;
   $('btn-stop').disabled = !state.path;
@@ -491,24 +503,23 @@ function bindSelection() {
 let detailTimer = null;
 function refreshDetail() {
   clearTimeout(detailTimer);
+  state.detailPeaks = null;
+  drawWave($('detail'), [], []);
+  if (!hasSelection()) return;
+  const { path, sel: { start, end } } = state;
+  const isCurrent = () => state.path === path && state.sel.start === start && state.sel.end === end;
   detailTimer = setTimeout(async () => {
-    if (!hasSelection()) {
-      drawWave($('detail'), [], []);
-      return;
-    }
     try {
       const data = await api('/api/peaks', {
         method: 'POST',
-        body: JSON.stringify({
-          path: state.path,
-          start: state.sel.start,
-          end: state.sel.end,
-          n: 1800,
-        }),
+        body: JSON.stringify({ path, start, end, n: 1800 }),
       });
-      drawWave($('detail'), data.min, data.max);
+      if (isCurrent()) {
+        state.detailPeaks = data;
+        drawWave($('detail'), data.min, data.max);
+      }
     } catch (err) {
-      toast(err.message, 'err');
+      if (isCurrent()) toast(err.message, 'err');
     }
   }, 160);
 }
@@ -549,10 +560,12 @@ async function openFile(path, opts = {}) {
     state.duration = data.duration_s;
     state.info = data;
     state.peaks = data.peaks;
+    state.detailPeaks = null;
     state.sel = { start: 0, end: 0, active: false };
     invalidateMelody();
 
     $('path').value = data.path;
+    $('path').title = data.path;
     $('sel-start').max = data.duration_s;
     $('sel-end').max = data.duration_s;
     $('fmeta').textContent =
@@ -771,6 +784,7 @@ function finishJob(snap) {
   updateButtons();
 
   if (snap.status === 'failed') {
+    $('job-details').open = true;
     // 退出码本身没信息量，把日志里最后一条 ✖ 捞出来
     const lastError = [...(snap.log || [])].reverse()
       .find((e) => /^[✖❌]/.test(e.text));
@@ -1652,16 +1666,16 @@ async function loadAgentInfo() {
   } catch (_) {
     // 多半是后端还没重启（新路由不在），别让人以为是 key 没配
     state.ai = { available: false };
-    hint.textContent = 'AI 接口不可用，重启 song-edit gui 再试';
+    hint.textContent = 'AI 指令暂不可用';
     hint.classList.add('warn');
     updateButtons();
     return;
   }
   if (!state.ai || !state.ai.available) {
-    hint.textContent = '未配置 DEEPSEEK_API_KEY（不影响其他功能）';
+    hint.textContent = 'AI 指令暂未配置';
     hint.classList.add('warn');
   } else {
-    hint.textContent = `一句话说怎么改 · ${state.ai.model}`;
+    hint.textContent = '选中片段后发送指令，将建议填入编辑表单。';
   }
   updateButtons();
 }
@@ -1908,8 +1922,9 @@ function updateLyricCheck() {
   const ref = $('ref-text').value.split('\n').map((s) => s.trim()).filter(Boolean);
   const gen = $('gen-text').value.split('\n').map((s) => s.trim()).filter(Boolean);
   const el = $('lyric-check');
+  el.hidden = !ref.length && !gen.length;
   if (!ref.length && !gen.length) {
-    el.textContent = '—';
+    el.textContent = '';
     el.className = 'check';
     return;
   }
@@ -2149,6 +2164,22 @@ function bindAll() {
   });
 
   $('btn-download').addEventListener('click', () => downloadFile(state.path));
+  const fileMenu = $('file-menu');
+  fileMenu.addEventListener('click', (e) => {
+    if (e.target.closest('button:not(:disabled)')) fileMenu.open = false;
+  });
+  document.addEventListener('click', (e) => {
+    if (fileMenu.open && !fileMenu.contains(e.target)) fileMenu.open = false;
+  });
+  fileMenu.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && fileMenu.open) {
+      fileMenu.open = false;
+      fileMenu.querySelector('summary').focus();
+    }
+  });
+  $('job-details').addEventListener('toggle', () => {
+    if ($('job-details').open) $('log').scrollTop = $('log').scrollHeight;
+  });
 
   $('btn-history').addEventListener('click', openHistory);
   $('hist-close').addEventListener('click', () => { $('history-dialog').hidden = true; });
@@ -2308,6 +2339,7 @@ function bindAll() {
 
   window.addEventListener('resize', () => {
     if (state.peaks.min.length) drawWave($('overview'), state.peaks.min, state.peaks.max);
+    if (state.detailPeaks) drawWave($('detail'), state.detailPeaks.min, state.detailPeaks.max);
     drawOverlay();
     drawRoll();
     if (state.lastCurve) drawCurve($('result-area'), state.lastCurve);
@@ -2315,7 +2347,8 @@ function bindAll() {
 
   // 空格键播放/暂停
   window.addEventListener('keydown', (e) => {
-    if (e.code !== 'Space' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT') return;
+    if (e.defaultPrevented || e.code !== 'Space' ||
+        e.target.closest?.('button, summary, input, textarea, select, a, [contenteditable]')) return;
     e.preventDefault();
     if (audio.paused) {
       if (hasSelection()) playFrom(state.path, state.sel.start, state.sel.end);

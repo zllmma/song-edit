@@ -9,106 +9,125 @@
 <body>
 <div id="app">
 
-  <header>
-    <span class="logo">song-edit</span>
-    <input id="path" type="text" spellcheck="false" placeholder="音频路径，比如 outputs/audio/separated/vocals.wav">
-    <button id="btn-open">打开</button>
-    <button id="btn-back" title="回到上一个打开的文件" disabled>← 返回</button>
-    <button id="btn-browse">浏览</button>
-    <button id="btn-upload">上传</button>
-    <input id="file" type="file" accept="audio/*" hidden>
-    <button id="btn-sep" title="把整首歌拆成人声 + 伴奏">分离</button>
-    <button id="btn-download" title="把当前打开的音频存到本地" disabled>下载</button>
-    <button id="btn-history" title="查看所有运行记录">历史</button>
-    <select id="gpu" title="绑定物理 GPU"></select>
-    <span id="fmeta" style="color:var(--dim);font-size:11px;font-family:var(--mono)"></span>
+  <header class="topbar">
+    <h1 class="logo">song-edit</h1>
+    <div class="file-toolbar">
+      <input id="path" type="text" aria-label="音频路径" spellcheck="false" placeholder="输入音频路径">
+      <button id="btn-open" class="primary">打开</button>
+      <button id="btn-browse">浏览</button>
+    </div>
+    <div class="top-actions">
+      <button id="btn-history" title="查看所有运行记录">历史</button>
+      <details class="file-menu" id="file-menu">
+        <summary>更多</summary>
+        <div class="file-menu-items">
+          <button id="btn-back" title="回到上一个打开的文件" disabled>返回上一音频</button>
+          <button id="btn-upload">上传音频</button>
+          <input id="file" type="file" accept="audio/*" hidden>
+          <button id="btn-sep" title="把整首歌拆成人声 + 伴奏">分离人声与伴奏</button>
+          <button id="btn-download" title="把当前打开的音频存到本地" disabled>下载当前音频</button>
+          <label class="gpu-setting">计算设备 <select id="gpu" title="绑定物理 GPU"></select></label>
+        </div>
+      </details>
+    </div>
   </header>
 
-  <section class="wave">
+  <section class="wave" aria-labelledby="timeline-heading">
+    <div class="section-head">
+      <h2 id="timeline-heading">音频时间轴</h2>
+      <span id="fmeta" class="file-meta"></span>
+    </div>
     <div class="canvas-wrap" id="wrap-overview">
       <canvas id="overview"></canvas>
       <canvas id="overview-overlay" class="overlay"></canvas>
+      <span id="wave-empty">打开音频后，在波形上拖出要编辑的片段</span>
     </div>
 
     <div class="transport">
-      <button id="btn-play" disabled>▶ 播放选区</button>
-      <button id="btn-play-all" disabled>整首</button>
-      <button id="btn-stop" disabled>■</button>
-      <span class="sep">|</span>
-      <span class="time-in">起
-        <input id="sel-start" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00">
-        <button type="button" class="nudge" data-side="start" data-delta="-0.05"
-                title="起点 −50 ms" disabled>−</button>
-        <button type="button" class="nudge" data-side="start" data-delta="0.05"
-                title="起点 +50 ms" disabled>+</button>
-      </span>
-      <span class="time-in">止
-        <input id="sel-end" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00">
-        <button type="button" class="nudge" data-side="end" data-delta="-0.05"
-                title="终点 −50 ms" disabled>−</button>
-        <button type="button" class="nudge" data-side="end" data-delta="0.05"
-                title="终点 +50 ms" disabled>+</button>
-      </span>
-      <button id="btn-trim" title="把选区两端贴到实际发声的位置，中间不动"
-              disabled>✂ 去首尾静音</button>
-      <select id="trim-threshold" title="静音判定阈值：越高裁得越狠，但也可能切掉轻的气声">
-        <option value="-40">标准 −40</option>
-        <option value="-32">严格 −32</option>
-        <option value="-48">宽松 −48</option>
-      </select>
-      <span class="sep">|</span>
-      <span id="selinfo">未选区</span>
-      <span class="sep">|</span>
-      <span id="posinfo" style="font-family:var(--mono)">0.00 s</span>
+      <div class="playback">
+        <button id="btn-play" disabled>▶ 播放选区</button>
+        <button id="btn-play-all" disabled>整首</button>
+        <button id="btn-stop" title="停止播放" aria-label="停止播放" disabled>■</button>
+        <span id="posinfo">0.00 s</span>
+      </div>
+      <span id="selinfo" hidden>未选区</span>
     </div>
 
-    <div class="detail-label">
-      <span>选区细节（拖动上方波形选择区间）</span>
-      <span id="detail-range"></span>
+    <div id="selection-detail" hidden>
+      <div class="detail-label">
+        <span>选区放大</span>
+        <span id="detail-range"></span>
+      </div>
+      <div class="canvas-wrap" id="wrap-detail">
+        <canvas id="detail"></canvas>
+        <canvas id="detail-overlay" class="overlay"></canvas>
+      </div>
     </div>
-    <div class="canvas-wrap" id="wrap-detail">
-      <canvas id="detail"></canvas>
-      <canvas id="detail-overlay" class="overlay"></canvas>
-    </div>
+
+    <details class="selection-tools" id="selection-tools" hidden>
+      <summary>精调选区</summary>
+      <div class="transport selection-fields">
+        <div class="time-in">
+          <label for="sel-start">起点</label>
+          <input id="sel-start" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00">
+          <button type="button" class="nudge" data-side="start" data-delta="-0.05"
+                  title="起点 −50 ms" aria-label="起点往前 50 毫秒" disabled>−</button>
+          <button type="button" class="nudge" data-side="start" data-delta="0.05"
+                  title="起点 +50 ms" aria-label="起点往后 50 毫秒" disabled>+</button>
+        </div>
+        <div class="time-in">
+          <label for="sel-end">终点</label>
+          <input id="sel-end" type="number" step="0.01" min="0" inputmode="decimal" placeholder="0.00">
+          <button type="button" class="nudge" data-side="end" data-delta="-0.05"
+                  title="终点 −50 ms" aria-label="终点往前 50 毫秒" disabled>−</button>
+          <button type="button" class="nudge" data-side="end" data-delta="0.05"
+                  title="终点 +50 ms" aria-label="终点往后 50 毫秒" disabled>+</button>
+        </div>
+        <div class="trim-tools">
+          <button id="btn-trim" title="把选区两端贴到实际发声的位置，中间不动" disabled>去首尾静音</button>
+          <select id="trim-threshold" aria-label="静音判定阈值" title="阈值越高，裁剪越严格">
+            <option value="-40">标准 −40 dB</option>
+            <option value="-32">严格 −32 dB</option>
+            <option value="-48">宽松 −48 dB</option>
+          </select>
+        </div>
+      </div>
+    </details>
   </section>
 
   <main>
-    <aside class="panel">
-      <!-- ============ AI 指令 ============ -->
-      <div class="ai-box">
-        <div class="ai-head">
-          <span class="ai-title">🤖 指令</span>
-          <span class="hint" id="ai-hint">选中一段后用一句话说怎么改</span>
-        </div>
-        <div id="ai-log" class="ai-log" hidden></div>
-        <div class="ai-row">
-          <input id="ai-input" type="text" spellcheck="false" disabled
-                 placeholder="比如：升高三度，唱得更亮一点">
-          <button id="ai-send" class="primary" disabled>发送</button>
-        </div>
-        <div id="ai-status" class="ai-status" hidden></div>
+    <section class="panel editor-panel" aria-labelledby="editor-heading">
+      <div class="section-head editor-head">
+        <h2 id="editor-heading">片段编辑</h2>
+        <span class="panel-note" id="editor-selection">先选择 2–15 秒的人声片段</span>
       </div>
-
       <div class="tabs">
-        <button data-tab="lyric" class="active">改词</button>
-        <button data-tab="melody">改旋律</button>
+        <button data-tab="lyric" class="active" aria-pressed="true" aria-controls="tab-lyric">改词</button>
+        <button data-tab="melody" aria-pressed="false" aria-controls="tab-melody">改旋律</button>
       </div>
 
       <!-- ============ 改词 ============ -->
       <div id="tab-lyric">
-        <label class="field" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-          <span>原词 <span class="hint">这一段现在唱的是什么，每行一句</span></span>
-          <button type="button" id="btn-asr" disabled
-                  style="height:22px;padding:0 8px;font-size:11px"
-                  title="用 FireRedASR2S 识别这段唱词">自动识别</button>
-        </label>
-        <textarea id="ref-text" spellcheck="false" placeholder="春眠不觉晓&#10;处处闻啼鸟"></textarea>
+        <div class="lyric-fields">
+          <div>
+            <div class="field-row">
+              <label for="ref-text">原词</label>
+              <button type="button" id="btn-asr" disabled title="用 FireRedASR2S 识别这段唱词">自动识别</button>
+            </div>
+            <textarea id="ref-text" spellcheck="false" placeholder="每行一句"></textarea>
+          </div>
+          <div>
+            <div class="field-row"><label for="gen-text">新词</label></div>
+            <textarea id="gen-text" spellcheck="false" placeholder="与原词句数一致"></textarea>
+          </div>
+        </div>
 
-        <label class="field">新词 <span class="hint">句数必须和原词一致</span></label>
-        <textarea id="gen-text" spellcheck="false" placeholder="夜来风雨声&#10;花落知多少"></textarea>
+        <div class="check" id="lyric-check" role="status" hidden></div>
 
-        <div class="check" id="lyric-check">—</div>
-
+        <div class="editor-actions">
+          <span class="hint-line">保留旋律，替换选区歌词</span>
+          <button id="btn-edit" class="primary" disabled>生成改词</button>
+        </div>
         <details class="adv">
           <summary>生成参数</summary>
           <div class="adv-grid">
@@ -118,17 +137,14 @@
             <div><label>t-shift</label><input id="p-tshift" type="number" step="0.1" value="0.5"></div>
           </div>
         </details>
-
-        <button id="btn-edit" class="primary" style="width:100%" disabled>生成（改词）</button>
-        <p class="hint-line" style="margin-top:10px">
-          走 YingMusic，保旋律换歌词。生成的片段会按原时长做轻微拉伸后拼回，
-          区间外逐样本不变。
-        </p>
       </div>
 
       <!-- ============ 改旋律 ============ -->
       <div id="tab-melody" hidden>
-        <button id="btn-analyze" style="width:100%" disabled>① 分析这一段的谱</button>
+        <div class="editor-actions melody-intro">
+          <span class="hint-line">保留歌词，先分析选区音符</span>
+          <button id="btn-analyze" class="primary" disabled>分析选区</button>
+        </div>
 
         <div id="melody-info"></div>
 
@@ -149,40 +165,47 @@
             <span id="roll-readout" style="font-family:var(--mono)"></span>
           </div>
 
-          <button id="btn-suggest-pitch" type="button" disabled>AI 音高建议（试验）</button>
-          <p class="hint-line" id="pitch-suggestion-status" role="status" style="margin:6px 0 10px"></p>
-          <button id="btn-melody" class="primary" style="width:100%">生成（改旋律）</button>
+          <div class="editor-actions">
+            <button id="btn-suggest-pitch" type="button" disabled>AI 音高建议（试验）</button>
+            <button id="btn-melody" class="primary">生成改旋律</button>
+          </div>
+          <p class="hint-line" id="pitch-suggestion-status" role="status"></p>
         </div>
-
-        <p class="hint-line" style="margin-top:10px">
-          走 SoulX-SVS，保歌词换旋律。音符槽是「发声音节 + 转音延续」的粒度：
-          一根柱子一个槽，同一音节的多根柱子是转音。
-        </p>
       </div>
-    </aside>
 
-    <section class="panel">
-      <div class="card">
-        <div class="job-head">
-          <span class="job-stage" id="job-stage">空闲</span>
-          <span id="job-elapsed" style="color:var(--dim);font-size:11px;font-family:var(--mono)"></span>
-          <button id="btn-cancel" class="danger" disabled>取消</button>
+      <details class="ai-box">
+        <summary class="ai-head">
+          <span class="ai-title">AI 指令</span>
+          <span class="hint">用一句话描述修改</span>
+        </summary>
+        <div id="ai-log" class="ai-log" hidden></div>
+        <div class="ai-row">
+          <input id="ai-input" type="text" aria-label="编辑指令" spellcheck="false" disabled
+                 placeholder="例如：把选区升高两个半音">
+          <button id="ai-send" class="primary" disabled>发送</button>
         </div>
-        <pre class="log" id="log" placeholder="日志"></pre>
+        <p class="hint-line" id="ai-hint"></p>
+        <div id="ai-status" class="ai-status" hidden></div>
+      </details>
+    </section>
+
+    <section class="panel results-panel" aria-labelledby="results-heading">
+      <div class="section-head">
+        <h2 id="results-heading">结果与试听</h2>
+        <div class="job-head">
+          <span class="job-stage" id="job-stage" role="status">空闲</span>
+          <span id="job-elapsed"></span>
+          <button id="btn-cancel" class="danger" disabled hidden>取消</button>
+        </div>
       </div>
 
       <div id="result-area">
-        <div class="card">
-          <h3>开始</h3>
-          <p class="hint-line">
-            填一个音频路径点「打开」，或在波形上拖出一段 2–15 秒的区间。
-          </p>
-          <p class="hint-line" style="margin-top:8px">
-            <code>outputs/audio/separated/vocals.wav</code> 是分离出来的人声轨，
-            <code>outputs/audio/separated/...</code> 下面应该已经有了。
-          </p>
-        </div>
+        <p class="result-empty">生成后可在这里试听、对比和下载结果。</p>
       </div>
+      <details class="job-details" id="job-details">
+        <summary>运行日志</summary>
+        <pre class="log" id="log"></pre>
+      </details>
     </section>
   </main>
 </div>
