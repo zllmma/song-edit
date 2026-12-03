@@ -215,6 +215,170 @@ def test_plan_rejects_bad_action_and_empty_say() -> None:
             raise AssertionError(f"{raw} 应该被拒")
 
 
+def test_plan_execute_flag() -> None:
+    p_lyric = normalize(
+        {"action": "lyric", "say": "改词", "lyric": {"ref": ["甲"], "gen": ["乙"]}},
+    )
+    assert p_lyric["execute"] is True
+
+    p_melody = normalize(
+        {"action": "melody", "say": "升三度",
+         "melody": {"mode": "transpose", "transpose": 3}},
+        score=SCORE,
+    )
+    assert p_melody["execute"] is True
+
+    p_preview = normalize(
+        {"action": "melody", "say": "先看看", "execute": False,
+         "melody": {"mode": "invert"}},
+        score=SCORE,
+    )
+    assert p_preview["execute"] is False
+
+    p_none = normalize({"action": "none", "say": "请问改成什么", "execute": True})
+    assert p_none["execute"] is False
+
+    try:
+        normalize({"action": "melody", "say": "x", "execute": "yes",
+                   "melody": {"mode": "invert"}}, score=SCORE)
+    except PlanError as exc:
+        assert "execute" in str(exc)
+    else:
+        raise AssertionError("非布尔 execute 应该被拒")
+
+
+def test_plan_select_trim_separate_mix() -> None:
+    p_sel = normalize({"action": "select", "say": "选中第一句", "interval": [10.0, 14.5]})
+    assert p_sel["execute"] is False
+    assert p_sel["interval"] == [10.0, 14.5]
+
+    p_trim = normalize(
+        {"action": "trim", "say": "裁剪静音", "trim": {"threshold_db": -32}},
+        interval=(10.0, 15.0),
+    )
+    assert p_trim["execute"] is True
+    assert p_trim["trim"] == {"threshold_db": -32}
+
+    p_sep = normalize({"action": "separate", "say": "先分离人声和伴奏"})
+    assert p_sep["execute"] is True
+    assert p_sep["separate"] == {"out_dir": None}
+
+    p_mix = normalize(
+        {"action": "mix", "say": "混回成品", "mix": {"mode": "stems", "vocal_gain": 1.5}},
+        can_mix=True,
+    )
+    assert p_mix["execute"] is True
+    assert p_mix["mix"] == {"mode": "stems", "vocal_gain": 1.5, "accomp_gain": 0.0}
+
+    try:
+        normalize({"action": "mix", "say": "混回成品"}, can_mix=False)
+    except PlanError as exc:
+        assert "编辑产物" in str(exc)
+    else:
+        raise AssertionError("没有编辑产物时应该拒绝 mix")
+
+
+def test_plan_interval_validation() -> None:
+    for raw, kw, needle in (
+        ({"action": "lyric", "say": "x", "interval": [10.0, 11.0],
+          "lyric": {"ref": ["甲"], "gen": ["乙"]}}, {}, "2–15"),
+        ({"action": "lyric", "say": "x", "interval": [10.0, 26.5],
+          "lyric": {"ref": ["甲"], "gen": ["乙"]}}, {}, "2–15"),
+        ({"action": "lyric", "say": "x", "interval": [10.0, 15.0],
+          "lyric": {"ref": ["甲"], "gen": ["乙"]}}, {"duration_s": 12.0}, "超出"),
+        ({"action": "lyric", "say": "x",
+          "lyric": {"ref": ["甲"], "gen": ["乙"]}}, {"require_interval": True}, "还没有选中区间"),
+    ):
+        try:
+            normalize(raw, **kw)
+        except PlanError as exc:
+            assert needle in str(exc), (raw, str(exc))
+        else:
+            raise AssertionError(f"应该拒绝非法 interval：{raw}")
+
+
+def test_loop_timeline_to_lyric_without_initial_selection() -> None:
+    """没手拖选区时，先查词轴并 set_interval 定位，再改词。"""
+    import shutil
+    from song_edit import asr, audio, workspace
+    from song_edit.audio import Clip
+    import numpy as np
+
+    tmp = Path("/data/local/tmp/song_edit_agent_tl_loop")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    wav = tmp / "vocals.wav"
+    audio.save(wav, Clip(np.zeros((16000 * 20, 1), dtype=np.float32), 16000))
+
+    old_outputs = workspace.OUTPUTS
+    workspace.OUTPUTS = tmp / "outputs"
+    try:
+        asr.save_timeline_cache(wav, {
+            "version": asr.TIMELINE_VERSION,
+            "duration_s": 20.0,
+            "vad_segments": [{"start": 6.0, "end": 12.0}],
+            "sentences": [{"index": 0, "text": "童话里都是骗人的", "start": 6.2, "end": 11.4}],
+            "words": [
+                {"index": i, "text": ch, "start": 6.2 + i * 0.6, "end": 6.8 + i * 0.6, "sentence": 0}
+                for i, ch in enumerate("童话里都是骗人的")
+            ],
+        })
+        tools = SegmentTools(None, path=str(wav), duration_s=20.0, can_mix=False)
+        llm = FakeLLM([
+            Reply(content="", tool_calls=[_call("get_timeline", {"query": "童话里"})]),
+            Reply(content="", tool_calls=[_call("set_interval", {"start": 6.2, "end": 11.4})]),
+            Reply(content="", tool_calls=[_call("submit_plan", {
+                "action": "lyric",
+                "say": "把童话里那句改成神话里都是真的",
+                "lyric": {"gen": ["神话里都是真的"]},
+            })]),
+        ])
+        plan, _ = _run(llm, tools, message="把童话里那句改成神话里都是真的")
+        # 注意 _run 传了 start=10, end=20；直接调 run_chat 不传 start/end 验证无选区起点
+    finally:
+        workspace.OUTPUTS = old_outputs
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 再用不传 start/end 的 run_chat 完整跑一次
+    tmp.mkdir(parents=True, exist_ok=True)
+    audio.save(wav, Clip(np.zeros((16000 * 20, 1), dtype=np.float32), 16000))
+    workspace.OUTPUTS = tmp / "outputs"
+    try:
+        asr.save_timeline_cache(wav, {
+            "version": asr.TIMELINE_VERSION,
+            "duration_s": 20.0,
+            "vad_segments": [{"start": 6.0, "end": 12.0}],
+            "sentences": [{"index": 0, "text": "童话里都是骗人的", "start": 6.2, "end": 11.4}],
+            "words": [
+                {"index": i, "text": ch, "start": 6.2 + i * 0.6, "end": 6.8 + i * 0.6, "sentence": 0}
+                for i, ch in enumerate("童话里都是骗人的")
+            ],
+        })
+        tools = SegmentTools(None, path=str(wav), duration_s=20.0, can_mix=False)
+        llm = FakeLLM([
+            Reply(content="", tool_calls=[_call("get_timeline", {"query": "童话里"})]),
+            Reply(content="", tool_calls=[_call("set_interval", {"start": 6.2, "end": 11.4})]),
+            Reply(content="", tool_calls=[_call("submit_plan", {
+                "action": "lyric",
+                "say": "把童话里那句改成神话里都是真的",
+                "lyric": {"gen": ["神话里都是真的"]},
+            })]),
+        ])
+        plan2 = run_chat(
+            path=str(wav), start=None, end=None, duration_s=20.0,
+            message="把童话里那句改成神话里都是真的", llm=llm, tools=tools, emit=lambda _e: None,
+        )
+        assert plan2["action"] == "lyric"
+        assert plan2["interval"] == [6.2, 11.4]
+        assert plan2["lyric"]["ref"] == ["童话里都是骗人的"]
+        assert plan2["lyric"]["gen"] == ["神话里都是真的"]
+        assert plan2["timeline_ready"] is True
+    finally:
+        workspace.OUTPUTS = old_outputs
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ==========================================================================
 # 循环
 # ==========================================================================
@@ -415,6 +579,45 @@ def test_tools_score_summary_is_compact() -> None:
     assert summary["slot_pitches"] == [60, 62, 64, 65, 67, 65]
     assert [s["text"] for s in summary["syllables"]] == ["春", "眠", "不", "觉"]
     assert "slots" not in summary, "原始 manifest 太大，别整包塞给模型"
+
+
+def test_tools_get_timeline_uses_disk_cache() -> None:
+    import shutil
+    import numpy as np
+    from song_edit import asr, audio, workspace
+    from song_edit.audio import Clip
+
+    tmp = Path("/data/local/tmp/song_edit_agent_tl_cache")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    wav = tmp / "vocals.wav"
+    audio.save(wav, Clip(np.zeros((16000 * 10, 1), dtype=np.float32), 16000))
+
+    old_outputs = workspace.OUTPUTS
+    workspace.OUTPUTS = tmp / "outputs"
+    try:
+        asr.save_timeline_cache(wav, {
+            "version": asr.TIMELINE_VERSION,
+            "duration_s": 10.0,
+            "vad_segments": [{"start": 1.0, "end": 4.0}],
+            "sentences": [{"index": 0, "text": "春眠不觉晓", "start": 1.0, "end": 3.5}],
+            "words": [
+                {"index": i, "text": ch, "start": 1.0 + i * 0.5, "end": 1.5 + i * 0.5, "sentence": 0}
+                for i, ch in enumerate("春眠不觉晓")
+            ],
+        })
+        tools = StubTools(path=str(wav), duration_s=10.0, results={})
+        res = tools.timeline(query="春眠")
+        assert tools.runs == [], "命中磁盘词轴缓存时不该再起子进程"
+        assert len(res["sentences"]) == 1 and res["sentences"][0]["text"] == "春眠不觉晓"
+        iv = tools.set_interval(1.0, 3.5)
+        assert iv["valid_for_edit"] is True
+        assert iv["lines"] == ["春眠不觉晓"]
+        assert tools.lyrics()["lines"] == ["春眠不觉晓"]
+    finally:
+        workspace.OUTPUTS = old_outputs
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ==========================================================================

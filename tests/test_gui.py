@@ -110,6 +110,17 @@ def test_build_asr() -> None:
     assert args[args.index("--gpu") + 1] == "1"
 
 
+def test_build_timeline() -> None:
+    args = _cli_args(build_argv("timeline", {"vocals": "v.wav", "gpu": 2}))
+    assert args[0] == "transcribe"
+    assert "--timeline" in args and "--json" in args
+    assert "--force" not in args
+    assert args[args.index("--gpu") + 1] == "2"
+
+    forced = _cli_args(build_argv("timeline", {"vocals": "v.wav", "force": True}))
+    assert "--timeline" in forced and "--force" in forced
+
+
 def test_build_melody_analysis_only() -> None:
     """不带操作 + dry_run = 只分析谱面，命令行里不该出现任何变换参数。"""
     args = _cli_args(build_argv("melody", {
@@ -150,6 +161,21 @@ def test_build_mix() -> None:
     assert args[0] == "mix"
     assert "--json" in args
     assert args[args.index("--mode") + 1] == "delta"
+
+
+def test_build_mix_stems_default() -> None:
+    args = _cli_args(build_argv("mix", {
+        "vocals_original": "v0.wav",
+        "vocals_edited": "v1.wav",
+        "mode": "stems",
+        "vocal_gain": 1.5,
+        "accomp_gain": -2.0,
+    }))
+    assert args[0] == "mix"
+    assert "--mix" not in args
+    assert args[args.index("--mode") + 1] == "stems"
+    assert args[args.index("--vocal-gain") + 1] == "1.5"
+    assert args[args.index("--accomp-gain") + 1] == "-2"
 
 
 def test_build_rejects_unknown_kind() -> None:
@@ -469,6 +495,158 @@ def test_agent_chat_rejects_bad_input() -> None:
 
     flipped = client.post("/api/agent/chat", json=dict(AGENT_BODY, start=90.0, end=89.0))
     assert flipped.status_code == 400, flipped.status_code
+
+
+def test_agent_chat_allows_no_selection() -> None:
+    try:
+        from fastapi.testclient import TestClient
+    except Exception as exc:  # noqa: BLE001
+        print(f"    （跳过：{exc}）")
+        return
+
+    import shutil
+    from song_edit.gui.app import create_app
+
+    tmp = TMP / "agent_nosel"
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        wav = tmp / "song.wav"
+        audio.save(wav, tone(3.0))
+        seen: dict = {}
+
+        def runner(request, emit):
+            seen.update(request)
+            emit({"type": "plan", "plan": {
+                "action": "separate", "say": "开始分离", "execute": True,
+                "interval": None, "separate": {"out_dir": None}, "warnings": [],
+            }})
+
+        client = TestClient(create_app(extra_roots=(tmp,), agent_runner=runner))
+
+        # 只给一边边界应该 400
+        half = client.post("/api/agent/chat", json={
+            "path": str(wav), "start": 1.0, "end": None, "message": "分离",
+        })
+        assert half.status_code == 400
+
+        # start=None, end=None 允许通过并透传 duration_s 与 can_mix
+        ok = client.post("/api/agent/chat", json={
+            "path": str(wav), "start": None, "end": None, "can_mix": True, "message": "分离一下",
+        })
+        assert ok.status_code == 200, ok.text
+        events = _sse(ok.text)
+        assert [e["type"] for e in events] == ["plan", "end"]
+        assert seen["start"] is None and seen["end"] is None
+        assert abs(seen["duration_s"] - 3.0) < 0.05
+        assert seen["can_mix"] is True
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_api_timeline_cache_and_whitelist() -> None:
+    try:
+        from fastapi.testclient import TestClient
+    except Exception as exc:  # noqa: BLE001
+        print(f"    （跳过：{exc}）")
+        return
+
+    import shutil
+    from song_edit import asr, workspace
+    from song_edit.gui.app import create_app
+
+    app = create_app()
+    client = TestClient(app)
+
+    outside = Path("/etc/passwd").resolve()
+    if not any(outside == r or r in outside.parents for r in app.state.roots):
+        assert client.post("/api/timeline", json={"path": "/etc/passwd"}).status_code == 403
+
+    sample = ROOT / "example" / "audio.wav"
+    if not sample.is_file():
+        print("    （跳过：没有示例音频）")
+        return
+
+    cache_tmp = TMP / "timeline_api_cache"
+    if cache_tmp.exists():
+        shutil.rmtree(cache_tmp)
+    old_outputs = workspace.OUTPUTS
+    workspace.OUTPUTS = cache_tmp
+    try:
+        miss = client.post("/api/timeline", json={"path": str(sample)})
+        assert miss.status_code == 200, miss.text
+        assert miss.json() == {"cached": False, "timeline": None}
+
+        asr.save_timeline_cache(sample, {
+            "version": asr.TIMELINE_VERSION,
+            "duration_s": 10.0,
+            "vad_segments": [],
+            "sentences": [{"index": 0, "text": "测试", "start": 1.0, "end": 2.0}],
+            "words": [],
+        })
+        hit = client.post("/api/timeline", json={"path": str(sample)})
+        assert hit.status_code == 200, hit.text
+        body = hit.json()
+        assert body["cached"] is True
+        assert body["timeline"]["sentences"][0]["text"] == "测试"
+    finally:
+        workspace.OUTPUTS = old_outputs
+        shutil.rmtree(cache_tmp, ignore_errors=True)
+
+
+def test_api_history_detail_manifest_and_whitelist() -> None:
+    try:
+        from fastapi.testclient import TestClient
+    except Exception as exc:  # noqa: BLE001
+        print(f"    （跳过：{exc}）")
+        return
+
+    import shutil
+    from song_edit.gui.app import create_app
+
+    hist_tmp = TMP / "hist_detail"
+    if hist_tmp.exists():
+        shutil.rmtree(hist_tmp)
+    hist_tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        app = create_app(extra_roots=(hist_tmp,))
+        client = TestClient(app)
+
+        outside = Path("/etc/passwd").resolve()
+        if not any(outside == r or r in outside.parents for r in app.state.roots):
+            assert client.post("/api/history/detail", json={"out": "/etc/passwd"}).status_code == 403
+
+        # 1) 没有 manifest.json 的目录返回 manifest=None
+        no_meta = hist_tmp / "plain.wav"
+        audio.save(no_meta, tone(1.0))
+        r_none = client.post("/api/history/detail", json={"out": str(no_meta)})
+        assert r_none.status_code == 200, r_none.text
+        assert r_none.json() == {"manifest": None}
+
+        # 2) 旧 melody manifest 缺 slots 时自动从 syllables 补齐
+        run_dir = hist_tmp / "run1"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        out_wav = run_dir / "edited_vocals.wav"
+        audio.save(out_wav, tone(1.0))
+        (run_dir / "manifest.json").write_text(json.dumps({
+            "version": 1,
+            "interval": [10.0, 15.0],
+            "plan": "整体移调 +2 半音",
+            "syllables": [
+                {"i": 0, "text": "春", "orig": 60, "new": 62},
+                {"i": 1, "text": "眠", "orig": 64, "new": 66},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        r_ok = client.post("/api/history/detail", json={"out": str(out_wav)})
+        assert r_ok.status_code == 200, r_ok.text
+        m = r_ok.json()["manifest"]
+        assert m is not None and len(m["slots"]) == 2
+        assert m["slots"][0]["orig"] == 60 and m["slots"][0]["new"] == 62
+        assert m["slots"][1]["text"] == "眠"
+    finally:
+        shutil.rmtree(hist_tmp, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------

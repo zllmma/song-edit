@@ -10,6 +10,7 @@ CLI 子进程——用户点「自动识别」和模型调 get_lyrics 是同一�
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Callable
 
@@ -22,8 +23,52 @@ class ToolError(RuntimeError):
     """工具执行失败。message 会作为工具结果回给模型。"""
 
 
+def _join_tokens(tokens: list[str]) -> str:
+    line = ""
+    for tok in tokens:
+        if not tok:
+            continue
+        if line and line[-1].isascii() and line[-1].isalnum() and tok[0].isascii() and tok[0].isalnum():
+            line += " "
+        line += tok
+    return line.strip()
+
+
+def _extract_lines_from_timeline(timeline: dict[str, Any], start: float, end: float) -> list[str]:
+    words = timeline.get("words") or []
+    groups: dict[Any, list[str]] = {}
+    for w in words:
+        ws = float(w.get("start", 0.0))
+        we = float(w.get("end", ws))
+        mid = (ws + we) * 0.5
+        dur = max(1e-6, we - ws)
+        overlap = max(0.0, min(end, we) - max(start, ws))
+        if (start <= mid <= end) or (overlap / dur >= 0.5):
+            key = w.get("sentence")
+            if key is None:
+                key = -1
+            groups.setdefault(key, []).append(str(w.get("text") or ""))
+
+    lines = [_join_tokens(toks) for toks in groups.values()]
+    lines = [ln for ln in lines if ln]
+    if lines:
+        return lines
+
+    for s in timeline.get("sentences") or []:
+        ss = float(s.get("start", 0.0))
+        se = float(s.get("end", ss))
+        mid = (ss + se) * 0.5
+        dur = max(1e-6, se - ss)
+        overlap = max(0.0, min(end, se) - max(start, ss))
+        if (start <= mid <= end) or (overlap / dur >= 0.5):
+            txt = str(s.get("text") or "").strip()
+            if txt:
+                lines.append(txt)
+    return lines
+
+
 class SegmentTools:
-    """绑定在一个区间上的工具集。
+    """绑定在音频文件上的工具集（支持整曲查词与区间定位）。
 
     Args:
         manager: GUI 的任务队列（JobManager），用来跑 CLI 子进程。
@@ -36,8 +81,10 @@ class SegmentTools:
         manager: Any,
         *,
         path: str,
-        start: float,
-        end: float,
+        start: float | None = None,
+        end: float | None = None,
+        duration_s: float | None = None,
+        can_mix: bool = False,
         gpu: int | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         cache: dict[tuple, Any] | None = None,
@@ -45,8 +92,14 @@ class SegmentTools:
     ) -> None:
         self.manager = manager
         self.path = str(path)
-        self.start = round(float(start), 3)
-        self.end = round(float(end), 3)
+        if start is not None and end is not None:
+            self.start: float | None = round(float(start), 3)
+            self.end: float | None = round(float(end), 3)
+        else:
+            self.start = None
+            self.end = None
+        self.duration_s = float(duration_s) if duration_s is not None else None
+        self.can_mix = bool(can_mix)
         self.gpu = gpu
         self.timeout_s = timeout_s
         self.cache = cache if cache is not None else {}
@@ -54,11 +107,19 @@ class SegmentTools:
 
         self._score: dict | None = None
         self._lines: list[str] | None = None
+        self._timeline: dict | None = None
+        self._timeline_loaded = False
         # 失败也记住：谱面分析炸了，模型重试三次会白等三个一分钟
         self._score_error: str | None = None
         self._lines_error: str | None = None
+        self._timeline_error: str | None = None
 
     # ---- 元信息 ----
+    def current_interval(self) -> tuple[float, float] | None:
+        if self.start is None or self.end is None:
+            return None
+        return (self.start, self.end)
+
     def _key(self, kind: str) -> tuple:
         return (kind, self.path, self.start, self.end)
 
@@ -75,6 +136,11 @@ class SegmentTools:
     # ---- 对外 ----
     def call(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """执行一个工具，返回给模型看的紧凑结果。"""
+        params = args or {}
+        if name == "get_timeline":
+            return self.timeline(query=params.get("query"))
+        if name == "set_interval":
+            return self.set_interval(params.get("start"), params.get("end"))
         if name == "get_lyrics":
             return self.lyrics()
         if name == "get_score":
@@ -87,15 +153,147 @@ class SegmentTools:
     def cached_score(self) -> dict | None:
         return self._score if self._score is not None else self._cached("score")
 
+    # ---- 整曲词轴 & 定位 ----
+    def timeline(self, query: str | None = None) -> dict[str, Any]:
+        from .. import asr
+
+        if self._timeline is None:
+            if self._timeline_error:
+                raise ToolError(self._timeline_error)
+            cached = asr.load_cached_timeline(self.path)
+            if cached is not None:
+                self._timeline = cached
+            else:
+                try:
+                    result = self._run(
+                        "timeline",
+                        {"vocals": self.path, "gpu": self.gpu},
+                        "识别整曲词轴",
+                    )
+                except ToolError as exc:
+                    self._timeline_error = str(exc)
+                    raise
+                if not isinstance(result, dict) or "sentences" not in result:
+                    self._timeline_error = f"词轴结果不对：{str(result)[:200]}"
+                    raise ToolError(self._timeline_error)
+                self._timeline = result
+
+        self._timeline_loaded = True
+        sents = self._timeline.get("sentences") or []
+        words = self._timeline.get("words") or []
+        dur = self._timeline.get("duration_s") or self.duration_s
+
+        q_raw = str(query or "").strip()
+        if q_raw:
+            q_norm = re.sub(r"\s+", "", q_raw).lower()
+            matched = [
+                s for s in sents
+                if q_norm in re.sub(r"\s+", "", str(s.get("text") or "")).lower()
+            ]
+            sent_ids = {s.get("index") for s in matched}
+            matched_words = [
+                {
+                    "text": w.get("text"),
+                    "start": w.get("start"),
+                    "end": w.get("end"),
+                    "sentence": w.get("sentence"),
+                }
+                for w in words
+                if w.get("sentence") in sent_ids
+            ][:120]
+            return {
+                "duration_s": dur,
+                "n_sentences": len(sents),
+                "n_words": len(words),
+                "query": q_raw,
+                "sentences": [
+                    {"i": s.get("index"), "start": s.get("start"), "end": s.get("end"), "text": s.get("text")}
+                    for s in matched[:40]
+                ],
+                "matched_words": matched_words,
+            }
+
+        limit = 120
+        out: dict[str, Any] = {
+            "duration_s": dur,
+            "n_sentences": len(sents),
+            "n_words": len(words),
+            "sentences": [
+                {"i": s.get("index"), "start": s.get("start"), "end": s.get("end"), "text": s.get("text")}
+                for s in sents[:limit]
+            ],
+        }
+        if len(sents) > limit:
+            out["truncated"] = True
+            out["hint"] = f"共有 {len(sents)} 句，已截断到前 {limit} 句；可用 query 参数按关键词检索。"
+        return out
+
+    def set_interval(self, start: Any, end: Any) -> dict[str, Any]:
+        from .. import asr
+
+        try:
+            s = float(start)
+            e = float(end)
+        except (TypeError, ValueError) as exc:
+            raise ToolError(f"区间起止必须是数字（秒），收到 start={start!r}, end={end!r}") from exc
+        if s < 0 or e <= s:
+            raise ToolError(f"区间不合法：start={s:.2f}s 必须大于等于 0 且小于 end={e:.2f}s")
+        if self.duration_s is not None:
+            if s >= self.duration_s:
+                raise ToolError(f"起点 {s:.2f}s 超出音频总长 {self.duration_s:.2f}s")
+            if e > self.duration_s + 0.05:
+                raise ToolError(f"终点 {e:.2f}s 超出音频总长 {self.duration_s:.2f}s")
+            e = min(e, self.duration_s)
+
+        self.start = round(s, 3)
+        self.end = round(e, 3)
+        self._lines = None
+        self._score = None
+        self._lines_error = None
+        self._score_error = None
+
+        lines: list[str] = []
+        tl = self._timeline or asr.load_cached_timeline(self.path)
+        if tl is not None:
+            self._timeline = tl
+            self._timeline_loaded = True
+            lines = _extract_lines_from_timeline(tl, self.start, self.end)
+            if lines:
+                self._lines = lines
+                self._remember("lines", lines)
+
+        span = round(self.end - self.start, 3)
+        return {
+            "start": self.start,
+            "end": self.end,
+            "duration_s": span,
+            "valid_for_edit": 2.0 <= span <= 15.0,
+            "lines": lines,
+        }
+
     # ---- 自动识别 ----
     def lyrics(self) -> dict[str, Any]:
+        from .. import asr
+
+        if self.start is None or self.end is None:
+            raise ToolError("当前还没有选中区间。请先调用 get_timeline 查找位置并调用 set_interval 选中 2–15 秒区间。")
+
         if self._lines is None:
             hit = self._cached("lines")
             if hit is not None:
                 self._lines = list(hit)
-            elif self._lines_error:
-                raise ToolError(self._lines_error)
             else:
+                tl = self._timeline or asr.load_cached_timeline(self.path)
+                if tl is not None:
+                    self._timeline = tl
+                    self._timeline_loaded = True
+                    tl_lines = _extract_lines_from_timeline(tl, self.start, self.end)
+                    if tl_lines:
+                        self._lines = tl_lines
+                        self._remember("lines", tl_lines)
+            if self._lines is None:
+                if self._lines_error:
+                    raise ToolError(self._lines_error)
                 self._fetch_lyrics()
 
         lines = self._lines or []
@@ -130,6 +328,9 @@ class SegmentTools:
     # ---- 分析谱面 ----
     def ensure_score(self) -> dict[str, Any]:
         """拿完整的 dry-run manifest（前端的钢琴卷帘直接用这个）。"""
+        if self.start is None or self.end is None:
+            raise ToolError("当前还没有选中区间。请先调用 get_timeline 查找位置并调用 set_interval 选中 2–15 秒区间。")
+
         if self._score is None:
             hit = self._cached("score")
             if hit is not None:

@@ -115,6 +115,16 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
             "--json",
         ]
 
+    elif kind == "timeline":
+        argv = [
+            "transcribe",
+            "--vocals", str(p["vocals"]),
+            "--timeline",
+            "--json",
+        ]
+        if p.get("force"):
+            argv.append("--force")
+
     elif kind == "separate":
         argv = ["separate", "--input", str(p["input"]), "--json"]
         if p.get("out_dir"):
@@ -125,10 +135,11 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
     elif kind == "mix":
         argv = [
             "mix",
-            "--mix", str(p["mix"]),
             "--vocals-original", str(p["vocals_original"]),
             "--vocals-edited", str(p["vocals_edited"]),
         ]
+        if p.get("mix"):
+            argv += ["--mix", str(p["mix"])]
         if p.get("out"):
             argv += ["--out", str(p["out"])]
         argv.append("--json")
@@ -142,7 +153,7 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
             argv += ["--accomp-gain", _num(p["accomp_gain"])]
 
     else:
-        raise JobError(f"未知的任务类型：{kind!r}（支持 edit / melody / separate / mix）")
+        raise JobError(f"未知的任务类型：{kind!r}（支持 edit / melody / separate / mix / asr / timeline）")
 
     # --gpu 是所有子命令共用的
     if p.get("gpu") is not None:

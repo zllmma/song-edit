@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .. import audio, curve, workspace
+from .. import asr, audio, curve, pipeline, score as score_mod, workspace
 from ..agent import AgentError, DeepSeekLLM, SegmentTools, describe as agent_describe, run_chat
 from .jobs import REPO, JobError, JobManager
 
@@ -66,15 +66,67 @@ class TrimIn(BaseModel):
     margin_ms: float = 20.0
 
 
+class TimelineIn(BaseModel):
+    path: str
+
+
+class HistoryDetailIn(BaseModel):
+    out: str
+
+
+def _hydrate_melody_slots(manifest: dict[str, Any]) -> dict[str, Any]:
+    """为旧的改旋律 manifest 补齐 slots，方便历史回顾画钢琴卷帘。"""
+    if manifest.get("slots") or not ("syllables" in manifest or "plan" in manifest):
+        return manifest
+
+    out = dict(manifest)
+    artifacts = manifest.get("artifacts") or {}
+    pre_dir = artifacts.get("pre")
+    target_path = artifacts.get("target")
+    if pre_dir and target_path:
+        pre_meta = Path(pre_dir) / "metadata.json"
+        target_file = Path(target_path)
+        if pre_meta.is_file() and target_file.is_file():
+            try:
+                orig_segs = json.loads(pre_meta.read_text(encoding="utf-8"))
+                targ_segs = json.loads(target_file.read_text(encoding="utf-8"))
+                if orig_segs and targ_segs:
+                    orig_score = score_mod.parse_segment(orig_segs[0])
+                    targ_score = score_mod.parse_segment(targ_segs[0])
+                    targ_pitches = targ_score.token_pitches
+                    if len(orig_score.token_pitches) == len(targ_pitches):
+                        tok_map = dict(enumerate(targ_pitches))
+                        out["slots"] = pipeline._slot_rows(orig_score, tok_map)
+                        return out
+            except Exception:                               # noqa: BLE001 —— 缓存损坏时降级走 syllables
+                pass
+
+    syllables = manifest.get("syllables") or []
+    out["slots"] = [
+        {
+            "i": k,
+            "tok": k,
+            "syl": int(s.get("i", k)),
+            "text": str(s.get("text", "")),
+            "orig": int(s["orig"]),
+            "new": int(s["new"]),
+        }
+        for k, s in enumerate(syllables)
+        if isinstance(s, dict) and "orig" in s and "new" in s
+    ]
+    return out
+
+
 class AgentIn(BaseModel):
     """一句指令。history 只放纯文本，见 agent/loop.py 里的说明。"""
 
     path: str
-    start: float
-    end: float
+    start: float | None = None
+    end: float | None = None
     message: str
     history: list[dict[str, Any]] = Field(default_factory=list)
     gpu: int | None = None
+    can_mix: bool = False
 
 
 def _collapse_roots(roots: list[str | Path]) -> list[Path]:
@@ -167,16 +219,20 @@ def create_app(
         tools = SegmentTools(
             manager,
             path=request["path"],
-            start=request["start"],
-            end=request["end"],
+            start=request.get("start"),
+            end=request.get("end"),
+            duration_s=request.get("duration_s"),
+            can_mix=bool(request.get("can_mix")),
             gpu=request.get("gpu"),
             cache=agent_cache,
             emit=emit,
         )
         return run_chat(
             path=request["path"],
-            start=request["start"],
-            end=request["end"],
+            start=request.get("start"),
+            end=request.get("end"),
+            duration_s=request.get("duration_s"),
+            can_mix=bool(request.get("can_mix")),
             message=request["message"],
             history=request.get("history"),
             llm=client,
@@ -313,6 +369,13 @@ def create_app(
         mins, maxs = audio.envelope(clip, body.n, start=body.start, end=body.end)
         return {"start": body.start, "end": body.end, "min": mins, "max": maxs}
 
+    @app.post("/api/timeline")
+    def timeline(body: TimelineIn) -> dict[str, Any]:
+        """读取已缓存的整曲字级时间轴（只读缓存，不触发模型推理）。"""
+        p = resolve(body.path)
+        data = asr.load_cached_timeline(p)
+        return {"cached": data is not None, "timeline": data}
+
     @app.get("/api/media")
     def media(path: str, download: bool = False) -> FileResponse:
         """音频流。默认 inline 给 <audio> 播，带 download=1 就变成下载。
@@ -419,16 +482,26 @@ def create_app(
         一次 JSON 请求会让人干等且看不出卡在哪。格式和任务日志那套一样。
         """
         p = resolve(body.path)
-        if body.end <= body.start:
+        if (body.start is None) != (body.end is None):
+            raise HTTPException(400, "区间起点和终点必须同时给出，或者都留空")
+        if body.start is not None and body.end is not None and body.end <= body.start:
             raise HTTPException(400, "区间终点必须大于起点")
         message = (body.message or "").strip()
         if not message:
             raise HTTPException(400, "先说要怎么改")
 
+        duration_s: float | None = None
+        try:
+            duration_s = round(audio.probe_duration(p), 3)
+        except Exception:
+            pass
+
         request = {
             "path": str(p),
             "start": body.start,
             "end": body.end,
+            "duration_s": duration_s,
+            "can_mix": body.can_mix,
             "message": message,
             "history": body.history,
             "gpu": body.gpu,
@@ -532,6 +605,25 @@ def create_app(
                 item["out"] = str((workspace.OUTPUTS / rel).resolve())
             out.append(item)
         return out
+
+    @app.post("/api/history/detail")
+    def history_detail(body: HistoryDetailIn) -> dict[str, Any]:
+        """读取单条历史产物对应的 manifest.json，并在需要时补齐旋律槽位。"""
+        p = resolve(body.out)
+        meta_path = workspace.find_manifest(p)
+        if meta_path is None:
+            candidate = p.parent / workspace.MANIFEST
+            if candidate.is_file():
+                meta_path = candidate
+        if meta_path is None or not meta_path.is_file():
+            return {"manifest": None}
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {"manifest": None}
+        if not isinstance(data, dict):
+            return {"manifest": None}
+        return {"manifest": _hydrate_melody_slots(data), "manifest_path": str(meta_path)}
 
     @app.post("/api/melody/curve")
     def melody_curve(body: CurveIn) -> dict[str, Any]:

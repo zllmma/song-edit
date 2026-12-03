@@ -316,6 +316,13 @@ check('摘要：改词数句子，none 是空串', () => [
   agentPlanSummary(null),
 ], ['改词：2 句新词', '', '']);
 
+check('摘要：选中区间、去静音、分离、混音', () => [
+  agentPlanSummary({ action: 'select', interval: [12.3, 18.4] }),
+  agentPlanSummary({ action: 'trim' }),
+  agentPlanSummary({ action: 'separate' }),
+  agentPlanSummary({ action: 'mix', mix: { mode: 'stems' } }),
+], ['选中区间：12.30–18.40s', '去首尾静音', '分离人声与伴奏', '混回成品（stems）']);
+
 const expandSrc = extract(/function expandSyllablePitches\(notes, slots\) \{[\s\S]*?\n\}/, 'expandSyllablePitches');
 const expandSyllablePitches = new Function(`${expandSrc}\nreturn expandSyllablePitches;`)();
 
@@ -331,6 +338,184 @@ check('逐音节展开成逐槽：转音跟随', () => expandSyllablePitches([72
 
 check('逐音节展开：缺项时保留原音高', () => expandSyllablePitches([72], SLOTS),
   [72, 74, 64, 65, 67]);
+
+// ==========================================================================
+// 整曲词轴选区：划字范围、原词提取、边界吸附、密集标签折叠
+// ==========================================================================
+const spanSrc = extract(/function rangeFromWordSpan\(words, a, b\) \{[\s\S]*?\n\}/, 'rangeFromWordSpan');
+const extractLyricsSrc = extract(/function extractLyricsForRange\(timeline, start, end\) \{[\s\S]*?\n\}/, 'extractLyricsForRange');
+const snapSrc = extract(/function snapTimeToBoundary\(t, points, tolerance\) \{[\s\S]*?\n\}/, 'snapTimeToBoundary');
+const labelsSrc = extract(/function visibleWordLabels\(words, start, end, widthPx, minGapPx = 18\) \{[\s\S]*?\n\}/, 'visibleWordLabels');
+
+const {
+  rangeFromWordSpan,
+  extractLyricsForRange,
+  snapTimeToBoundary,
+  visibleWordLabels,
+} = new Function(
+  `${spanSrc}\n${extractLyricsSrc}\n${snapSrc}\n${labelsSrc}\n` +
+  'return { rangeFromWordSpan, extractLyricsForRange, snapTimeToBoundary, visibleWordLabels };',
+)();
+
+const TL_WORDS = [
+  { index: 0, text: '春', start: 1.0, end: 1.4, sentence: 0 },
+  { index: 1, text: '眠', start: 1.4, end: 1.9, sentence: 0 },
+  { index: 2, text: '不', start: 1.9, end: 2.3, sentence: 0 },
+  { index: 3, text: '处', start: 3.0, end: 3.4, sentence: 1 },
+  { index: 4, text: '处', start: 3.4, end: 3.9, sentence: 1 },
+];
+
+check('划字选区：反向拖选自动规范化', () => rangeFromWordSpan(TL_WORDS, 3, 1),
+  { lo: 1, hi: 3, start: 1.4, end: 3.4 });
+
+check('划字选区：越界下标夹到合法范围', () => rangeFromWordSpan(TL_WORDS, -2, 99),
+  { lo: 0, hi: 4, start: 1.0, end: 3.9 });
+
+check('提取选区原词：按句子分组且按中点/重叠判断', () =>
+  extractLyricsForRange({ words: TL_WORDS }, 1.45, 3.65),
+['眠不', '处处']);
+
+check('边界吸附：容差内吸附最近点，超出不变', () => [
+  snapTimeToBoundary(1.86, [1.0, 1.9, 3.0], 0.1),
+  snapTimeToBoundary(2.5, [1.0, 1.9, 3.0], 0.1),
+], [1.9, 2.5]);
+
+check('放大波形字标：太挤时隐藏部分文字但保留竖线位置', () => {
+  const dense = [
+    { index: 0, text: '一', start: 1.00, end: 1.05 },
+    { index: 1, text: '二', start: 1.05, end: 1.10 },
+    { index: 2, text: '三', start: 1.50, end: 1.80 },
+  ];
+  const out = visibleWordLabels(dense, 1.0, 2.0, 200, 18);
+  return out.map((x) => [x.text, x.showText]);
+}, [['一', true], ['二', false], ['三', true]]);
+
+// ==========================================================================
+// AI 助手自动点击生成：判定逻辑与保护分支
+// ==========================================================================
+const autoExecSrc = extract(
+  /function shouldAutoExecutePlan\(plan, ctx = \{\}\) \{[\s\S]*?\n\}/,
+  'shouldAutoExecutePlan',
+);
+const shouldAutoExecutePlan = new Function(`${autoExecSrc}\nreturn shouldAutoExecutePlan;`)();
+
+check('自动生成：改词与改旋律默认触发', () => [
+  shouldAutoExecutePlan({ action: 'lyric', execute: true },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: true, selValid: true, hasScore: false }),
+  shouldAutoExecutePlan({ action: 'melody', execute: true },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: true, selValid: true, hasScore: true }),
+], [
+  { run: true, kind: 'lyric', reason: '' },
+  { run: true, kind: 'melody', reason: '' },
+]);
+
+check('自动生成：模型说 execute=false 或用户关掉开关时不触发', () => [
+  shouldAutoExecutePlan({ action: 'lyric', execute: false },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: true, selValid: true }).run,
+  shouldAutoExecutePlan({ action: 'lyric', execute: true },
+    { filled: true, autoRunEnabled: false, running: false, sameContext: true, selValid: true }).run,
+], [false, false]);
+
+check('自动生成：切歌/运行中/缺谱面/action=none 时拦住', () => [
+  shouldAutoExecutePlan({ action: 'lyric', execute: true },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: false, selValid: true }).run,
+  shouldAutoExecutePlan({ action: 'lyric', execute: true },
+    { filled: true, autoRunEnabled: true, running: true, sameContext: true, selValid: true }).run,
+  shouldAutoExecutePlan({ action: 'melody', execute: true },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: true, selValid: true, hasScore: false }).run,
+  shouldAutoExecutePlan({ action: 'none', execute: false },
+    { filled: false, autoRunEnabled: true, running: false, sameContext: true, selValid: true }).run,
+], [false, false, false, false]);
+
+check('自动生成：select 不自动执行，trim/separate/mix 按前提触发', () => [
+  shouldAutoExecutePlan({ action: 'select', interval: [1, 5] },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: true }).run,
+  shouldAutoExecutePlan({ action: 'separate', execute: true },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: true }),
+  shouldAutoExecutePlan({ action: 'trim', execute: true },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: true, hasSelection: false }).run,
+  shouldAutoExecutePlan({ action: 'mix', execute: true },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: true, canMix: false }).run,
+  shouldAutoExecutePlan({ action: 'mix', execute: true },
+    { filled: true, autoRunEnabled: true, running: false, sameContext: true, canMix: true }),
+], [
+  false,
+  { run: true, kind: 'separate', reason: '' },
+  false,
+  false,
+  { run: true, kind: 'mix', reason: '' },
+]);
+
+// ==========================================================================
+// 历史列表：参数摘要与筛选
+// ==========================================================================
+const splitPipeSrc = extract(/function splitPipeLines\(text\) \{[\s\S]*?\n\}/, 'splitPipeLines');
+const histSumSrc = extract(/function formatHistorySummary\(row\) \{[\s\S]*?\n\}/, 'formatHistorySummary');
+const histMatchSrc = extract(/function historyMatchesFilter\(row, kindFilter, query\) \{[\s\S]*?\n\}/, 'historyMatchesFilter');
+
+const { splitPipeLines, formatHistorySummary, historyMatchesFilter } = new Function(
+  `${splitPipeSrc}\n${histSumSrc}\n${histMatchSrc}\n` +
+  'return { splitPipeLines, formatHistorySummary, historyMatchesFilter };',
+)();
+
+check('splitPipeLines：支持竖线和换行拆句', () => [
+  splitPipeLines('春眠不觉晓|处处闻啼鸟'),
+  splitPipeLines('夜来风雨声\n\n花落知多少'),
+  splitPipeLines(''),
+], [
+  ['春眠不觉晓', '处处闻啼鸟'],
+  ['夜来风雨声', '花落知多少'],
+  [],
+]);
+
+check('formatHistorySummary：改词和改旋律摘要与参数', () => {
+  const editSum = formatHistorySummary({
+    kind: 'edit',
+    title: '光良_-_童话_92bda736',
+    params: { ref_text: '原词一|原词二', gen_text: '新词一|新词二', seed: 42, nfe_step: 32, cfg_strength: 3.0, t_shift: 0.5 },
+  });
+  const melSum = formatHistorySummary({
+    kind: 'melody',
+    title: 'By2_-_我知道_afaad772',
+    params: { plan: { kind: 'transpose', value: 3 }, control: 'score', fp16: true },
+  });
+  return [
+    editSum.title,
+    editSum.subtitle,
+    editSum.paramsText.includes('seed=42') && editSum.paramsText.includes('cfg=3'),
+    melSum.title,
+    melSum.subtitle,
+    melSum.paramsText,
+  ];
+}, [
+  '光良_-_童话',
+  '原词一 / 原词二 → 新词一 / 新词二',
+  true,
+  'By2_-_我知道',
+  '整体移调 +3 半音',
+  'score · fp16',
+]);
+
+check('historyMatchesFilter：按类型与关键词过滤', () => {
+  const rowEdit = {
+    kind: 'edit',
+    title: '童话_1234abcd',
+    run: 'r1',
+    params: { ref_text: '天使', gen_text: '精灵' },
+  };
+  const rowMel = {
+    kind: 'melody',
+    title: '童话_1234abcd',
+    run: 'r2',
+    params: { plan: { kind: 'transpose', value: -4 } },
+  };
+  return [
+    historyMatchesFilter(rowEdit, 'all', '精灵'),
+    historyMatchesFilter(rowEdit, 'melody', '精灵'),
+    historyMatchesFilter(rowMel, 'melody', '-4'),
+    historyMatchesFilter(rowMel, 'melody', '精灵'),
+  ];
+}, [true, false, true, false]);
 
 // ==========================================================================
 let failed = 0;

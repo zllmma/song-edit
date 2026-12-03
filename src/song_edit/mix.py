@@ -2,14 +2,13 @@
 
 两种模式：
 
-- `mix_delta`（推荐）：`out = mix + (edited_vocals − original_vocals) × s`
-  只把「人声的变化量」加回原混音，区间外**逐样本不变**，
-  也不会把分离器的误差重新引入一遍。
+- `mix_stems`（默认，推荐）：`out = vocals × gv + accompaniment × ga`
+  直接把编辑后人声与伴奏相加，可按需微调两轨增益。
 
-- `mix_stems`：`out = vocals × gv + accompaniment × ga`
-  适合想顺手重调人声/伴奏平衡的场景。
+- `mix_delta`（可选）：`out = mix + (edited_vocals − original_vocals) × s`
+  只把「人声的变化量」加回原混音，区间外**逐样本不变**。
 
-尺度 s 的来历：分离时如果源有 overs，worker 会给两轨统一降增益，
+尺度 s 的来历（仅 delta 模式）：分离时如果源有 overs，worker 会给两轨统一降增益，
 那么分离出的人声就不是「混音里人声的真实贡献」，直接做差分会让旧人声残留。
 这里用最小二乘从 `(vocals + accompaniment) ≈ s⁻¹ × mix` 把 s 估出来，
 所以外部不用关心当时降了多少。
@@ -134,13 +133,13 @@ def finalize(clip: Clip, *, ceiling_db: float = -0.1, limit: bool = True) -> tup
 
 
 def mix_back(
-    original_mix_path: str | Path,
+    original_mix_path: str | Path | None,
     vocals_original_path: str | Path,
     vocals_edited_path: str | Path,
     out_path: str | Path,
     *,
     accompaniment_path: str | Path | None = None,
-    mode: str = "delta",
+    mode: str = "stems",
     scale: float | None = None,
     vocal_gain_db: float = 0.0,
     accompaniment_gain_db: float = 0.0,
@@ -150,9 +149,8 @@ def mix_back(
     """读文件、混音、写文件，一步到位。
 
     accompaniment_path 留空时会自动找 vocals_original 同目录的
-    accompaniment.wav——那正是 separate 的产出布局。别小看这一步：
-    delta 模式靠它反推「分离时两轨乘过多少增益」，缺了尺度就是 1.0，
-    人声变化量会整体偏小。
+    accompaniment.wav——那正是 separate 的产出布局。
+    stems 模式只需编辑后人声和伴奏；delta 模式需要提供 original_mix_path。
     """
     if accompaniment_path is None:
         sibling = Path(vocals_original_path).parent / "accompaniment.wav"
@@ -160,13 +158,15 @@ def mix_back(
             accompaniment_path = sibling
             log.info("未指定伴奏，自动使用同目录的 %s", sibling.name)
 
-    mix = audio.load(original_mix_path, sr=sr)
     v0 = audio.load(vocals_original_path, sr=sr)
     v1 = audio.load(vocals_edited_path, sr=sr)
     acc = audio.load(accompaniment_path, sr=sr) if accompaniment_path else None
 
-    before = audio.peak_linear(mix)
     if mode == "delta":
+        if not original_mix_path:
+            raise MixError("delta 模式需要提供原始混音")
+        mix = audio.load(original_mix_path, sr=sr)
+        before = audio.peak_linear(mix)
         out, s = mix_delta(mix, v0, v1, accompaniment=acc, scale=scale)
         gv = 1.0
     elif mode == "stems":
@@ -174,6 +174,7 @@ def mix_back(
             raise MixError("stems 模式需要 accompaniment")
         out, gv = mix_stems(v1, acc, vocal_gain_db=vocal_gain_db,
                             accompaniment_gain_db=accompaniment_gain_db)
+        before = audio.peak_linear(out)
         s = 1.0
     else:
         raise MixError(f"未知模式：{mode}")

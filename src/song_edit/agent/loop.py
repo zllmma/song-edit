@@ -33,8 +33,10 @@ class AgentError(RuntimeError):
 def run_chat(
     *,
     path: str,
-    start: float,
-    end: float,
+    start: float | None = None,
+    end: float | None = None,
+    duration_s: float | None = None,
+    can_mix: bool = False,
     message: str,
     llm: Any,
     tools: SegmentTools,
@@ -44,10 +46,24 @@ def run_chat(
     """跑一轮指令解析。
 
     Returns:
-        计划字典（action / say / lyric / melody / score / warnings）。
+        计划字典（action / say / execute / interval / ...）。
     """
+    default_interval = (
+        [round(float(start), 3), round(float(end), 3)]
+        if start is not None and end is not None
+        else None
+    )
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": prompt.system_prompt(path=path, start=start, end=end)}
+        {
+            "role": "system",
+            "content": prompt.system_prompt(
+                path=path,
+                start=start,
+                end=end,
+                duration_s=duration_s,
+                can_mix=can_mix,
+            ),
+        }
     ]
     messages.extend(_history_messages(history))
     messages.append({"role": "user", "content": message})
@@ -88,7 +104,13 @@ def run_chat(
             if call.name == "submit_plan":
                 plan_tries += 1
                 try:
-                    plan = _build_plan(call.arguments, tools)
+                    plan = _build_plan(
+                        call.arguments,
+                        tools,
+                        default_interval=default_interval,
+                        duration_s=duration_s,
+                        can_mix=can_mix,
+                    )
                 except PlanError as exc:
                     # 把校验错误当成工具结果喂回去，模型下一轮就能照着改
                     if plan_tries >= MAX_PLAN_TRIES:
@@ -128,6 +150,10 @@ def _run_tool(call: Any, tools: SegmentTools, messages: list[dict], emit) -> Non
 
 
 def _tool_summary(name: str, result: dict[str, Any]) -> str:
+    if name == "get_timeline":
+        return f"已加载 {result.get('n_sentences', 0)} 句 / {result.get('n_words', 0)} 字词轴"
+    if name == "set_interval":
+        return f"已定位到 {result.get('start')}–{result.get('end')}s"
     if name == "get_lyrics":
         return f"识别到 {result.get('n_lines', 0)} 句"
     if name == "get_score":
@@ -138,9 +164,29 @@ def _tool_summary(name: str, result: dict[str, Any]) -> str:
     return "完成"
 
 
-def _build_plan(raw: dict[str, Any], tools: SegmentTools) -> dict[str, Any]:
-    """校验参数。改旋律时先把谱面拿到——界面要用它画钢琴卷帘。"""
-    action = str((raw or {}).get("action") or "")
+def _build_plan(
+    raw: dict[str, Any],
+    tools: SegmentTools,
+    *,
+    default_interval: list[float] | None = None,
+    duration_s: float | None = None,
+    can_mix: bool = True,
+) -> dict[str, Any]:
+    """校验参数。若有区间变动先更新工具状态；改旋律时先把谱面拿到。"""
+    raw_dict = raw if isinstance(raw, dict) else {}
+    if raw_dict.get("interval") is not None and hasattr(tools, "set_interval"):
+        iv = raw_dict["interval"]
+        if isinstance(iv, (list, tuple)) and len(iv) == 2:
+            try:
+                tools.set_interval(iv[0], iv[1])
+            except ToolError as exc:
+                raise PlanError(str(exc)) from exc
+
+    cur_interval: tuple[float, float] | list[float] | None = default_interval
+    if hasattr(tools, "current_interval"):
+        cur_interval = tools.current_interval()
+
+    action = str(raw_dict.get("action") or "")
     score: dict | None = None
     if action == "melody":
         try:
@@ -151,8 +197,17 @@ def _build_plan(raw: dict[str, Any], tools: SegmentTools) -> dict[str, Any]:
                 "这种情况改用 action=none，把原因告诉用户。"
             ) from exc
 
-    plan = normalize(raw, score=score, transcript=tools.cached_lines())
+    plan = normalize(
+        raw,
+        score=score,
+        transcript=tools.cached_lines(),
+        interval=cur_interval,
+        duration_s=duration_s,
+        can_mix=can_mix,
+        require_interval=True,
+    )
     plan["score"] = score
+    plan["timeline_ready"] = bool(getattr(tools, "_timeline_loaded", False))
     return plan
 
 
@@ -160,9 +215,15 @@ def _empty_plan(text: str) -> dict[str, Any]:
     return {
         "action": "none",
         "say": text,
+        "execute": False,
+        "interval": None,
         "lyric": None,
         "melody": None,
+        "trim": None,
+        "separate": None,
+        "mix": None,
         "score": None,
+        "timeline_ready": False,
         "warnings": [],
     }
 

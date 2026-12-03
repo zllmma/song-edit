@@ -633,6 +633,7 @@ def edit_melody(
             {"i": i, "text": s.text, "orig": p, "new": n}
             for i, (s, p, n) in enumerate(zip(score.syllables, orig_pitches, new_pitches))
         ],
+        "slots": _slot_rows(score, token_pitches),
         "stats": stats,
         "pitch_range": {"lo": round(lo, 2), "hi": round(hi, 2)},
         "splice": splice_report,

@@ -11,11 +11,15 @@ message 一律面向模型，要求「照着改就能过」，不说废话。
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
-ACTIONS = ("lyric", "melody", "none")
+ACTIONS = ("lyric", "melody", "select", "trim", "separate", "mix", "none")
 MELODY_MODES = ("transpose", "invert", "retrograde", "notes")
+MIX_MODES = ("stems", "delta")
+TRIM_THRESHOLDS = (-40, -32, -48)
 MAX_SEMITONES = 24
+MAX_GAIN_DB = 24.0
 
 # 和 melody.HARD_LO / HARD_HI 一致；超出这个范围的音高上游模型唱不出来
 HARD_LO, HARD_HI = 24, 96
@@ -23,6 +27,78 @@ HARD_LO, HARD_HI = 24, 96
 
 class PlanError(ValueError):
     """计划不合法。message 会原样回给模型。"""
+
+
+def _as_float(value: Any, what: str) -> float:
+    if isinstance(value, bool):
+        raise PlanError(f"{what} 要数字，收到布尔值")
+    try:
+        v = float(value)
+    except (TypeError, ValueError) as exc:
+        raise PlanError(f"{what} 要数字，收到 {value!r}") from exc
+    if not math.isfinite(v):
+        raise PlanError(f"{what} 不能是 NaN 或无穷大")
+    return v
+
+
+def _parse_interval(value: Any, duration_s: float | None = None) -> list[float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise PlanError("interval 必须是 [start, end] 两个数字（秒）")
+    s = _as_float(value[0], "interval[0]")
+    e = _as_float(value[1], "interval[1]")
+    if s < 0 or e <= s:
+        raise PlanError(f"interval 不合法：起点 {s:.2f}s 必须 >= 0 且小于终点 {e:.2f}s")
+    if duration_s is not None:
+        if s >= duration_s:
+            raise PlanError(f"interval 起点 {s:.2f}s 超出音频总长 {duration_s:.2f}s")
+        if e > duration_s + 0.05:
+            raise PlanError(f"interval 终点 {e:.2f}s 超出音频总长 {duration_s:.2f}s")
+        e = min(e, float(duration_s))
+    return [round(s, 3), round(e, 3)]
+
+
+def _normalize_trim(raw: dict) -> dict[str, int]:
+    trim = raw.get("trim")
+    if trim is None:
+        return {"threshold_db": -40}
+    if not isinstance(trim, dict):
+        raise PlanError("trim 要给对象：{threshold_db: -40/-32/-48}")
+    thr = trim.get("threshold_db", -40)
+    val = _as_int(thr, "trim.threshold_db") if isinstance(thr, (int, str, bool)) else int(round(_as_float(thr, "trim.threshold_db")))
+    if val not in TRIM_THRESHOLDS:
+        raise PlanError(f"trim.threshold_db 必须是 {TRIM_THRESHOLDS} 之一，收到 {val}")
+    return {"threshold_db": val}
+
+
+def _normalize_separate(raw: dict) -> dict[str, Any]:
+    sep = raw.get("separate")
+    if sep is None:
+        return {"out_dir": None}
+    if not isinstance(sep, dict):
+        raise PlanError("separate 要给对象：{out_dir: ...}")
+    out_dir = str(sep.get("out_dir") or "").strip() or None
+    return {"out_dir": out_dir}
+
+
+def _normalize_mix(raw: dict, can_mix: bool) -> dict[str, Any]:
+    if not can_mix:
+        raise PlanError(
+            "当前还没有可混音的编辑产物，请先改词或改旋律，或从历史打开一条编辑记录。"
+            "请改用 action=none 告知用户。"
+        )
+    mix = raw.get("mix")
+    if mix is None:
+        return {"mode": "stems", "vocal_gain": 0.0, "accomp_gain": 0.0}
+    if not isinstance(mix, dict):
+        raise PlanError("mix 要给对象：{mode: 'stems'|'delta', vocal_gain: 0, accomp_gain: 0}")
+    mode = str(mix.get("mode") or "stems").strip()
+    if mode not in MIX_MODES:
+        raise PlanError(f"mix.mode 必须是 {MIX_MODES} 之一，收到 {mode!r}")
+    vg = _as_float(mix.get("vocal_gain", 0.0), "mix.vocal_gain")
+    ag = _as_float(mix.get("accomp_gain", 0.0), "mix.accomp_gain")
+    if abs(vg) > MAX_GAIN_DB or abs(ag) > MAX_GAIN_DB:
+        raise PlanError(f"混音增益不能超过 ±{MAX_GAIN_DB:g} dB")
+    return {"mode": mode, "vocal_gain": round(vg, 2), "accomp_gain": round(ag, 2)}
 
 
 def _lines(value: Any) -> list[str]:
@@ -149,6 +225,10 @@ def normalize(
     *,
     score: dict | None = None,
     transcript: list[str] | None = None,
+    interval: tuple[float, float] | list[float] | None = None,
+    duration_s: float | None = None,
+    can_mix: bool = True,
+    require_interval: bool = False,
 ) -> dict:
     """校验并规整模型给的 submit_plan 参数。
 
@@ -156,10 +236,13 @@ def normalize(
         raw: 模型传进来的原始参数。
         score: dry-run 的谱面 manifest；改旋律时应该已经拿到。
         transcript: 已识别的原词（自动识别工具的结果）。
+        interval: 当前选中的区间 [start, end]。
+        duration_s: 当前音频总时长（用于区间越界校验）。
+        can_mix: 界面当前是否有可混音的编辑产物。
+        require_interval: 为 True 时，lyric/melody 必须有明确区间。
 
     Returns:
-        可以直接 JSON 给前端的计划：action / say / lyric / melody / warnings。
-        （score 由调用方补上，这里不掺和。）
+        可以直接 JSON 给前端的计划。
 
     Raises:
         PlanError: 参数不能用，消息直接回给模型。
@@ -175,13 +258,49 @@ def normalize(
     if not say:
         raise PlanError("say 不能为空：用一句话告诉用户你改了什么")
 
+    resolved_interval: list[float] | None = None
+    if raw.get("interval") is not None:
+        resolved_interval = _parse_interval(raw.get("interval"), duration_s)
+    elif interval is not None:
+        resolved_interval = _parse_interval(interval, duration_s)
+
+    execute_raw = raw.get("execute")
+    if action in ("none", "select"):
+        execute = False
+    elif execute_raw is None:
+        execute = True
+    elif isinstance(execute_raw, bool):
+        execute = execute_raw
+    else:
+        raise PlanError(f"execute 必须是布尔值 true/false，收到 {execute_raw!r}")
+
     plan: dict[str, Any] = {
         "action": action,
         "say": say,
+        "execute": execute,
+        "interval": resolved_interval,
         "lyric": None,
         "melody": None,
+        "trim": None,
+        "separate": None,
+        "mix": None,
         "warnings": [],
     }
+
+    if action in ("lyric", "melody"):
+        if resolved_interval is None:
+            if require_interval:
+                raise PlanError(
+                    "还没有选中区间。先调 get_timeline 查找歌词位置并调 set_interval 选中 2–15 秒区间，"
+                    "或在 submit_plan 里带上 interval: [start, end]。"
+                )
+        else:
+            span = resolved_interval[1] - resolved_interval[0]
+            if span < 2.0 or span > 15.0:
+                raise PlanError(
+                    f"改词/改旋律的区间必须在 2–15 秒内，当前选中 {span:.2f}s"
+                    f"（{resolved_interval[0]:.2f}–{resolved_interval[1]:.2f}s），请调整 interval。"
+                )
 
     if action == "lyric":
         plan["lyric"] = _normalize_lyric(raw, transcript)
@@ -196,6 +315,21 @@ def normalize(
                 plan["warnings"].append(
                     f"新音高 {lo}–{hi} 接近 MIDI 边界，生成可能失败"
                 )
+
+    elif action == "select":
+        if resolved_interval is None or (resolved_interval[1] - resolved_interval[0]) < 0.05:
+            raise PlanError("action=select 必须先通过 set_interval 或 interval 参数指定合法区间")
+
+    elif action == "trim":
+        if resolved_interval is None or (resolved_interval[1] - resolved_interval[0]) < 0.05:
+            raise PlanError("action=trim 需要先有选中区间（先调 set_interval 或传入 interval）")
+        plan["trim"] = _normalize_trim(raw)
+
+    elif action == "separate":
+        plan["separate"] = _normalize_separate(raw)
+
+    elif action == "mix":
+        plan["mix"] = _normalize_mix(raw, can_mix)
 
     return plan
 

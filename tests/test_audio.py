@@ -345,6 +345,7 @@ def test_mix_autodetects_accompaniment() -> None:
 
     result = mix_mod.mix_back(
         tmp / "mix.wav", tmp / "vocals.wav", tmp / "edited.wav", tmp / "out.wav",
+        mode="delta",
     )
     assert abs(result.scale - 1.5) < 0.05, f"尺度没估对：{result.scale}"
 

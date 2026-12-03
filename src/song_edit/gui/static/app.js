@@ -30,12 +30,21 @@ const state = {
   sourceMix: null,     // 从「打开整首歌 → 分离」走过来时记住原曲，混音默认填它
   separatedDir: null,  // 那次分离的产出目录，用来判断当前文件还是不是同一路
   history: [],         // 打开过的文件，给「← 返回」用
+  historyRows: [],     // 运行历史弹窗缓存的行
+  historyKind: 'all',  // 运行历史当前筛选类型
 
   ai: null,            // /api/agent/info 的结果（有没有 key）
   aiHistory: [],       // 回给模型的纯文本对话
   aiKey: null,         // 上面那串对话属于哪个 (文件, 区间)，换了就重开
   aiPending: null,     // 正在显示的工具气泡
   aiRunning: false,
+
+  timeline: null,      // 整曲字级时间轴（/api/timeline 或 timeline 任务产出）
+  timelineFor: null,   // 上面那份词轴属于哪个文件路径
+  lyricsDrag: null,    // { anchor, cur } 划字选区状态
+  lyricsAnchor: null,  // Shift 连选起点下标
+  lyricsCollapsed: false,
+  playingWordIdx: -1,  // 当前高亮的播放字下标
 };
 
 const audio = new Audio();
@@ -121,7 +130,7 @@ function drawWave(cv, mins, maxs) {
   ctx.clearRect(0, 0, w, h);
 
   const mid = h / 2;
-  ctx.strokeStyle = '#222831';
+  ctx.strokeStyle = '#252a38';
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(0, mid + 0.5);
@@ -133,7 +142,11 @@ function drawWave(cv, mins, maxs) {
 
   const cols = Math.max(1, Math.ceil(w));
   const amp = mid - 3;
-  ctx.fillStyle = '#3f7fbf';
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, 'rgba(14, 165, 183, .38)');
+  grad.addColorStop(0.5, 'rgba(34, 211, 238, .78)');
+  grad.addColorStop(1, 'rgba(14, 165, 183, .38)');
+  ctx.fillStyle = grad;
   for (let x = 0; x < cols; x++) {
     const a = Math.floor((x * n) / cols);
     let b = Math.floor(((x + 1) * n) / cols);
@@ -170,14 +183,14 @@ function drawOverlay() {
  *  所以给 2px + 一点发光，顶部再加个小三角指明"这会儿在这里"。 */
 function paintPlayhead(ctx, x, h, shadeTo = null) {
   if (shadeTo !== null) {
-    ctx.fillStyle = 'rgba(127, 211, 255, .14)';
+    ctx.fillStyle = 'rgba(34, 211, 238, .10)';
     ctx.fillRect(0, 0, shadeTo, h);
   }
 
   ctx.save();
-  ctx.strokeStyle = '#8fe0ff';
+  ctx.strokeStyle = '#fbbf24';
   ctx.lineWidth = 2;
-  ctx.shadowColor = 'rgba(127, 211, 255, .85)';
+  ctx.shadowColor = 'rgba(251, 191, 36, .75)';
   ctx.shadowBlur = 8;
   ctx.beginPath();
   ctx.moveTo(x, 0);
@@ -186,7 +199,7 @@ function paintPlayhead(ctx, x, h, shadeTo = null) {
   ctx.restore();
 
   // 顶部小三角：横线本身在波形里容易被吞掉，尖头朝下更好认
-  ctx.fillStyle = '#8fe0ff';
+  ctx.fillStyle = '#fbbf24';
   ctx.beginPath();
   ctx.moveTo(x - 5, 0);
   ctx.lineTo(x + 5, 0);
@@ -200,13 +213,31 @@ function drawOverviewOverlay() {
   ctx.clearRect(0, 0, w, h);
   if (!state.duration) return;
 
+  if (state.timeline && state.timelineFor === state.path) {
+    const vads = state.timeline.vad_segments || [];
+    ctx.fillStyle = 'rgba(167, 139, 250, .24)';
+    for (const seg of vads) {
+      const x0 = (seg.start / state.duration) * w;
+      const x1 = (seg.end / state.duration) * w;
+      ctx.fillRect(x0, h - 6, Math.max(1, x1 - x0), 6);
+    }
+    const sents = state.timeline.sentences || [];
+    ctx.fillStyle = 'rgba(34, 211, 238, .48)';
+    for (const s of sents) {
+      const x0 = (s.start / state.duration) * w;
+      const x1 = (s.end / state.duration) * w;
+      ctx.fillRect(x0, h - 4, Math.max(1, x1 - x0), 4);
+      ctx.fillRect(Math.round(x0), h - 8, 1, 8);
+    }
+  }
+
   if (state.sel.active) {
     const x0 = (state.sel.start / state.duration) * w;
     const x1 = (state.sel.end / state.duration) * w;
     const bad = !selValid();
-    ctx.fillStyle = bad ? 'rgba(255,107,107,.12)' : 'rgba(255,180,84,.13)';
+    ctx.fillStyle = bad ? 'rgba(248, 113, 113, .16)' : 'rgba(34, 211, 238, .14)';
     ctx.fillRect(x0, 0, Math.max(1, x1 - x0), h);
-    ctx.fillStyle = bad ? '#ff6b6b' : '#ffb454';
+    ctx.fillStyle = bad ? '#f87171' : '#22d3ee';
     ctx.fillRect(x0 - 1, 0, 2, h);
     ctx.fillRect(x1 - 1, 0, 2, h);
   }
@@ -220,10 +251,43 @@ function drawOverviewOverlay() {
 function drawDetailOverlay() {
   const { ctx, w, h } = fitCanvas($('detail-overlay'));
   ctx.clearRect(0, 0, w, h);
-  if (!state.sel.active || !isPlayingCurrent()) return;
+  if (!state.sel.active) return;
 
   const span = state.sel.end - state.sel.start;
   if (span <= 0.02) return;
+
+  if (state.timeline && state.timelineFor === state.path) {
+    const words = state.timeline.words || [];
+    const labels = visibleWordLabels(words, state.sel.start, state.sel.end, w, 18);
+    const activeIdx = isPlayingCurrent() ? wordIndexAtTime(words, audio.currentTime) : -1;
+    ctx.save();
+    ctx.font = '11px "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif';
+    for (const lb of labels) {
+      const isPlaying = lb.index === activeIdx;
+      if (isPlaying) {
+        ctx.fillStyle = 'rgba(251, 191, 36, .16)';
+        ctx.fillRect(lb.x0, 0, Math.max(1, lb.x1 - lb.x0), h);
+      }
+      ctx.strokeStyle = isPlaying ? 'rgba(251, 191, 36, .75)' : 'rgba(154, 161, 181, .24)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      const lineX = Math.round(lb.x0) + 0.5;
+      ctx.moveTo(lineX, 0);
+      ctx.lineTo(lineX, h);
+      ctx.stroke();
+
+      if (lb.showText) {
+        const bw = Math.max(14, Math.min(Math.max(0, lb.x1 - lb.x0 - 2), 44));
+        ctx.fillStyle = isPlaying ? 'rgba(251, 191, 36, .24)' : 'rgba(27, 30, 39, .88)';
+        ctx.fillRect(lb.x0 + 1, 2, bw, 15);
+        ctx.fillStyle = isPlaying ? '#fbbf24' : '#a5f3fc';
+        ctx.fillText(lb.text, lb.x0 + 3, 13);
+      }
+    }
+    ctx.restore();
+  }
+
+  if (!isPlayingCurrent()) return;
 
   const t = audio.currentTime;
   if (t < state.sel.start || t > state.sel.end) return;
@@ -257,6 +321,7 @@ function updateSelInfo() {
     el.textContent = '未选区（拖波形或填时间）';
     el.className = '';
     $('detail-range').textContent = '';
+    syncLyricsHighlight();
     return;
   }
   const len = selLength();
@@ -267,6 +332,7 @@ function updateSelInfo() {
   el.textContent = `${fmtSec(len)} s  ${note}`;
   el.className = ok ? 'ok' : 'bad';
   $('detail-range').textContent = `${fmtSec(state.sel.start)} – ${fmtSec(state.sel.end)} s`;
+  syncLyricsHighlight();
   updateButtons();
 }
 
@@ -412,19 +478,25 @@ function updateButtons() {
   });
   $('btn-trim').disabled = !hasSelection();
   $('btn-asr').disabled = !(selValid() && !state.running);
+  $('btn-timeline').disabled = !(state.path && !state.running);
+  const forceBtn = $('btn-timeline-force');
+  if (forceBtn) forceBtn.disabled = !(state.path && !state.running);
+  const emptyBtn = document.querySelector('#lyrics-body [data-gen-timeline]');
+  if (emptyBtn) emptyBtn.disabled = !(state.path && !state.running);
   $('btn-play-all').disabled = !state.path;
   $('btn-stop').disabled = !state.path;
 
-  // 指令框：得先选好区间，而且服务端配了 key。生成任务在跑时不收新指令，
-  // 免得两个人都去抢同一个任务队列。
+  // 指令框：打开音频即可发指令（可自动找词选区、改词、改旋律、分离或混音）。
+  // 生成任务在跑时不收新指令，免得抢同一个任务队列。
   const aiReady = Boolean(state.ai && state.ai.available)
-    && ready && !state.aiRunning;
+    && Boolean(state.path) && !state.running && !state.aiRunning;
   $('ai-input').disabled = !aiReady;
   $('ai-send').disabled = !aiReady;
 }
 
 function bindSelection() {
   const cv = $('overview-overlay');
+  const tip = $('overview-tip');
 
   const timeAt = (ev) => {
     const rect = cv.getBoundingClientRect();
@@ -436,6 +508,7 @@ function bindSelection() {
     if (!state.duration) return;
     ev.preventDefault();
     cv.setPointerCapture(ev.pointerId);
+    if (tip) tip.hidden = true;
 
     const rect = cv.getBoundingClientRect();
     const x = ev.clientX - rect.left;
@@ -461,8 +534,25 @@ function bindSelection() {
   }, { passive: false });
 
   cv.addEventListener('pointermove', (ev) => {
-    if (!state.drag) return;
-    const t = timeAt(ev);
+    if (!state.drag) {
+      if (tip && state.timeline && state.timelineFor === state.path && state.duration) {
+        const t = timeAt(ev);
+        const sent = sentenceAtTime(state.timeline, t);
+        if (sent) {
+          tip.textContent = `${fmtSec(sent.start)}–${fmtSec(sent.end)}s · ${sent.text}`;
+          tip.hidden = false;
+        } else {
+          tip.hidden = true;
+        }
+      }
+      return;
+    }
+    let t = timeAt(ev);
+    if (!ev.altKey && state.timeline && state.timelineFor === state.path) {
+      const rect = cv.getBoundingClientRect();
+      const tol = Math.min(0.25, (8 / Math.max(1, rect.width)) * state.duration);
+      t = snapTimeToBoundary(t, timelineBoundaries(state.timeline), tol);
+    }
     if (state.drag === 'start') {
       state.sel.start = Math.min(t, state.sel.end - 0.02);
     } else {
@@ -471,6 +561,10 @@ function bindSelection() {
     drawOverlay();
     updateSelInfo();
     syncInputs();
+  });
+
+  cv.addEventListener('pointerleave', () => {
+    if (tip) tip.hidden = true;
   });
 
   const finish = (ev) => {
@@ -523,7 +617,7 @@ function refreshDetail() {
  */
 async function openFile(path, opts = {}) {
   if (!path) return;
-  const { keepSelection = false, pushHistory = true, fromResult = false } = opts;
+  const { keepSelection = false, pushHistory = true, fromResult = false, selection = null } = opts;
   const prev = { path: state.path, sel: { ...state.sel }, duration: state.duration };
 
   const btn = $('btn-open');
@@ -548,7 +642,13 @@ async function openFile(path, opts = {}) {
     state.info = data;
     state.peaks = data.peaks;
     state.sel = { start: 0, end: 0, active: false };
+    state.timeline = null;
+    state.timelineFor = null;
+    state.lyricsAnchor = null;
+    state.lyricsDrag = null;
     invalidateMelody();
+    renderLyricsPanel();
+    loadTimelineFor(data.path);
 
     $('path').value = data.path;
     $('sel-start').max = data.duration_s;
@@ -574,6 +674,15 @@ async function openFile(path, opts = {}) {
       state.sel = prev.sel;
       drawOverlay();
       refreshDetail();
+    }
+    if (selection && Number.isFinite(selection.start) && Number.isFinite(selection.end)) {
+      const s = clamp(Number(selection.start), 0, data.duration_s);
+      const e = clamp(Number(selection.end), 0, data.duration_s);
+      if (e - s > 0.02) {
+        state.sel = { start: s, end: e, active: true };
+        drawOverlay();
+        refreshDetail();
+      }
     }
     // 编辑产物沿用同一个原曲；只有用户自己换了别的文件才需要忘记
     if (!fromResult && state.separatedDir &&
@@ -636,6 +745,7 @@ function stopPlayback() {
   stopAt = null;
   if (rafId) cancelAnimationFrame(rafId);
   rafId = null;
+  updatePlayingWordHighlight(-1);
   drawOverlay();
 }
 
@@ -658,6 +768,9 @@ function playFrom(path, start, end) {
 function tick() {
   if (rafId) cancelAnimationFrame(rafId);
   const step = () => {
+    if (isPlayingCurrent() && state.timeline && state.timelineFor === state.path) {
+      updatePlayingWordHighlight(wordIndexAtTime(state.timeline.words, audio.currentTime));
+    }
     drawOverlay();
     $('posinfo').textContent = fmtSec(audio.currentTime) + ' s';
     if (stopAt != null && audio.currentTime >= stopAt) {
@@ -665,6 +778,7 @@ function tick() {
       return;
     }
     if (audio.paused) {
+      updatePlayingWordHighlight(-1);
       drawOverlay();
       return;
     }
@@ -795,6 +909,8 @@ function finishJob(snap) {
     showMixResult(result);
   } else if (snap.kind === 'asr') {
     fillTranscript(result);
+  } else if (snap.kind === 'timeline') {
+    onTimelineReady(result);
   } else if (snap.kind === 'separate') {
     showSeparateResult(snap);
   }
@@ -917,10 +1033,11 @@ function showSeparateResult(snap) {
 
 function showMixResult(r) {
   const area = $('result-area');
+  const modeText = r.mode === 'delta' ? `${esc(r.mode)} · 尺度 s=${r.scale}` : esc(r.mode);
   const el = card('混音完成', `
     <div class="kv">
       <div class="k">输出</div><div class="v">${esc(r.output)}</div>
-      <div class="k">模式</div><div class="v">${esc(r.mode)} · 尺度 s=${r.scale}</div>
+      <div class="k">模式</div><div class="v">${modeText}</div>
       <div class="k">峰值</div><div class="v">${r.peak_before_dbfs} → ${r.peak_after_dbfs} dBFS</div>
       <div class="k">人声</div><div class="v">${r.stats && r.stats.delta_rms_db != null ? r.stats.delta_rms_db + ' dB RMS' : '—'}</div>
     </div>
@@ -943,26 +1060,28 @@ function mixBlock() {
   const mixDefault = guessMixPath();
   return `
     <details class="adv" style="margin-top:14px">
-      <summary>混回原曲</summary>
-
-      <label class="field">原始混音（整首歌）</label>
-      <div class="row" style="gap:6px;flex-wrap:nowrap">
-        <input id="mix-src" type="text" spellcheck="false" value="${esc(mixDefault)}"
-               placeholder="比如 example/audio.wav" style="${PATH_INPUT_STYLE}">
-        <button type="button" id="mix-src-browse">浏览</button>
-      </div>
+      <summary>混回成品</summary>
 
       <label class="field">模式</label>
       <select id="mix-mode" style="width:100%">
-        <option value="delta">delta — 只加这人声的变化量（推荐）</option>
-        <option value="stems">stems — 人声轨 + 伴奏轨直接相加</option>
+        <option value="stems">stems — 编辑后人声 + 伴奏直接相加（推荐）</option>
+        <option value="delta">delta — 原曲叠加人声变化量</option>
       </select>
 
-      <div id="mix-stems-params" class="adv-grid" hidden style="margin-top:8px">
+      <div id="mix-stems-params" class="adv-grid" style="margin-top:8px">
         <div><label>人声增益 dB</label>
           <input id="mix-vocal-gain" type="number" step="0.5" value="0"></div>
         <div><label>伴奏增益 dB</label>
           <input id="mix-accomp-gain" type="number" step="0.5" value="0"></div>
+      </div>
+
+      <div id="mix-src-wrap" hidden>
+        <label class="field">原始混音（整首歌）</label>
+        <div class="row" style="gap:6px;flex-wrap:nowrap">
+          <input id="mix-src" type="text" spellcheck="false" value="${esc(mixDefault)}"
+                 placeholder="比如 example/audio.wav" style="${PATH_INPUT_STYLE}">
+          <button type="button" id="mix-src-browse">浏览</button>
+        </div>
       </div>
 
       <label class="field">伴奏轨 <span class="hint">留空 = 自动找人声同目录的</span></label>
@@ -981,7 +1100,7 @@ function mixBlock() {
       </div>
 
       <p class="hint-line" id="mix-hint" style="margin:8px 0">
-        delta 只把这段的人声变化量加到原曲上，区间外逐样本不变。
+        stems 直接把编辑后人声和伴奏相加，可分别调节人声/伴奏增益。
       </p>
       <button class="primary" id="btn-mix" style="width:100%">混音</button>
     </details>
@@ -1066,13 +1185,13 @@ function drawCurve(root, data) {
   for (let p = lo; p <= hi; p++) {
     const y = yOf(p);
     const isC = ((p % 12) + 12) % 12 === 0;
-    ctx.strokeStyle = isC ? '#2c3442' : '#1b2027';
+    ctx.strokeStyle = isC ? '#2e3342' : '#1d212c';
     ctx.beginPath();
     ctx.moveTo(padL, y + 0.5);
     ctx.lineTo(w - padR, y + 0.5);
     ctx.stroke();
     if (isC) {
-      ctx.fillStyle = '#4c5666';
+      ctx.fillStyle = '#6d758c';
       ctx.fillText('C' + (Math.floor(p / 12) - 1), 2, y + 3);
     }
   }
@@ -1098,12 +1217,12 @@ function drawCurve(root, data) {
     ctx.globalAlpha = 1;
   };
 
-  stepLine(data.orig, '#7d8ba0', 1.2, 0.8);
-  stepLine(data.target, '#ffb454', 1.6, 0.95);
+  stepLine(data.orig, '#9aa1b5', 1.2, 0.85);
+  stepLine(data.target, '#fbbf24', 1.6, 0.95);
 
   // 实际是逐帧的，画折线
-  ctx.strokeStyle = '#5aa2ff';
-  ctx.lineWidth = 1.4;
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
   let pen = false;
   data.actual.t.forEach((t, i) => {
@@ -1117,7 +1236,7 @@ function drawCurve(root, data) {
   ctx.stroke();
 
   // 横轴刻度
-  ctx.fillStyle = '#55606f';
+  ctx.fillStyle = '#6d758c';
   ctx.font = '9px ui-monospace, monospace';
   const stepSec = Math.max(1, Math.round(total / 6));
   for (let sec = 0; sec <= total; sec += stepSec) {
@@ -1127,9 +1246,9 @@ function drawCurve(root, data) {
   const legend = root.querySelector('#curve-legend');
   if (legend) {
     legend.innerHTML = [
-      '<span style="color:#7d8ba0">━ 原曲</span>',
-      '<span style="color:#ffb454">━ 期望</span>',
-      '<span style="color:#5aa2ff">━ 实际</span>',
+      '<span style="color:#9aa1b5">━ 原曲</span>',
+      '<span style="color:#fbbf24">━ 期望</span>',
+      '<span style="color:#22d3ee">━ 实际</span>',
     ].join('');
   }
 
@@ -1182,15 +1301,17 @@ function bindResultButtons(root) {
 
   const modeSelect = root.querySelector('#mix-mode');
   const stemsBox = root.querySelector('#mix-stems-params');
+  const mixSrcWrap = root.querySelector('#mix-src-wrap');
   const mixHint = root.querySelector('#mix-hint');
   if (modeSelect && stemsBox) {
     modeSelect.addEventListener('change', () => {
       const isStems = modeSelect.value === 'stems';
       stemsBox.hidden = !isStems;
+      if (mixSrcWrap) mixSrcWrap.hidden = isStems;
       if (mixHint) {
         mixHint.textContent = isStems
-          ? 'stems 直接把编辑后人声和伴奏相加，增益得自己平衡；分离开过增益的话比例可能不对。'
-          : 'delta 只把这段的人声变化量加到原曲上，区间外逐样本不变。';
+          ? 'stems 直接把编辑后人声和伴奏相加，可分别调节人声/伴奏增益。'
+          : 'delta 把人声变化量叠加到原曲上（需要填原始混音），区间外逐样本不变。';
       }
     });
   }
@@ -1217,10 +1338,11 @@ function bindResultButtons(root) {
   const mixBtn = root.querySelector('#btn-mix');
   if (mixBtn) {
     mixBtn.addEventListener('click', () => {
-      const mixSrc = $('mix-src').value.trim();
+      const mode = (root.querySelector('#mix-mode') || {}).value || 'stems';
+      const mixSrc = ($('mix-src') ? $('mix-src').value : '').trim();
       const out = $('mix-out').value.trim();   // 留空 = 后端自动放到 mixes/<run>/
-      if (!mixSrc) {
-        toast('先填原始混音路径', 'err');
+      if (mode === 'delta' && !mixSrc) {
+        toast('delta 模式需要先填原始混音路径', 'err');
         return;
       }
       const last = state.last && state.last.result;
@@ -1231,14 +1353,13 @@ function bindResultButtons(root) {
         toast('还没有编辑产物', 'err');
         return;
       }
-      const mode = (root.querySelector('#mix-mode') || {}).value || 'delta';
       const params = {
-        mix: mixSrc,
         vocals_original: original,
         vocals_edited: edited,
         mode,
         gpu: state.gpu,
       };
+      if (mixSrc) params.mix = mixSrc;
       if (out) params.out = out;
 
       const acc = (root.querySelector('#mix-acc') || {}).value || '';
@@ -1396,37 +1517,42 @@ function drawRoll() {
   for (let p = lo; p <= hi; p++) {
     const y = yOf(p);
     const isC = ((p % 12) + 12) % 12 === 0;
-    ctx.strokeStyle = isC ? '#2c3442' : '#1b2027';
+    ctx.strokeStyle = isC ? '#2e3342' : '#1d212c';
     ctx.beginPath();
     ctx.moveTo(padL, y + 0.5);
     ctx.lineTo(w - padR, y + 0.5);
     ctx.stroke();
     if (isC) {
-      ctx.fillStyle = '#4c5666';
+      ctx.fillStyle = '#6d758c';
       ctx.fillText('C' + (Math.floor(p / 12) - 1), 2, y + 3);
     }
   }
 
   // 原始音高（暗色底柱）
-  ctx.fillStyle = '#2d4560';
+  ctx.fillStyle = 'rgba(154, 161, 181, .35)';
   slots.forEach((s, i) => {
     const y = yOf(s.orig);
     ctx.fillRect(padL + i * colW + 1, y - 1.5, Math.max(1, colW - 2), 3);
   });
 
-  // 当前音高
+  // 当前音高：未改用青色，已改用琥珀金高亮
   slots.forEach((s, i) => {
     const p = pitches[i];
     const y = yOf(p);
     const melisma = i > 0 && slots[i].syl === slots[i - 1].syl;
-    ctx.fillStyle = melisma ? 'rgba(255,180,84,.5)' : '#ffb454';
+    const changed = p !== s.orig;
+    if (changed) {
+      ctx.fillStyle = melisma ? 'rgba(251, 191, 36, .52)' : '#fbbf24';
+    } else {
+      ctx.fillStyle = melisma ? 'rgba(34, 211, 238, .46)' : '#22d3ee';
+    }
     const barH = Math.max(4, ih / span * 0.7);
     ctx.fillRect(padL + i * colW + 1, y - barH / 2, Math.max(1, colW - 2), barH);
   });
 
   // 音节文字：转音不重复标
   ctx.font = '10px "PingFang SC", "Droid Sans Fallback", sans-serif';
-  ctx.fillStyle = '#7d8ba0';
+  ctx.fillStyle = '#9aa1b5';
   slots.forEach((s, i) => {
     if (i > 0 && slots[i].syl === slots[i - 1].syl) return;
     ctx.fillText(s.text || '', padL + i * colW, h - 6);
@@ -1643,6 +1769,15 @@ function agentPlanSummary(plan) {
     if (m.mode === 'retrograde') return '改旋律：音高倒序';
     if (m.mode === 'notes') return `改旋律：逐音指定 ${(m.notes || []).length} 个音高`;
   }
+  if (plan.action === 'select' && Array.isArray(plan.interval) && plan.interval.length === 2) {
+    return `选中区间：${Number(plan.interval[0]).toFixed(2)}–${Number(plan.interval[1]).toFixed(2)}s`;
+  }
+  if (plan.action === 'trim') return '去首尾静音';
+  if (plan.action === 'separate') return '分离人声与伴奏';
+  if (plan.action === 'mix') {
+    const mode = (plan.mix && plan.mix.mode) || 'stems';
+    return `混回成品（${mode}）`;
+  }
   return '';
 }
 
@@ -1660,9 +1795,22 @@ function expandSyllablePitches(notes, slots) {
   });
 }
 
-/** 把计划灌进现有表单。返回是否真的填了东西。 */
+/** 把计划灌进现有表单（含自动定位区间）。返回是否产生了表单/选区/操作变化。 */
 function applyAgentPlan(plan) {
   if (!plan) return false;
+
+  if (plan.timeline_ready && state.path && (!state.timeline || state.timelineFor !== state.path)) {
+    loadTimelineFor(state.path);
+  }
+
+  if (Array.isArray(plan.interval) && plan.interval.length === 2) {
+    const [a, b] = plan.interval;
+    if (!state.sel.active ||
+        Math.abs(state.sel.start - a) > 0.01 ||
+        Math.abs(state.sel.end - b) > 0.01) {
+      selectTimeRange(a, b, { syncRef: false });
+    }
+  }
 
   if (plan.action === 'lyric' && plan.lyric) {
     setTab('lyric');
@@ -1694,6 +1842,21 @@ function applyAgentPlan(plan) {
     $('wrap-roll').scrollIntoView({ block: 'nearest' });
     return true;
   }
+
+  if (plan.action === 'select') {
+    return Array.isArray(plan.interval) && plan.interval.length === 2;
+  }
+
+  if (plan.action === 'trim') {
+    if (plan.trim && plan.trim.threshold_db != null && $('trim-threshold')) {
+      $('trim-threshold').value = String(plan.trim.threshold_db);
+    }
+    return true;
+  }
+
+  if (plan.action === 'separate' || plan.action === 'mix') {
+    return true;
+  }
   return false;
 }
 
@@ -1714,7 +1877,62 @@ function aiStatus(text) {
   el.hidden = !text;
 }
 
-function handleAgentEvent(ev) {
+function shouldAutoExecutePlan(plan, ctx = {}) {
+  if (!plan || !ctx.filled) return { run: false, reason: '' };
+  const action = plan.action;
+  if (action !== 'lyric' && action !== 'melody' &&
+      action !== 'trim' && action !== 'separate' && action !== 'mix') {
+    return { run: false, reason: '' };
+  }
+  if (plan.execute === false) return { run: false, reason: '按指令只填参数，未自动生成' };
+  if (ctx.autoRunEnabled === false) return { run: false, reason: '已关闭自动生成' };
+  if (ctx.running) return { run: false, reason: '已有任务在运行' };
+  if (ctx.sameFile === false || (ctx.sameFile === undefined && ctx.sameContext === false)) {
+    return { run: false, reason: '文件或选区已变更' };
+  }
+  if (action === 'lyric' || action === 'melody') {
+    if (ctx.selValid === false) return { run: false, reason: '当前区间不在 2–15 秒内' };
+    if (action === 'melody' && !ctx.hasScore) return { run: false, reason: '缺少谱面，无法直接生成' };
+  } else if (action === 'trim') {
+    if (ctx.hasSelection === false) return { run: false, reason: '当前没有选区' };
+  } else if (action === 'mix') {
+    if (ctx.canMix === false) return { run: false, reason: '还没有可混音的编辑产物' };
+  }
+  return { run: true, kind: action, reason: '' };
+}
+
+function executeMixPlan(plan) {
+  const last = state.last && state.last.result;
+  const edited = last && last.output ? last.output.path : null;
+  const original = last && last.input ? last.input.path : null;
+  if (!edited || !original) {
+    toast('还没有可混音的编辑产物', 'err');
+    return false;
+  }
+  const mp = plan.mix || {};
+  const mode = mp.mode || 'stems';
+  const params = {
+    vocals_original: original,
+    vocals_edited: edited,
+    mode,
+    gpu: gpuValue(),
+  };
+  if (mode === 'stems') {
+    if (mp.vocal_gain != null) params.vocal_gain = mp.vocal_gain;
+    if (mp.accomp_gain != null) params.accomp_gain = mp.accomp_gain;
+  } else {
+    const mixSrc = guessMixPath();
+    if (!mixSrc) {
+      toast('delta 混音需要原始混音路径，请在混音面板填写', 'err');
+      return false;
+    }
+    params.mix = mixSrc;
+  }
+  submitJob('mix', params);
+  return true;
+}
+
+function handleAgentEvent(ev, reqInfo = null) {
   if (!ev || !ev.type) return;
 
   if (ev.type === 'status') {
@@ -1737,9 +1955,58 @@ function handleAgentEvent(ev) {
     if (say) aiBubble(say, 'bot');
 
     const summary = agentPlanSummary(plan);
-    if (filled) {
-      aiBubble(`已填入表单 · ${summary}。看一眼没问题就点下面的生成按钮。`, 'dim');
-      toast(`已填入${summary}`, 'ok');
+    const reqPath = typeof reqInfo === 'string' ? reqInfo.split('|')[0] : (reqInfo && reqInfo.path);
+    const reqKey = typeof reqInfo === 'string' ? reqInfo : (reqInfo && reqInfo.key);
+    const curKey = `${state.path}|${state.sel.start}|${state.sel.end}`;
+    const hasPlanInterval = Array.isArray(plan.interval) && plan.interval.length === 2;
+    const sameFile = !reqPath || state.path === reqPath;
+    const sameContext = sameFile && (hasPlanInterval || !reqKey || curKey === reqKey);
+    const last = state.last && state.last.result;
+    const canMix = Boolean(last && last.output && last.output.path && last.input && last.input.path);
+
+    const decision = shouldAutoExecutePlan(plan, {
+      filled,
+      autoRunEnabled: $('ai-auto-run') ? $('ai-auto-run').checked : true,
+      running: state.running,
+      sameContext,
+      selValid: selValid(),
+      hasSelection: hasSelection(),
+      hasScore: Boolean(state.melody),
+      canMix,
+    });
+
+    if (decision.run) {
+      if (decision.kind === 'lyric' || decision.kind === 'melody') {
+        aiBubble(`已填入参数 · ${summary}，已自动开始生成（可在右侧看日志或点取消）。`, 'dim');
+        toast(`已填入${summary}，正在生成…`, 'ok');
+        if (decision.kind === 'lyric') submitEdit();
+        else submitMelody();
+      } else if (decision.kind === 'trim') {
+        aiBubble(`已执行 · ${summary}。`, 'dim');
+        trimSelection();
+      } else if (decision.kind === 'separate') {
+        aiBubble(`已启动 · ${summary}（可在右侧看日志）。`, 'dim');
+        toast('已启动人声/伴奏分离…', 'ok');
+        state.sourceMix = state.path;
+        const sp = { input: state.path, gpu: gpuValue() };
+        if (plan.separate && plan.separate.out_dir) sp.out_dir = plan.separate.out_dir;
+        submitJob('separate', sp);
+      } else if (decision.kind === 'mix') {
+        if (executeMixPlan(plan)) {
+          aiBubble(`已启动 · ${summary}。`, 'dim');
+          toast(`已启动${summary}…`, 'ok');
+        }
+      }
+      if (summary) state.aiHistory.push({ role: 'assistant', content: `${say}（${summary}）` });
+    } else if (filled) {
+      if (plan.action === 'select') {
+        aiBubble(`已选中区间 · ${summary}。`, 'dim');
+        toast(`已${summary}`, 'ok');
+      } else {
+        const note = decision.reason ? `（${decision.reason}）` : '';
+        aiBubble(`已填入表单 · ${summary}${note}。看一眼没问题就点下面的生成按钮。`, 'dim');
+        toast(`已填入${summary}`, 'ok');
+      }
       if (summary) state.aiHistory.push({ role: 'assistant', content: `${say}（${summary}）` });
     } else if (say) {
       // 只是回答/反问：下一轮它得记得自己问过什么
@@ -1763,13 +2030,9 @@ async function aiSend() {
   const input = $('ai-input');
   const message = input.value.trim();
   if (!message) return;
-  if (!selValid()) {
-    toast(hasSelection() ? '区间要在 2–15 秒之间' : '先在波形上选一段', 'err');
-    return;
-  }
 
-  // 换了文件或区间，上一段对话就没意义了
-  const key = `${state.path}|${state.sel.start}|${state.sel.end}`;
+  const hasSel = hasSelection();
+  const key = hasSel ? `${state.path}|${state.sel.start}|${state.sel.end}` : `${state.path}|none`;
   if (state.aiKey !== key) {
     state.aiKey = key;
     state.aiHistory = [];
@@ -1783,14 +2046,19 @@ async function aiSend() {
   aiStatus('思考中…');
   updateButtons();
 
+  const last = state.last && state.last.result;
+  const canMix = Boolean(last && last.output && last.output.path && last.input && last.input.path);
+  const reqInfo = { path: state.path, key: `${state.path}|${state.sel.start}|${state.sel.end}` };
+
   try {
     const resp = await fetch('/api/agent/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         path: state.path,
-        start: state.sel.start,
-        end: state.sel.end,
+        start: hasSel ? state.sel.start : null,
+        end: hasSel ? state.sel.end : null,
+        can_mix: canMix,
         message,
         history: state.aiHistory.slice(0, -1),
         gpu: gpuValue(),
@@ -1809,7 +2077,7 @@ async function aiSend() {
 
     if (!resp.body || !resp.body.getReader) {
       // 老浏览器没有流式 body：整包到手再切帧，功能一样只是没有过程反馈
-      sseParse(await resp.text()).events.forEach(handleAgentEvent);
+      sseParse(await resp.text()).events.forEach((ev) => handleAgentEvent(ev, reqInfo));
     } else {
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
@@ -1820,7 +2088,7 @@ async function aiSend() {
         buffer += decoder.decode(value, { stream: true });
         const parsed = sseParse(buffer);
         buffer = parsed.rest;
-        parsed.events.forEach(handleAgentEvent);
+        parsed.events.forEach((ev) => handleAgentEvent(ev, reqInfo));
       }
     }
   } catch (err) {
@@ -1960,22 +2228,117 @@ async function checkSeparateTarget() {
 /* ------------------------------------------------------------------ */
 const KIND_NAMES = { separate: '分离', edit: '改词', melody: '改旋律', mix: '混音' };
 
+function splitPipeLines(text) {
+  if (!text) return [];
+  return String(text).replace(/\|/g, '\n').split('\n').map((s) => s.trim()).filter(Boolean);
+}
+
+function formatHistorySummary(row) {
+  if (!row) return { title: '', subtitle: '', paramsText: '' };
+  const rawTitle = String(row.title || '');
+  const title = rawTitle.replace(/_[0-9a-f]{8}$/i, '') || rawTitle;
+  const p = row.params || {};
+  let subtitle = '';
+  let paramsText = '';
+
+  if (row.kind === 'edit') {
+    const ref = splitPipeLines(p.ref_text).join(' / ');
+    const gen = splitPipeLines(p.gen_text).join(' / ');
+    if (ref || gen) subtitle = `${ref || '—'} → ${gen || '—'}`;
+    const parts = [];
+    if (p.seed != null) parts.push(`seed=${p.seed}`);
+    if (p.nfe_step != null) parts.push(`nfe=${p.nfe_step}`);
+    if (p.cfg_strength != null) parts.push(`cfg=${p.cfg_strength}`);
+    if (p.t_shift != null) parts.push(`t=${p.t_shift}`);
+    paramsText = parts.join(' · ');
+  } else if (row.kind === 'melody') {
+    const plan = p.plan || {};
+    const kind = plan.kind;
+    if (kind === 'transpose') {
+      const v = Number(plan.value);
+      subtitle = `整体移调 ${v > 0 ? '+' : ''}${v} 半音`;
+    } else if (kind === 'invert') {
+      subtitle = '轮廓反转（镜像）';
+    } else if (kind === 'retrograde') {
+      subtitle = '音高倒序';
+    } else if (kind === 'notes') {
+      const vals = Array.isArray(plan.value) ? plan.value : [];
+      const preview = vals.slice(0, 8).join(' ') + (vals.length > 8 ? ' …' : '');
+      subtitle = `逐音指定 ${vals.length} 槽` + (preview ? ` [${preview}]` : '');
+    } else {
+      subtitle = String(row.run || '').split('_')[2] || '改旋律';
+    }
+    const parts = [];
+    if (p.control) parts.push(p.control);
+    if (p.fp16 != null) parts.push(p.fp16 ? 'fp16' : 'fp32');
+    paramsText = parts.join(' · ');
+  } else if (row.kind === 'mix') {
+    const mode = row.mode || p.mode || 'stems';
+    if (mode === 'delta') {
+      subtitle = 'delta 差分混回原曲';
+      if (p.scale != null) paramsText = `s=${p.scale}`;
+    } else {
+      subtitle = 'stems 人声 + 伴奏';
+      paramsText = 'stems';
+    }
+  } else if (row.kind === 'separate') {
+    subtitle = '人声 / 伴奏分离';
+  }
+  return { title, subtitle, paramsText };
+}
+
+function historyMatchesFilter(row, kindFilter, query) {
+  if (!row) return false;
+  if (kindFilter && kindFilter !== 'all' && row.kind !== kindFilter) return false;
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return true;
+  const sum = formatHistorySummary(row);
+  const p = row.params || {};
+  const hay = [
+    row.title,
+    sum.title,
+    row.run,
+    p.ref_text,
+    p.gen_text,
+    sum.subtitle,
+    sum.paramsText,
+  ].filter(Boolean).join(' ').toLowerCase();
+  return hay.includes(q);
+}
+
 async function openHistory() {
   const list = $('hist-list');
   $('history-dialog').hidden = false;
   list.innerHTML = '<div class="br-row">加载中…</div>';
   try {
-    const rows = await api('/api/history?limit=300');
-    if (!rows.length) {
-      list.innerHTML = '<div class="br-row">还没有任何运行记录</div>';
-      return;
-    }
-    list.innerHTML = '';
-    rows.forEach((row) => list.appendChild(historyRow(row)));
+    state.historyRows = await api('/api/history?limit=300');
+    renderHistoryList();
   } catch (err) {
     list.innerHTML = '';
     toast(err.message, 'err');
   }
+}
+
+function renderHistoryList() {
+  const list = $('hist-list');
+  const countEl = $('hist-count');
+  const query = $('hist-search') ? $('hist-search').value : '';
+  const all = state.historyRows || [];
+  const rows = all.filter((row) => historyMatchesFilter(row, state.historyKind, query));
+
+  if (countEl) {
+    countEl.textContent = rows.length === all.length
+      ? `${all.length} 条`
+      : `${rows.length} / ${all.length} 条`;
+  }
+  if (!rows.length) {
+    list.innerHTML = `<div class="br-row">${all.length ? '没有匹配的记录' : '还没有任何运行记录'}</div>`;
+    return;
+  }
+  list.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  rows.forEach((row) => frag.appendChild(historyRow(row)));
+  list.appendChild(frag);
 }
 
 function historyRow(row) {
@@ -1990,48 +2353,744 @@ function historyRow(row) {
   when.className = 'hist-when';
   when.textContent = String(row.created_at || '').replace('T', ' ').slice(5, 16);
 
-  const main = document.createElement('span');
+  const sum = formatHistorySummary(row);
+  const main = document.createElement('div');
   main.className = 'hist-main';
-  const bits = [];
-  if (row.interval) {
-    bits.push(`${row.interval[0].toFixed(2)}–${row.interval[1].toFixed(2)}s`);
-  }
-  // run id 形如 20261118-083634_69.66-83.18_transpose2_0059，第 3 段是参数
-  const label = String(row.run || '').split('_')[2];
-  // 分离/混音的 run 里这段是 kind 本身，没必要重复显示
-  if (label && label !== 'full' && label !== row.kind) bits.push(label);
-  main.textContent = bits.join('  ') || row.title || '';
   main.title = row.out || '';
+
+  const titleSpan = document.createElement('span');
+  titleSpan.textContent = sum.title || row.run || '';
+  main.appendChild(titleSpan);
+
+  if (Array.isArray(row.interval) && row.interval.length === 2) {
+    const sp = document.createElement('span');
+    sp.className = 'hist-span';
+    const dur = Math.max(0, row.interval[1] - row.interval[0]);
+    sp.textContent = `${row.interval[0].toFixed(2)}–${row.interval[1].toFixed(2)}s (${dur.toFixed(1)}s)`;
+    main.appendChild(sp);
+  }
+  if (Array.isArray(row.warnings) && row.warnings.length) {
+    const wn = document.createElement('span');
+    wn.className = 'hist-warn';
+    wn.textContent = `⚠ ${row.warnings.length}`;
+    wn.title = row.warnings.join('\n');
+    main.appendChild(wn);
+  }
+
+  const sub = document.createElement('div');
+  sub.className = 'hist-sub';
+  const subText = document.createElement('span');
+  subText.className = 'hist-sub-text';
+  subText.textContent = sum.subtitle || '';
+  subText.title = sum.subtitle || '';
+  sub.appendChild(subText);
+  if (sum.paramsText) {
+    const subParams = document.createElement('span');
+    subParams.className = 'hist-sub-params';
+    subParams.textContent = sum.paramsText;
+    sub.appendChild(subParams);
+  }
 
   const actions = document.createElement('span');
   actions.className = 'hist-actions';
   if (row.out) {
+    const hasSpan = Array.isArray(row.interval) && row.interval.length === 2;
     const play = document.createElement('button');
-    play.textContent = '▶';
-    play.title = '试听（前 30 秒）';
+    play.textContent = hasSpan ? '▶ 改段' : '▶';
+    play.title = hasSpan ? '试听被修改的区间' : '试听（前 30 秒）';
     play.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      playFrom(row.out, 0, Math.min(30, row.duration_s || 30));
+      if (hasSpan) playFrom(row.out, row.interval[0], row.interval[1]);
+      else playFrom(row.out, 0, Math.min(30, row.duration_s || 30));
     });
 
     const open = document.createElement('button');
-    open.textContent = '↗';
-    open.title = '在波形里打开';
+    open.textContent = '↗ 回顾';
+    open.title = '在波形里打开、圈出被改部分并回填参数';
     open.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      $('history-dialog').hidden = true;
-      openFile(row.out);
+      openHistoryItem(row);
     });
     actions.append(play, open);
   }
 
-  el.append(kind, when, main, actions);
+  el.append(kind, when, main, sub, actions);
   el.addEventListener('click', () => {
-    if (!row.out) return;
-    $('history-dialog').hidden = true;
-    openFile(row.out);
+    if (row.out) openHistoryItem(row);
   });
   return el;
+}
+
+async function openHistoryItem(row) {
+  if (!row || !row.out) return;
+  $('history-dialog').hidden = true;
+
+  const hasSpan = Array.isArray(row.interval) && row.interval.length === 2;
+  const selection = hasSpan ? { start: row.interval[0], end: row.interval[1] } : null;
+  const needDetail = row.kind === 'edit' || row.kind === 'melody';
+
+  const [, detailRes] = await Promise.all([
+    openFile(row.out, { selection, pushHistory: true, fromResult: false }),
+    needDetail
+      ? api('/api/history/detail', {
+          method: 'POST',
+          body: JSON.stringify({ out: row.out }),
+        }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  if (state.path !== row.out) return;
+  const manifest = detailRes && detailRes.manifest ? detailRes.manifest : null;
+
+  if (!selection && manifest && Array.isArray(manifest.interval) && manifest.interval.length === 2) {
+    selectTimeRange(manifest.interval[0], manifest.interval[1]);
+  }
+
+  if (row.kind === 'edit') {
+    restoreEditParams(row, manifest);
+    showHistoryEditCard(row, manifest);
+  } else if (row.kind === 'melody') {
+    restoreMelodyParams(row, manifest);
+    showHistoryMelodyCard(row, manifest);
+  } else {
+    showHistoryGenericCard(row);
+  }
+}
+
+function restoreEditParams(row, manifest) {
+  setTab('lyric');
+  const p = row.params || {};
+  const text = (manifest && manifest.text) || {};
+  const refLines = splitPipeLines(text.ref || p.ref_text);
+  const genLines = splitPipeLines(text.gen || p.gen_text);
+  if (refLines.length) $('ref-text').value = refLines.join('\n');
+  if (genLines.length) $('gen-text').value = genLines.join('\n');
+  updateLyricCheck();
+
+  const m = (manifest && manifest.model) || {};
+  if ($('p-seed')) $('p-seed').value = m.seed ?? p.seed ?? 42;
+  if ($('p-nfe')) $('p-nfe').value = m.nfe_step ?? p.nfe_step ?? 32;
+  if ($('p-cfg')) $('p-cfg').value = m.cfg_strength ?? p.cfg_strength ?? 3.0;
+  if ($('p-tshift')) $('p-tshift').value = m.t_shift ?? p.t_shift ?? 0.5;
+}
+
+function restoreMelodyParams(row, manifest) {
+  setTab('melody');
+  if (!manifest || !Array.isArray(manifest.slots) || !manifest.slots.length) return;
+
+  onAnalyzed(manifest);
+  const plan = (row.params && row.params.plan) || {};
+  const kind = plan.kind;
+  if (kind === 'transpose') {
+    setMode('transpose');
+    if ($('p-transpose') && plan.value != null) $('p-transpose').value = plan.value;
+    refreshModePreview();
+  } else if (kind === 'invert' || kind === 'retrograde') {
+    setMode(kind);
+  } else {
+    setMode('notes');
+    state.slotPitches = manifest.slots.map((s) => (s.new != null ? s.new : s.orig));
+    drawRoll();
+  }
+}
+
+function paramTagsHtml(tags) {
+  const list = tags.filter(Boolean);
+  if (!list.length) return '';
+  return `<div class="param-tags">${list.map((t) => `<span class="param-tag">${esc(t)}</span>`).join('')}</div>`;
+}
+
+function showHistoryEditCard(row, manifest) {
+  const p = row.params || {};
+  const m = (manifest && manifest.model) || {};
+  const text = (manifest && manifest.text) || {};
+  const refLines = splitPipeLines(text.ref || p.ref_text);
+  const genLines = splitPipeLines(text.gen || p.gen_text);
+  const span = (manifest && manifest.interval) || row.interval;
+  const inputPath = manifest && manifest.input ? manifest.input.path : '';
+  const outPath = (manifest && manifest.output && manifest.output.path) || row.out;
+  const splice = (manifest && manifest.splice) || row.splice || {};
+  const warnings = (manifest && manifest.warnings) || row.warnings || [];
+
+  if (inputPath && outPath) {
+    state.last = {
+      kind: 'edit',
+      result: manifest || { input: { path: inputPath }, output: { path: outPath } },
+    };
+  }
+
+  const diffRows = [];
+  const n = Math.max(refLines.length, genLines.length);
+  for (let i = 0; i < n; i++) {
+    diffRows.push(`
+      <div class="lyric-diff-row">
+        <span class="lyric-diff-ref">${esc(refLines[i] || '—')}</span>
+        <span class="lyric-diff-arrow">→</span>
+        <span class="lyric-diff-gen">${esc(genLines[i] || '—')}</span>
+      </div>`);
+  }
+
+  const tags = [
+    (m.seed ?? p.seed) != null ? `seed=${m.seed ?? p.seed}` : '',
+    (m.nfe_step ?? p.nfe_step) != null ? `nfe=${m.nfe_step ?? p.nfe_step}` : '',
+    (m.cfg_strength ?? p.cfg_strength) != null ? `cfg=${m.cfg_strength ?? p.cfg_strength}` : '',
+    (m.t_shift ?? p.t_shift) != null ? `t-shift=${m.t_shift ?? p.t_shift}` : '',
+    splice.stretch_ratio != null ? `拉伸比 ${Number(splice.stretch_ratio).toFixed(4)}` : '',
+  ];
+
+  const area = $('result-area');
+  area.innerHTML = '';
+  const dur = (manifest && manifest.output && manifest.output.duration_s) || row.duration_s || state.duration || 30;
+  const el = card('历史回顾 · 改词', `
+    <div class="kv">
+      <div class="k">输出</div><div class="v">${esc(outPath)}</div>
+      ${span ? `<div class="k">区间</div><div class="v">${span[0].toFixed(2)} – ${span[1].toFixed(2)} s</div>` : ''}
+      ${manifest && manifest.timings_s ? `<div class="k">耗时</div><div class="v">${JSON.stringify(manifest.timings_s)}</div>` : ''}
+    </div>
+    ${paramTagsHtml(tags)}
+    ${diffRows.length ? `<div class="lyric-diff">${diffRows.join('')}</div>` : ''}
+    ${warnBlock(warnings)}
+    <div class="row" style="margin-top:12px">
+      ${inputPath && span ? `<button data-play="${esc(inputPath)}" data-a="${span[0]}" data-b="${span[1]}">▶ 原句</button>` : ''}
+      ${span ? `<button class="primary" data-play="${esc(outPath)}" data-a="${span[0]}" data-b="${span[1]}">▶ 新句</button>` : ''}
+      <button data-play="${esc(outPath)}" data-a="0" data-b="${dur}">▶ 整轨</button>
+      <button data-download="${esc(outPath)}">⤓ 下载</button>
+    </div>
+    <p class="hint-line" style="margin-top:10px">
+      已在波形上圈出被改区间，并把原词、新词和生成参数回填到左侧。
+    </p>
+    ${inputPath ? mixBlock() : ''}
+  `);
+  area.appendChild(el);
+  bindResultButtons(el);
+}
+
+function showHistoryMelodyCard(row, manifest) {
+  const p = row.params || {};
+  const m = (manifest && manifest.model) || {};
+  const sum = formatHistorySummary(row);
+  const span = (manifest && manifest.interval) || row.interval;
+  const inputPath = manifest && manifest.input ? manifest.input.path : '';
+  const outPath = (manifest && manifest.output && manifest.output.path) || row.out;
+  const st = (manifest && manifest.stats) || null;
+  const splice = (manifest && manifest.splice) || row.splice || {};
+  const warnings = (manifest && manifest.warnings) || row.warnings || [];
+
+  if (inputPath && outPath) {
+    state.last = {
+      kind: 'melody',
+      result: manifest || { input: { path: inputPath }, output: { path: outPath } },
+    };
+  }
+
+  const tags = [
+    (m.control || p.control) ? `control=${m.control || p.control}` : '',
+    (m.fp16 ?? p.fp16) != null ? ((m.fp16 ?? p.fp16) ? 'fp16' : 'fp32') : '',
+    manifest && manifest.n_syllables != null ? `${manifest.n_syllables} 音节 / ${manifest.n_slots || '?'} 槽` : '',
+    splice.stretch_ratio != null ? `拉伸比 ${Number(splice.stretch_ratio).toFixed(4)}` : '',
+  ];
+
+  const area = $('result-area');
+  area.innerHTML = '';
+  const dur = (manifest && manifest.output && manifest.output.duration_s) || row.duration_s || state.duration || 30;
+  const el = card('历史回顾 · 改旋律', `
+    <div class="kv">
+      <div class="k">操作</div><div class="v">${esc((manifest && manifest.plan) || sum.subtitle)}</div>
+      <div class="k">输出</div><div class="v">${esc(outPath)}</div>
+      ${span ? `<div class="k">区间</div><div class="v">${span[0].toFixed(2)} – ${span[1].toFixed(2)} s</div>` : ''}
+      ${st ? `<div class="k">音高</div><div class="v">中位 ${st.orig_median} → ${st.new_median}（${st.delta_median > 0 ? '+' : ''}${st.delta_median} 半音）</div>` : ''}
+      ${st && st.orig_range ? `<div class="k">音域</div><div class="v">${st.orig_range.join('–')} → ${st.new_range.join('–')}</div>` : ''}
+      ${manifest && manifest.timings_s ? `<div class="k">耗时</div><div class="v">${JSON.stringify(manifest.timings_s)}</div>` : ''}
+    </div>
+    ${paramTagsHtml(tags)}
+    ${warnBlock(warnings)}
+    <div class="row" style="margin-top:12px">
+      ${inputPath && span ? `<button data-play="${esc(inputPath)}" data-a="${span[0]}" data-b="${span[1]}">▶ 原句</button>` : ''}
+      ${span ? `<button class="primary" data-play="${esc(outPath)}" data-a="${span[0]}" data-b="${span[1]}">▶ 新句</button>` : ''}
+      <button data-play="${esc(outPath)}" data-a="0" data-b="${dur}">▶ 整轨</button>
+      <button data-download="${esc(outPath)}">⤓ 下载</button>
+      ${manifest ? '<button id="btn-curve">📈 旋律曲线</button>' : ''}
+    </div>
+    ${manifest ? `
+    <div id="curve-box" hidden style="margin-top:12px">
+      <div class="canvas-wrap" id="wrap-curve" style="height:200px">
+        <canvas id="curve-canvas"></canvas>
+      </div>
+      <div id="curve-legend" class="row" style="gap:16px;margin-top:6px;font-size:11px"></div>
+      <div id="curve-stats" class="hint-line" style="margin-top:4px"></div>
+    </div>` : ''}
+    <p class="hint-line" style="margin-top:10px">
+      已在波形上圈出被改区间${manifest && manifest.slots ? '，并在左侧钢琴卷帘还原了改动前后的音高' : ''}。
+    </p>
+    ${inputPath ? mixBlock() : ''}
+  `);
+  area.appendChild(el);
+  bindResultButtons(el);
+}
+
+function showHistoryGenericCard(row) {
+  const sum = formatHistorySummary(row);
+  const dur = row.duration_s || state.duration || 30;
+  const area = $('result-area');
+  area.innerHTML = '';
+  const el = card(`历史回顾 · ${KIND_NAMES[row.kind] || row.kind}`, `
+    <div class="kv">
+      <div class="k">输出</div><div class="v">${esc(row.out)}</div>
+      ${sum.subtitle ? `<div class="k">内容</div><div class="v">${esc(sum.subtitle)}</div>` : ''}
+      ${sum.paramsText ? `<div class="k">参数</div><div class="v">${esc(sum.paramsText)}</div>` : ''}
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" data-play="${esc(row.out)}" data-a="0" data-b="${dur}">▶ 播放</button>
+      <button data-download="${esc(row.out)}">⤓ 下载</button>
+    </div>
+  `);
+  area.appendChild(el);
+  bindResultButtons(el);
+}
+
+/* ------------------------------------------------------------------ */
+/* 整曲歌词时间轴选区                                                   */
+/* ------------------------------------------------------------------ */
+function rangeFromWordSpan(words, a, b) {
+  if (!Array.isArray(words) || !words.length) return null;
+  const lo = Math.max(0, Math.min(a, b));
+  const hi = Math.min(words.length - 1, Math.max(a, b));
+  if (lo > hi) return null;
+  return {
+    lo,
+    hi,
+    start: Number(words[lo].start),
+    end: Number(words[hi].end),
+  };
+}
+
+function extractLyricsForRange(timeline, start, end) {
+  const words = (timeline && timeline.words) || [];
+  if (!words.length || end <= start) return [];
+  const groups = new Map();
+  for (const w of words) {
+    const ws = Number(w.start);
+    const we = Number(w.end);
+    const mid = (ws + we) * 0.5;
+    const dur = Math.max(1e-6, we - ws);
+    const overlap = Math.max(0, Math.min(end, we) - Math.max(start, ws));
+    if ((mid >= start && mid <= end) || overlap / dur >= 0.5) {
+      const key = w.sentence != null ? w.sentence : -1;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(String(w.text || ''));
+    }
+  }
+  const lines = [];
+  for (const tokens of groups.values()) {
+    let line = '';
+    for (const tok of tokens) {
+      if (!tok) continue;
+      if (line && /[a-zA-Z0-9]$/.test(line) && /^[a-zA-Z0-9]/.test(tok)) line += ' ';
+      line += tok;
+    }
+    if (line.trim()) lines.push(line.trim());
+  }
+  return lines;
+}
+
+function snapTimeToBoundary(t, points, tolerance) {
+  if (!Array.isArray(points) || !points.length || tolerance <= 0) return t;
+  let best = t;
+  let bestDist = Infinity;
+  for (const p of points) {
+    const d = Math.abs(p - t);
+    if (d <= tolerance && d < bestDist) {
+      bestDist = d;
+      best = p;
+    }
+  }
+  return best;
+}
+
+function visibleWordLabels(words, start, end, widthPx, minGapPx = 18) {
+  if (!Array.isArray(words) || !words.length || end <= start || widthPx <= 0) return [];
+  const span = end - start;
+  const out = [];
+  let lastLabelX = -Infinity;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const ws = Number(w.start);
+    const we = Number(w.end);
+    if (we <= start || ws >= end) continue;
+    const x0 = Math.max(0, ((ws - start) / span) * widthPx);
+    const x1 = Math.min(widthPx, ((we - start) / span) * widthPx);
+    const showText = (x0 - lastLabelX) >= minGapPx && x1 > x0;
+    if (showText) lastLabelX = x0;
+    out.push({
+      index: w.index != null ? w.index : i,
+      text: String(w.text || ''),
+      x0,
+      x1,
+      showText,
+    });
+  }
+  return out;
+}
+
+function timelineBoundaries(tl) {
+  if (!tl) return [];
+  if (tl._boundaries) return tl._boundaries;
+  const pts = [];
+  for (const seg of tl.vad_segments || []) {
+    pts.push(Number(seg.start), Number(seg.end));
+  }
+  for (const w of tl.words || []) {
+    pts.push(Number(w.start), Number(w.end));
+  }
+  tl._boundaries = [...new Set(pts.filter(Number.isFinite))].sort((a, b) => a - b);
+  return tl._boundaries;
+}
+
+function wordIndexAtTime(words, t) {
+  if (!Array.isArray(words) || !words.length) return -1;
+  for (let i = 0; i < words.length; i++) {
+    if (t >= words[i].start && t <= words[i].end) {
+      return words[i].index != null ? words[i].index : i;
+    }
+  }
+  return -1;
+}
+
+function sentenceAtTime(tl, t) {
+  const sents = (tl && tl.sentences) || [];
+  for (const s of sents) {
+    if (t >= s.start - 0.05 && t <= s.end + 0.05) return s;
+  }
+  return null;
+}
+
+async function loadTimelineFor(path) {
+  if (!path) return;
+  try {
+    const data = await api('/api/timeline', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    });
+    if (state.path !== path) return;
+    if (data && data.cached && data.timeline) {
+      state.timeline = data.timeline;
+      state.timelineFor = path;
+      renderLyricsPanel();
+      drawOverlay();
+    }
+  } catch (_) { /* 缓存查询失败不影响正常编辑 */ }
+}
+
+function submitTimeline(force = false) {
+  if (!state.path || state.running) return;
+  submitJob('timeline', {
+    vocals: state.path,
+    gpu: gpuValue(),
+    force: Boolean(force),
+  });
+}
+
+function onTimelineReady(tl) {
+  if (tl.source && state.path && tl.source !== state.path) {
+    toast('后台词轴已生成并缓存（对应之前的音频）', 'ok');
+    return;
+  }
+  state.timeline = tl;
+  state.timelineFor = state.path;
+  state.lyricsCollapsed = false;
+  state.lyricsAnchor = null;
+  renderLyricsPanel();
+  drawOverlay();
+  updateButtons();
+  const ns = (tl.sentences || []).length;
+  const nw = (tl.words || []).length;
+  toast(`词轴就绪：${ns} 句 / ${nw} 字${tl.cached ? '（缓存）' : ''}`, 'ok');
+}
+
+function selectTimeRange(start, end, opts = {}) {
+  if (!state.duration) return;
+  const a = clamp(Number(start) || 0, 0, state.duration);
+  const b = clamp(Number(end) || 0, 0, state.duration);
+  if (b - a < 0.02) return;
+
+  state.sel.start = Math.round(a * 1000) / 1000;
+  state.sel.end = Math.round(b * 1000) / 1000;
+  state.sel.active = true;
+
+  drawOverlay();
+  updateSelInfo();
+  syncInputs();
+  refreshDetail();
+  invalidateMelody();
+
+  if (opts.syncRef && $('lyrics-sync-ref')?.checked &&
+      state.timeline && state.timelineFor === state.path) {
+    const lines = extractLyricsForRange(state.timeline, state.sel.start, state.sel.end);
+    if (lines.length) {
+      $('ref-text').value = lines.join('\n');
+      updateLyricCheck();
+    }
+  }
+}
+
+function renderLyricsPanel() {
+  const panel = $('lyrics-panel');
+  const body = $('lyrics-body');
+  const meta = $('lyrics-meta');
+  const search = $('lyrics-search');
+  const forceBtn = $('btn-timeline-force');
+  const toggleBtn = $('btn-lyrics-toggle');
+  if (!panel || !body) return;
+
+  if (!state.path) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  body.hidden = state.lyricsCollapsed;
+  toggleBtn.textContent = state.lyricsCollapsed ? '展开' : '收起';
+
+  const tl = state.timeline && state.timelineFor === state.path ? state.timeline : null;
+  if (!tl) {
+    meta.textContent = '未生成词轴';
+    search.hidden = true;
+    forceBtn.hidden = true;
+    body.innerHTML = `
+      <div class="lyrics-empty">
+        <span>识别整首人声的歌词与字边界后，可直接点字/划字选区，无需盲听波形。</span>
+        <button type="button" data-gen-timeline ${state.running ? 'disabled' : ''}>生成词轴（约 40s，结果缓存）</button>
+      </div>`;
+    return;
+  }
+
+  const sents = tl.sentences || [];
+  const words = tl.words || [];
+  meta.textContent = `${sents.length} 句 · ${words.length} 字${tl.cached ? ' · 缓存' : ''}`;
+  search.hidden = false;
+  forceBtn.hidden = false;
+
+  if (!words.length && !sents.length) {
+    body.innerHTML = '<div class="lyrics-empty"><span>这段人声里没有识别出歌词</span></div>';
+    return;
+  }
+
+  const wordsBySent = new Map();
+  const orphanWords = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w.index == null) w.index = i;
+    if (w.sentence != null) {
+      if (!wordsBySent.has(w.sentence)) wordsBySent.set(w.sentence, []);
+      wordsBySent.get(w.sentence).push(w);
+    } else {
+      orphanWords.push(w);
+    }
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const s of sents) {
+    const row = document.createElement('div');
+    row.className = 'lyr-line';
+    row.dataset.sent = String(s.index);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'lyr-line-btn';
+    btn.dataset.sent = String(s.index);
+    btn.textContent = fmtSec(s.start);
+    btn.title = `选中整句（${fmtSec(s.start)}–${fmtSec(s.end)}s）`;
+    row.appendChild(btn);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'lyr-words';
+    const sw = wordsBySent.get(s.index) || [];
+    if (sw.length) {
+      for (const w of sw) {
+        const sp = document.createElement('span');
+        sp.className = 'lyr-w';
+        sp.dataset.wi = String(w.index);
+        sp.textContent = w.text;
+        sp.title = `${fmtSec(w.start)}–${fmtSec(w.end)}s`;
+        wrap.appendChild(sp);
+      }
+    } else {
+      const sp = document.createElement('span');
+      sp.className = 'lyr-w';
+      sp.textContent = s.text;
+      sp.dataset.sent = String(s.index);
+      wrap.appendChild(sp);
+    }
+    row.appendChild(wrap);
+    frag.appendChild(row);
+  }
+
+  if (orphanWords.length) {
+    const row = document.createElement('div');
+    row.className = 'lyr-line';
+    const wrap = document.createElement('div');
+    wrap.className = 'lyr-words';
+    for (const w of orphanWords) {
+      const sp = document.createElement('span');
+      sp.className = 'lyr-w';
+      sp.dataset.wi = String(w.index);
+      sp.textContent = w.text;
+      wrap.appendChild(sp);
+    }
+    row.appendChild(wrap);
+    frag.appendChild(row);
+  }
+
+  body.innerHTML = '';
+  body.appendChild(frag);
+  syncLyricsHighlight();
+  applyLyricsSearch();
+}
+
+function syncLyricsHighlight() {
+  const body = $('lyrics-body');
+  if (!body || !state.timeline || state.timelineFor !== state.path) return;
+  const words = state.timeline.words || [];
+  const active = state.sel.active;
+  const s = state.sel.start;
+  const e = state.sel.end;
+  body.querySelectorAll('.lyr-w[data-wi]').forEach((el) => {
+    const idx = parseInt(el.dataset.wi, 10);
+    const w = words[idx];
+    if (!active || !w) {
+      el.classList.remove('in-sel');
+      return;
+    }
+    const mid = (w.start + w.end) * 0.5;
+    const dur = Math.max(1e-6, w.end - w.start);
+    const ov = Math.max(0, Math.min(e, w.end) - Math.max(s, w.start));
+    el.classList.toggle('in-sel', (mid >= s && mid <= e) || ov / dur >= 0.5);
+  });
+}
+
+function syncLyricsDragHighlight() {
+  const body = $('lyrics-body');
+  if (!body) return;
+  const drag = state.lyricsDrag;
+  const lo = drag ? Math.min(drag.anchor, drag.cur) : -1;
+  const hi = drag ? Math.max(drag.anchor, drag.cur) : -1;
+  body.querySelectorAll('.lyr-w[data-wi]').forEach((el) => {
+    const idx = parseInt(el.dataset.wi, 10);
+    el.classList.toggle('dragging', drag != null && idx >= lo && idx <= hi);
+  });
+}
+
+function updatePlayingWordHighlight(idx) {
+  if (state.playingWordIdx === idx) return;
+  const body = $('lyrics-body');
+  if (body) {
+    if (state.playingWordIdx >= 0) {
+      const prev = body.querySelector(`.lyr-w[data-wi="${state.playingWordIdx}"]`);
+      if (prev) prev.classList.remove('playing');
+    }
+    if (idx >= 0) {
+      const next = body.querySelector(`.lyr-w[data-wi="${idx}"]`);
+      if (next) next.classList.add('playing');
+    }
+  }
+  state.playingWordIdx = idx;
+}
+
+function applyLyricsSearch() {
+  const input = $('lyrics-search');
+  const body = $('lyrics-body');
+  if (!input || !body || !state.timeline || state.timelineFor !== state.path) return;
+  const q = input.value.trim().toLowerCase();
+  const sents = state.timeline.sentences || [];
+  let firstMatch = null;
+  body.querySelectorAll('.lyr-line').forEach((row) => {
+    const si = row.dataset.sent != null ? parseInt(row.dataset.sent, 10) : -1;
+    const sent = sents[si];
+    const hit = Boolean(q) && Boolean(sent && String(sent.text || '').toLowerCase().includes(q));
+    row.classList.toggle('match', hit);
+    if (hit && !firstMatch) firstMatch = row;
+  });
+  body.querySelectorAll('.lyr-w[data-wi]').forEach((el) => {
+    const hit = Boolean(q) && q.includes((el.textContent || '').toLowerCase()) && q.length <= 4;
+    el.classList.toggle('match', hit);
+  });
+  if (firstMatch) firstMatch.scrollIntoView({ block: 'nearest' });
+}
+
+function bindLyricsPanel() {
+  const body = $('lyrics-body');
+  $('btn-timeline').addEventListener('click', () => submitTimeline(false));
+  $('btn-timeline-force').addEventListener('click', () => submitTimeline(true));
+  $('btn-lyrics-toggle').addEventListener('click', () => {
+    state.lyricsCollapsed = !state.lyricsCollapsed;
+    $('lyrics-body').hidden = state.lyricsCollapsed;
+    $('btn-lyrics-toggle').textContent = state.lyricsCollapsed ? '展开' : '收起';
+  });
+  $('lyrics-search').addEventListener('input', applyLyricsSearch);
+
+  body.addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-gen-timeline]')) {
+      submitTimeline(false);
+      return;
+    }
+    const lineBtn = ev.target.closest('.lyr-line-btn');
+    if (lineBtn && state.timeline && state.timelineFor === state.path) {
+      const si = parseInt(lineBtn.dataset.sent, 10);
+      const sent = (state.timeline.sentences || [])[si];
+      if (sent) selectTimeRange(sent.start, sent.end, { syncRef: true });
+    }
+  });
+
+  body.addEventListener('dblclick', (ev) => {
+    const wEl = ev.target.closest('.lyr-w[data-wi]');
+    if (!wEl || !state.timeline || state.timelineFor !== state.path) return;
+    const wi = parseInt(wEl.dataset.wi, 10);
+    const word = (state.timeline.words || [])[wi];
+    if (!word || word.sentence == null) return;
+    const sent = (state.timeline.sentences || [])[word.sentence];
+    if (sent) selectTimeRange(sent.start, sent.end, { syncRef: true });
+  });
+
+  body.addEventListener('pointerdown', (ev) => {
+    const wEl = ev.target.closest('.lyr-w[data-wi]');
+    if (!wEl || !state.timeline || state.timelineFor !== state.path) return;
+    if (ev.button !== 0) return;
+    const wi = parseInt(wEl.dataset.wi, 10);
+    if (!Number.isFinite(wi)) return;
+    ev.preventDefault();
+
+    if (ev.shiftKey && state.lyricsAnchor != null) {
+      const span = rangeFromWordSpan(state.timeline.words || [], state.lyricsAnchor, wi);
+      if (span) selectTimeRange(span.start, span.end, { syncRef: true });
+      return;
+    }
+    state.lyricsDrag = { anchor: wi, cur: wi };
+    syncLyricsDragHighlight();
+  });
+
+  window.addEventListener('pointermove', (ev) => {
+    if (!state.lyricsDrag) return;
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    const wEl = el && el.closest ? el.closest('#lyrics-body .lyr-w[data-wi]') : null;
+    if (!wEl) return;
+    const wi = parseInt(wEl.dataset.wi, 10);
+    if (Number.isFinite(wi) && wi !== state.lyricsDrag.cur) {
+      state.lyricsDrag.cur = wi;
+      syncLyricsDragHighlight();
+    }
+  });
+
+  const finishLyricsDrag = () => {
+    if (!state.lyricsDrag) return;
+    const { anchor, cur } = state.lyricsDrag;
+    state.lyricsDrag = null;
+    syncLyricsDragHighlight();
+    if (!state.timeline || state.timelineFor !== state.path) return;
+    state.lyricsAnchor = anchor;
+    const span = rangeFromWordSpan(state.timeline.words || [], anchor, cur);
+    if (span) selectTimeRange(span.start, span.end, { syncRef: true });
+  };
+  window.addEventListener('pointerup', finishLyricsDrag);
+  window.addEventListener('pointercancel', finishLyricsDrag);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2092,6 +3151,16 @@ function bindAll() {
   $('history-dialog').addEventListener('click', (e) => {
     if (e.target.id === 'history-dialog') $('history-dialog').hidden = true;
   });
+  document.querySelectorAll('#hist-filters button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.historyKind = btn.dataset.kind || 'all';
+      document.querySelectorAll('#hist-filters button').forEach((b) => {
+        b.classList.toggle('on', b === btn);
+      });
+      renderHistoryList();
+    });
+  });
+  $('hist-search').addEventListener('input', renderHistoryList);
   $('btn-back').addEventListener('click', () => {
     const previous = state.history.pop();
     if (previous) openFile(previous, { pushHistory: false, fromResult: true });
@@ -2240,6 +3309,7 @@ function bindAll() {
   });
 
   bindSelection();
+  bindLyricsPanel();
   bindRoll();
 
   window.addEventListener('resize', () => {

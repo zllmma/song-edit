@@ -378,6 +378,34 @@ def cmd_edit(args: argparse.Namespace) -> int:
 def cmd_transcribe(args: argparse.Namespace) -> int:
     from . import asr
 
+    if args.timeline or (args.start is None and args.end is None):
+        try:
+            result = asr.transcribe_timeline(
+                args.vocals, gpu=args.gpu, force=args.force,
+            )
+        except asr.AsrError as exc:
+            print(f"✖ {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
+        sents = result.get("sentences") or []
+        words = result.get("words") or []
+        tag = "（命中缓存）" if result.get("cached") else f"（耗时 {result.get('elapsed_s', 0)}s）"
+        print(f"✅ 整曲词轴：{len(sents)} 句 / {len(words)} 字 {tag}")
+        for s in sents[:10]:
+            print(f"  [{s['start']:6.2f} – {s['end']:6.2f}]  {s['text']}")
+        if len(sents) > 10:
+            print(f"  … 其余 {len(sents) - 10} 句省略（加 --json 查看全部）")
+        return 0
+
+    if args.start is None or args.end is None:
+        print("✖ 区间识别必须同时指定 --start 和 --end（整曲词轴请去掉两者或加 --timeline）",
+              file=sys.stderr)
+        return 1
+
     try:
         result = asr.transcribe_segment(args.vocals, args.start, args.end, gpu=args.gpu)
     except asr.AsrError as exc:
@@ -464,7 +492,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "歌曲编辑：拆轨 → 改词 / 改旋律 → 混回原曲。\n\n"
             "改词走 YingMusic（保旋律），改旋律走 SoulX-SVS（保歌词），\n"
-            "分离用 MelBandRoformer，混音用差分法（区间外逐样本不变）。"
+            "分离用 MelBandRoformer，混音默认将编辑后人声与伴奏轨相加（也支持差分模式）。"
         ),
         epilog=(
             "常用流程：\n"
@@ -473,7 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  song-edit separate --input 歌.wav --out-dir outputs/song --gpu 2\n"
             "  song-edit edit --vocals outputs/song/vocals.wav --start 69.66 --end 83.18 \\\n"
             "      --ref-text \"原词一|原词二\" --gen-text \"新词一|新词二\" --gpu 2\n"
-            "  song-edit mix --mix 歌.wav --vocals-original outputs/song/vocals.wav \\\n"
+            "  song-edit mix --vocals-original outputs/song/vocals.wav \\\n"
             "      --vocals-edited outputs/song/vocals_edited.wav \\\n"
             "      --accompaniment outputs/song/accompaniment.wav --out 成品.wav\n\n"
             "通用约定：\n"
@@ -609,28 +637,29 @@ def build_parser() -> argparse.ArgumentParser:
     # ---- mix ----
     p = sub.add_parser(
         "mix",
-        help="把编辑后的人声混回原曲",
+        help="把编辑后的人声混回成品",
         description=(
             "两种模式：\n"
-            "  delta  原曲 + (编辑后人声 − 原始人声)，区间外逐样本不变（默认，推荐）\n"
-            "  stems  编辑后人声×增益 + 伴奏×增益，适合同时重调平衡"
+            "  stems  编辑后人声×增益 + 伴奏×增益（默认，推荐）\n"
+            "  delta  原曲 + (编辑后人声 − 原始人声)，区间外逐样本不变"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "例子（delta，推荐）：\n"
-            "  song-edit mix --mix 原曲.wav \\\n"
+            "例子（stems，默认）：\n"
+            "  song-edit mix \\\n"
             "      --vocals-original outputs/song/vocals.wav \\\n"
             "      --vocals-edited   outputs/song/vocals_edited.wav \\\n"
             "      --accompaniment   outputs/song/accompaniment.wav \\\n"
             "      --out 成品.wav\n\n"
             "说明：\n"
-            "  * delta 模式会用最小二乘从 (人声+伴奏) 与 原曲 反推尺度，\n"
-            "    所以分离时是否降过增益都不需要手动补偿\n"
-            "  * --accompaniment 只用于估尺度；不提供时按 1.0 处理\n"
+            "  * --accompaniment 留空时自动找 vocals-original 同目录的 accompaniment.wav\n"
+            "  * stems 模式可配合 --vocal-gain / --accomp-gain 分别调人声与伴奏音量\n"
+            "  * delta 模式需要额外传入 --mix 原曲.wav\n"
             "  * 峰值超过 --ceiling 时整体降增益，不做硬限幅"
         ),
     )
-    p.add_argument("--mix", required=True, metavar="WAV", help="原始混音")
+    p.add_argument("--mix", default=None, metavar="WAV",
+                   help="原始混音（delta 模式必填；stems 模式可不填）")
     p.add_argument("--vocals-original", required=True, metavar="WAV",
                    help="原始人声轨（分离产物）")
     p.add_argument("--vocals-edited", required=True, metavar="WAV",
@@ -638,9 +667,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", metavar="PATH",
                    help="成品输出路径（默认 outputs/<歌名>/mixes/<时间戳>_mix_<hash>/final_mix.wav）")
     p.add_argument("--accompaniment", metavar="WAV",
-                   help="伴奏轨，仅用于 delta 模式自动估计尺度")
-    p.add_argument("--mode", choices=["delta", "stems"], default="delta",
-                   help="delta=只加人声变化量（默认）；stems=两轨直接相加")
+                   help="伴奏轨（留空时自动使用 vocals-original 同目录的 accompaniment.wav）")
+    p.add_argument("--mode", choices=["stems", "delta"], default="stems",
+                   help="stems=编辑后人声与伴奏相加（默认，推荐）；delta=原曲叠加人声变化量")
     p.add_argument("--scale", type=float, metavar="S",
                    help="手动指定人声→混音的尺度，覆盖自动估计")
     p.add_argument("--vocal-gain", type=float, default=0.0, metavar="DB",
@@ -681,21 +710,24 @@ def build_parser() -> argparse.ArgumentParser:
     # ---- transcribe ----
     p = sub.add_parser(
         "transcribe",
-        help="识别一段人声唱的是什么词",
+        help="识别人声唱的是什么词（区间或整曲字级词轴）",
         description=(
-            "用 FireRedASR2S 把一段人声转成文字，改词时可以直接当「原词」用。\n"
-            "只开 VAD + ASR，输出没有标点；连续唱的一段会是一行。"
+            "用 FireRedASR2S 把人声转成文字。\n"
+            "传 --start/--end 识别单个区间；传 --timeline（或省略起止时间）生成整曲字级时间轴并缓存。"
         ),
         epilog=(
             "例子：\n"
             "  song-edit transcribe --vocals stems/vocals.wav --start 69.66 --end 83.18\n"
-            "  song-edit transcribe ... --json"
+            "  song-edit transcribe --vocals stems/vocals.wav --timeline\n"
+            "  song-edit transcribe --vocals stems/vocals.wav --timeline --force --json"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--vocals", required=True, metavar="WAV", help="纯人声文件")
-    p.add_argument("--start", type=float, required=True, metavar="SEC", help="区间起点（秒）")
-    p.add_argument("--end", type=float, required=True, metavar="SEC", help="区间终点（秒）")
+    p.add_argument("--start", type=float, default=None, metavar="SEC", help="区间起点（秒）")
+    p.add_argument("--end", type=float, default=None, metavar="SEC", help="区间终点（秒）")
+    p.add_argument("--timeline", action="store_true", help="生成整曲字级时间轴并缓存")
+    p.add_argument("--force", action="store_true", help="忽略缓存重新识别（仅 --timeline）")
     p.add_argument("--gpu", type=int, metavar="N", help="绑定物理 GPU 编号")
     p.add_argument("--json", action="store_true", help="输出完整结果（JSON）")
     p.set_defaults(func=cmd_transcribe)
