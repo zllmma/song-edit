@@ -14,8 +14,17 @@ from __future__ import annotations
 import math
 from typing import Any
 
-ACTIONS = ("lyric", "melody", "select", "trim", "separate", "mix", "none")
+ACTIONS = ("lyric", "melody", "beautify", "technique", "stretch", "select", "trim", "separate", "mix", "none")
 MELODY_MODES = ("transpose", "invert", "retrograde", "notes")
+BEAUTIFY_CATEGORIES = ("all", "pitch", "rhythm", "technique", "timbre")
+TECHNIQUE_MODES: dict[str, tuple[str, ...]] = {
+    "vibrato": ("add", "reduce"),
+    "glissando": ("up", "down", "smooth"),
+    "pitch_stabilize": ("stabilize",),
+    "onset": ("soft", "punch"),
+    "breath": ("reduce", "boost"),
+    "sibilance": ("deess",),
+}
 MIX_MODES = ("stems", "delta")
 TRIM_THRESHOLDS = (-40, -32, -48)
 MAX_SEMITONES = 24
@@ -99,6 +108,95 @@ def _normalize_mix(raw: dict, can_mix: bool) -> dict[str, Any]:
     if abs(vg) > MAX_GAIN_DB or abs(ag) > MAX_GAIN_DB:
         raise PlanError(f"混音增益不能超过 ±{MAX_GAIN_DB:g} dB")
     return {"mode": mode, "vocal_gain": round(vg, 2), "accomp_gain": round(ag, 2)}
+
+
+def _normalize_beautify(raw: dict) -> dict[str, Any]:
+    b = raw.get("beautify")
+    if b is None:
+        return {"category": "all", "issue_ids": None, "revert": False}
+    if not isinstance(b, dict):
+        raise PlanError("beautify 要给对象：{category: 'all'|'pitch'|'rhythm'|'technique'|'timbre', issue_ids?: [...], revert?: false}")
+    cat = str(b.get("category") or "all").strip().lower()
+    if cat not in BEAUTIFY_CATEGORIES:
+        raise PlanError(f"beautify.category 必须是 {BEAUTIFY_CATEGORIES} 之一，收到 {cat!r}")
+    raw_ids = b.get("issue_ids")
+    issue_ids: list[str] | None = None
+    if raw_ids is not None:
+        if not isinstance(raw_ids, (list, tuple)):
+            raise PlanError("beautify.issue_ids 必须是字符串数组")
+        issue_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+    revert = b.get("revert", False)
+    if not isinstance(revert, bool):
+        raise PlanError(f"beautify.revert 必须是布尔值，收到 {revert!r}")
+    return {"category": cat, "issue_ids": issue_ids, "revert": revert}
+
+
+def _normalize_technique(raw: dict) -> dict[str, Any]:
+    t = raw.get("technique")
+    if not isinstance(t, dict):
+        raise PlanError(
+            "technique 要给对象：{technique: 'vibrato'|'glissando'|'pitch_stabilize'|'onset'|'breath'|'sibilance', "
+            "mode?: ..., strength?: 0.05..1.0}"
+        )
+    tech = str(t.get("technique") or t.get("kind") or "").strip().lower()
+    if tech not in TECHNIQUE_MODES:
+        raise PlanError(f"technique.technique 必须是 {tuple(TECHNIQUE_MODES)} 之一，收到 {tech!r}")
+    allowed = TECHNIQUE_MODES[tech]
+    mode = str(t.get("mode") or allowed[0]).strip().lower()
+    if mode not in allowed:
+        raise PlanError(f"技巧 {tech} 的 mode 必须是 {allowed} 之一，收到 {mode!r}")
+    strength = _as_float(t.get("strength", 0.65), "technique.strength")
+    if strength < 0.05 or strength > 1.0:
+        raise PlanError(f"technique.strength 必须在 0.05..1.0 之间，收到 {strength}")
+    rate_hz = _as_float(t.get("rate_hz", 5.4), "technique.rate_hz")
+    if rate_hz < 3.0 or rate_hz > 8.5:
+        raise PlanError(f"technique.rate_hz 必须在 3.0..8.5 Hz 之间，收到 {rate_hz}")
+    semitones = _as_float(t.get("semitones", 1.8), "technique.semitones")
+    if semitones < 0.3 or semitones > 5.0:
+        raise PlanError(f"technique.semitones 必须在 0.3..5.0 半音之间，收到 {semitones}")
+    return {
+        "technique": tech,
+        "mode": mode,
+        "strength": round(strength, 3),
+        "rate_hz": round(rate_hz, 2),
+        "semitones": round(semitones, 2),
+    }
+
+
+def _normalize_stretch(raw: dict) -> dict[str, Any]:
+    s = raw.get("stretch")
+    if not isinstance(s, dict):
+        raise PlanError(
+            "stretch 要给对象：{delta_beats?: 数字, delta_sec?: 数字, sync_accompaniment?: true, word_text?: ...}"
+        )
+    raw_beats = s.get("delta_beats")
+    raw_sec = s.get("delta_sec")
+    if raw_beats is None and raw_sec is None:
+        raise PlanError("stretch 必须提供 delta_beats（增减拍数）或 delta_sec（增减秒数）")
+    delta_beats: float | None = None
+    delta_sec: float | None = None
+    if raw_beats is not None:
+        delta_beats = _as_float(raw_beats, "stretch.delta_beats")
+        if abs(delta_beats) < 0.05 or delta_beats < -8.0 or delta_beats > 16.0:
+            raise PlanError(f"stretch.delta_beats 必须在 [-8, 16] 且非 0，收到 {delta_beats}")
+    if raw_sec is not None:
+        delta_sec = _as_float(raw_sec, "stretch.delta_sec")
+        if abs(delta_sec) < 0.02 or delta_sec < -10.0 or delta_sec > 20.0:
+            raise PlanError(f"stretch.delta_sec 必须在 [-10, 20] 且绝对值 >=0.02，收到 {delta_sec}")
+    sync_acc = s.get("sync_accompaniment", True)
+    if not isinstance(sync_acc, bool):
+        raise PlanError(f"stretch.sync_accompaniment 必须是布尔值，收到 {sync_acc!r}")
+    protect = s.get("protect_consonant", True)
+    if not isinstance(protect, bool):
+        raise PlanError(f"stretch.protect_consonant 必须是布尔值，收到 {protect!r}")
+    word_text = str(s.get("word_text") or "").strip() or None
+    return {
+        "delta_beats": round(delta_beats, 3) if delta_beats is not None else None,
+        "delta_sec": round(delta_sec, 4) if delta_sec is not None else None,
+        "sync_accompaniment": sync_acc,
+        "protect_consonant": protect,
+        "word_text": word_text,
+    }
 
 
 def _lines(value: Any) -> list[str]:
@@ -281,6 +379,9 @@ def normalize(
         "interval": resolved_interval,
         "lyric": None,
         "melody": None,
+        "beautify": None,
+        "technique": None,
+        "stretch": None,
         "trim": None,
         "separate": None,
         "mix": None,
@@ -315,6 +416,23 @@ def normalize(
                 plan["warnings"].append(
                     f"新音高 {lo}–{hi} 接近 MIDI 边界，生成可能失败"
                 )
+
+    elif action == "beautify":
+        plan["beautify"] = _normalize_beautify(raw)
+
+    elif action == "technique":
+        if resolved_interval is None or (resolved_interval[1] - resolved_interval[0]) < 0.05:
+            raise PlanError("action=technique 需要先有选中区间（先调 get_timeline/set_interval 或传入 interval）")
+        if (resolved_interval[1] - resolved_interval[0]) > 60.0:
+            raise PlanError("单次技巧处理选区不能超过 60 秒，请缩小区间")
+        plan["technique"] = _normalize_technique(raw)
+
+    elif action == "stretch":
+        if resolved_interval is None or (resolved_interval[1] - resolved_interval[0]) < 0.05:
+            raise PlanError("action=stretch 需要先有选中区间（单个字或片段的 [start, end]）")
+        if (resolved_interval[1] - resolved_interval[0]) > 30.0:
+            raise PlanError("单次节拍伸缩选区不能超过 30 秒，请定位到具体字或短句")
+        plan["stretch"] = _normalize_stretch(raw)
 
     elif action == "select":
         if resolved_interval is None or (resolved_interval[1] - resolved_interval[0]) < 0.05:

@@ -1,11 +1,13 @@
 # song-edit
 
-用多个开源歌声模型编辑一首歌：**拆轨 → 改词 / 改旋律 → 混回原曲**。
+用多个开源歌声模型与多轨工作台编辑一首歌：**分轨 → 连续编辑（改词 / 改旋律 / 歌声美化 / 技巧 / 节拍伸缩）→ 实时混听 → 按需导出**。
 
+- 拆**人声 / 伴奏** → MelBandRoformer
+- 拆**6 轨乐器 & MIDI** → BS-RoFormer-SW（默认，缺权重自动回退 HTDemucs-6s）+ Basic Pitch
 - 改**歌词**（保旋律）→ YingMusic-Singer-Plus
 - 改**旋律**（保歌词）→ SoulX-Singer（SVS，谱驱动）
-- 拆**人声 / 伴奏** → MelBandRoformer
-- 混**回成品** → 人声 + 伴奏轨合成（默认 `stems`，可选差分 `delta`）
+- **歌声美化 / 选区技巧 / 节拍伸缩** → RMVPE + FireRedVAD + NSF-HiFiGAN / 纯 CPU WSOLA（人声与立体声伴奏同步拉伸）
+- **实时混听与导出** → 工作台双轨流式实时混音，点击「导出」按需合成成品（统一 `stems` 模式，CLI 亦保留可选 `delta`）
 
 主包保持 **torch-free**：所有模型推理都在 `envs/<env>` 的子进程里跑，
 通过文件交换数据。原因见下方「设计取舍」。
@@ -14,13 +16,18 @@
 
 ## 能力矩阵
 
-| 操作 | 后端 | 输入 | 输出 |
+| 操作 | 后端 / 环境 | 输入 | 输出 |
 |---|---|---|---|
-| 改词 | YingMusic | 人声片段 + 原词 + 新词 | 改词后人声 |
-| 改旋律 | SoulX-SVS | 人声片段 + 旋律计划 | 改旋律后人声 |
-| 分离 | MelBandRoformer | 混音 | vocals.wav / accompaniment.wav |
-| 混音 | 纯 DSP | 编辑后人声 + 伴奏（或原曲差分） | 成品 |
-| 一句话填表 | DeepSeek + 上面两个模型 | 一句自然语言 | 填好的表单参数 |
+| 人声 / 伴奏分离 | MelBandRoformer（`yingmusic`） | 混音 | `vocals.wav` / `accompaniment.wav` |
+| 6 轨乐器分离 & MIDI | BS-RoFormer-SW（`yingmusic`，回退 `separate` HTDemucs-6s）+ Basic Pitch | 混音 / 伴奏 | bass / drums / guitar / piano / other 音轨与 MIDI |
+| 词级识别与断句 | FireRedASR2S（`asr`） | 人声 | 词级时间戳 + 分句歌词 |
+| 改词 | YingMusic（`yingmusic`） | 人声片段 + 原词 + 新词 | 改词后人声 |
+| 改旋律 | SoulX-SVS（`soulx`） | 人声片段 + 旋律计划 | 改旋律后人声 |
+| 歌声检错与修复 | RMVPE / FireRedVAD / NSF-HiFiGAN（`stars`） | 整曲人声 + 勾选问题 | 修复后人声（增量叠加，不覆盖已有编辑） |
+| 选区歌唱技巧 | NSF-HiFiGAN / 局部 DSP（`stars`） | 选区 + 技巧参数 | 颤音 / 滑音 / 稳音高 / 起音 / 气声 / 去齿音 |
+| 字/词节拍伸缩 | WSOLA（主环境纯 CPU） | 单字或选区 + 拍数/秒数 | 同步拉伸的人声、立体声伴奏与 F0/歌词时间轴 |
+| 混音 / 导出 | 纯 DSP（主环境） | 编辑后人声 + 伴奏 | 实时双轨混听 + 按需导出成品 WAV |
+| AI 助手 | DeepSeek + 上述工具 | 自然语言指令 | 自动解析为改词 / 改旋律 / 美化 / 技巧 / 伸缩计划 |
 
 ---
 
@@ -41,14 +48,26 @@ uv sync --extra dsp --extra gui         # 再加：web 界面
 ### 2. 模型专用环境（每个上游库一个）
 
 ```bash
-envs/install.sh yingmusic    # 改词 + 分离（torch 2.6 + cu124）
+envs/install.sh yingmusic    # 改词 + 人声分离 + BS-RoFormer-SW 6 轨分离（torch 2.6 + cu124）
 envs/install.sh soulx        # 改旋律（torch 2.2 + cu121）
+envs/install.sh asr          # FireRedASR2S 歌词识别与词级对齐（torch 2.10）
+envs/install.sh separate     # HTDemucs-6s 回退分离 + Basic Pitch 非人声转 MIDI（torch 2.6）
+envs/install.sh stars        # 歌声美化（RMVPE / 技巧检测 / FireRedVAD / NSF-HiFiGAN，torch 2.1 + cu118）
 envs/verify.sh               # 验收：版本 / CUDA / smoke imports
 ```
 
-### 3. 权重
+### 3. 前端构建（Web 工作台必需）
 
-权重放在仓库根的 `pretrained/`（约 42G，已被 `.gitignore` 排除）：
+Web 工作台采用 Vue 3 + TypeScript + Vite（位于 `src/song_edit/frontend/`），构建产物 `dist/` 不入库，首次启动或修改前端代码前先编译：
+
+```bash
+npm --prefix src/song_edit/frontend install
+npm --prefix src/song_edit/frontend run build
+```
+
+### 4. 权重
+
+权重放在仓库根的 `pretrained/`（约 44G，已被 `.gitignore` 排除）：
 
 ```bash
 scripts/models.py status     # 哪些模型就位、多大、软链是否正常
@@ -56,7 +75,7 @@ scripts/models.py plan       # 缺什么就输出 sudo + hf download 命令
 scripts/models.py link       # 建立上游期望的相对路径软链
 ```
 
-### 4. 上游源码
+### 5. 上游源码
 
 `libs/` 下是 5 个 git clone，按 commit 钉版本：
 
@@ -109,13 +128,14 @@ song-edit melody ... --dry-run                     # 只算不合成，打印音
 
 ---
 
-## GUI
+## GUI（Studio 多轨工作台）
 
-除了命令行，还有一套本地 web 界面：波形上拖区间、填词、拖音符、A/B 试听、一键混音。
+除了命令行，项目内置一套基于 Vue 3 + TypeScript + FastAPI 的本地多轨 Web 工作台，支持上传整首歌后的全流程连续编辑、版本回退与实时双轨混听。
 
 ```bash
-uv sync --extra dsp --extra gui    # 注意两个都要写；或 uv pip install -e ".[dsp,gui]"
-song-edit gui                      # 默认 http://127.0.0.1:8770/
+uv sync --extra dsp --extra gui              # 注意两个都要写；或 uv pip install -e ".[dsp,gui]"
+npm --prefix src/song_edit/frontend run build # 如尚未构建 dist/
+song-edit gui                                # 默认 http://127.0.0.1:8770/
 ```
 
 **远程使用**（GPU 在服务器、人在别处）——服务默认只绑 `127.0.0.1`，
@@ -135,44 +155,37 @@ ssh -L 8770:127.0.0.1:8770 user@server   # 在本地机器上执行
 | `--host 0.0.0.0` | 明示对外暴露（没有鉴权，只在可信内网用） |
 | `--jobs N` | 同时跑几个生成任务（默认 1，串行最省显存） |
 
-界面里能做的事：
+工作台核心能力：
 
-- **找文件**：「浏览」弹窗可以直接输入路径跳转，范围默认是项目目录 + 家目录
-- **选区间**：全曲概览 + 选区细节两级波形，拖动两端调整；也可以直接在
-  「起」「止」两个框里输入秒数，和波形双向同步。超 2–15 秒标红并提示差多少
-- **改词**：原词 / 新词按行输入，句数不一致立刻提示。原词旁边有「自动识别」，
-  用 FireRedASR2S 把这段唱的什么词识别出来直接填进去，标点模型会顺手断好句
-  （首次加载模型约 35 秒）；
-  生成后原句 / 新句并排试听
-- **改旋律**：先「分析」抽出谱面（25 音节 / 29 音符槽），再在钢琴卷帘上竖直拖音符，
-  或者用移调 / 反转 / 倒序；拖完点生成才真正调用模型
-- **旋律曲线**：改旋律完成后可画一张三线图——原曲 / 期望 / 实际，并给出
-  跟随度统计（平均偏差几个半音、多少比例落在 ±0.5 内）
-- **AI 指令**：选区旁边一个输入框，用一句话说怎么改（「升高三度」「改成夜来风雨声」），
-  模型自己决定要不要先识别唱词 / 分析谱面，然后把参数填进下面两张表单——
-  生成还是你自己点。见下方「AI 助手」
-- **混音**：默认用 `stems`（编辑后人声 + 伴奏）直接合成并可微调两轨增益，也支持切到 `delta` 差分模式
-- **历史**：顶栏「历史」列出所有运行记录（分离 / 改词 / 改旋律 / 混音），
-  每条可试听、可在波形里打开。读 `outputs/index.jsonl`，不扫盘
+- **自动预处理与多轨可视化**：上传歌曲后自动完成人声/伴奏分离、词级歌词对齐、F0/音符提取与问题检测，并可展开 6 轨乐器（Bass / Drums / Guitar / Piano / Other）波形及对应非人声 MIDI 钢琴卷帘/鼓谱；全曲缩略图 + 局部缩放画布联动。
+- **拖拽选区与歌词联选**：在画布直接拖选时间区间，或在侧边歌词栏点击单句、跨词拖拽选区，画布与选区实时同步。
+- **歌声检错与增量修复**：自动标出音准偏差、节奏偏拍、气声/颤音等问题；勾选问题执行修复时基于当前活跃人声增量处理，不会覆盖之前做过的改词、改旋律、技巧或伸缩修改。
+- **选区歌唱技巧**：选中片段后可直接施加 6 类局部技巧——颤音（增强/减弱）、滑音（上滑/下滑/平滑）、稳音高、起音（柔化/冲击）、气声（减弱/增强）、去齿音；音高类仅在选区内做 NSF-HiFiGAN 重合成，波形类做平滑淡入淡出处理，选区外保持原样。
+- **字/词 WSOLA 节拍伸缩**：在「节拍伸缩」面板按字或选区设置拍数/秒数增减，纯 CPU 同步拉伸人声（带辅音起音保护）与立体声伴奏，并同步重映射 F0、歌词时间轴与音符时长。
+- **局部改词与改旋律**：支持 YingMusic 局部改词与 SoulX-SVS 局部改旋律（移调 / 反转 / 倒序 / 钢琴卷帘逐音符拖拽）。
+- **DAW 实时双轨混听与按需导出**：播放端采用双路 HTTP Range 流式 `<audio>` 接入共享 Web Audio `GainNode` 实时混听——切换版本秒起播，支持 **混音 / 只听人声 / 只听伴奏** 监听切换和实时人声/伴奏 dB 推子；编辑过程不再每次重混全曲，确认满意后点击 **「↓ 导出」** 按需离线合成并下载成品 WAV。
+- **连续编辑与版本回退**：每次编辑操作都会生成一条不可变版本快照（记录人声、伴奏状态与对应参数/歌词/F0），可在版本列表中随时切换对比、**一键「↺ 回退」到任意历史版本或原始版本**（回退不会删除既有版本记录）。
+- **AI 助手**：内嵌对话面板，支持自然语言解析为改词、改旋律、歌声美化、选区技巧或节拍伸缩操作，支持中途点击停止取消生成。见下方「AI 助手」。
 
-前端是手写的原生 JS，没有 npm 依赖，也不从 CDN 拉资源，所以内网断网可用。
-任务是服务端排队执行的，关掉网页不会中断正在跑的任务。
+任务在服务端排队执行，关掉网页不会中断正在运行的任务。
 
 ---
 
 ## AI 助手
 
-选好区间后，在左侧指令框里说一句话，模型把它翻译成表单参数：
+选好区间（或针对整曲）后，在工作台 AI 面板里说一句话，模型会按需调用只读分析工具并翻译成可校验的编辑计划：
 
 ```
 「升高三度，唱得更激昂」      → 改旋律 · 整体移调 +3 半音
 「改成夜来风雨声花落知多少」  → 改词（原词自动用识别结果补齐）
 「把这两句倒过来唱」          → 改旋律 · 音高倒序
-「第三根柱子抬两个半音」      → 先分析谱面，再逐个音符槽改
-「你觉得该怎么改？」          → 不动表单，直接回答
+「把这段加一点自然颤音」      → 选区技巧 · vibrato / add
+「把“天使”拉长半拍」          → 节拍伸缩 · WSOLA +0.5 拍（同步伴奏）
+「把跑调的地方修一下」        → 歌声美化 · 勾选音准问题增量修复
+「你觉得该怎么改？」          → 不生成操作计划，直接回答
 ```
 
-生成仍然由你自己点按钮。
+生成前可查看解析结果与参数，确认后再执行；对话生成中可随时点击停止按钮中断。
 
 ### 配置
 
@@ -258,16 +271,20 @@ song-edit/
 │   ├── score.py        SoulX 谱（metadata）读写 + 音节分组
 │   ├── melody.py       旋律变换（transpose/invert/retrograde/notes）
 │   ├── yingmusic.py    改词后端（子进程）
-│   ├── separate.py     分离后端（子进程）
-│   ├── mix.py          差分混音
+│   ├── separate.py     分离后端（MelBandRoformer + BS-RoFormer-SW / HTDemucs-6s）
+│   ├── stem_midi.py    非人声乐器轨转 MIDI（Basic Pitch）
+│   ├── beautify.py     歌声美化（检错 / 修复 / 选区技巧 / 纯 CPU WSOLA 伸缩）
+│   ├── mix.py          混音（stems / delta）
 │   ├── pipeline.py     edit_vocals / edit_melody
 │   ├── backends/       soulx_svs.py 等
-│   ├── gui/            web 界面：app.py（FastAPI）+ jobs.py（子进程队列）+ static/
+│   ├── agent/          DeepSeek 编辑助手（loop / plan / prompt / tools）
+│   ├── gui/            FastAPI 工作台：app.py + studio.py + versions.py + jobs.py
+│   ├── frontend/       Vue 3 + TypeScript + Vite 多轨 Studio 工作台源码
 │   └── cli.py          命令行
 ├── envs/               每个上游库一个 venv（见 envs/README.md）
 ├── libs/               上游源码（gitignore，按 libs.lock.json 钉版本）
-├── pretrained/         模型权重 42G（gitignore）
-├── workers/            在某个 env 内执行的入口脚本
+├── pretrained/         模型权重 ~44G（gitignore）
+├── workers/            在各 env 内执行的推理脚本（beautify / bsroformer / demucs / midi 等）
 ├── scripts/            辅助工具
 ├── models.lock.json    权重清单
 └── libs.lock.json      上游库版本锁
@@ -313,10 +330,10 @@ outputs/
 ## 测试
 
 ```bash
-.venv/bin/python tests/run_all.py     # 37 项，不需要 pytest / GPU
+.venv/bin/python tests/run_all.py     # 120 项（含前端 timeMap 回归测试），不需要 pytest / GPU
 ```
 
-覆盖：音频处理、区间校验、旋律变换、音节分组、后端参数构造。
+覆盖：音频处理、区间校验、旋律变换、音节分组、后端参数构造、歌声美化/技巧/WSOLA 逻辑、Studio API 与版本回退、Agent 计划校验、时间轴映射回归测试。
 真实推理不在测试里（需要 GPU + 权重）。
 
 ---
@@ -352,9 +369,8 @@ GUI 完全可以 `import song_edit.pipeline` 直接调（主包 torch-free，没
 顺带一个结论：编辑前把选区贴到发声边界（界面上的「✂ 去首尾静音」）比留一段
 空白更好，留多少都会被裁掉再补回来。
 
-**为什么保留 `stems` 和 `delta` 两种混音模式？**
-默认 `stems` 直接将编辑后人声与伴奏相加，能直观调节人声/伴奏增益且音色融合更自然；
-若要求编辑区间外与原曲逐样本严格一致，可显式切到 `delta`（`out = 原曲 + (编辑后人声 − 原始人声)`）。
+**为什么工作台将「连续编辑」与「导出混音」解耦？**
+如果每次小改动（修一个音、加一段颤音、拉长半拍）都离线重混整首 4 分钟音频并整文件拉取解码，既耗时又会在版本切换时明显卡顿。现在工作台按 DAW 思路运作：编辑阶段只写入当前版本的 `vocals.wav`（若做了节拍伸缩则同步保存 `accompaniment.wav`），播放端直接用两路 HTTP 206 Range 流式 `<audio>` 进 Web Audio `GainNode` 实时混听（秒起播、实时调人声/伴奏 dB、随时切换单听人声/伴奏）；确认定稿后再点「↓ 导出」按需生成并下载成品 WAV（按当前版本与推子增益缓存）。CLI 仍保留 `stems`（默认）与 `delta` 两种混音模式。
 
 **为什么 AI 只填表、不自动执行？**
 一次合成几十秒到几分钟，而且「好不好听」只能靠耳朵判断，没有可自动化的验收标准。
@@ -376,7 +392,6 @@ GUI 完全可以 `import song_edit.pipeline` 直接调（主包 torch-free，没
 - 单音符槽的大幅跳变会被模型平滑（实测写 +13 半音只出 +1.1），
   `--max-jump` 默认 7 半音会告警。
 - SVS 输出 24kHz，拼接前会重采样到目标采样率。
-- 编辑期间不改歌词/节奏的对应关系，新词字数应与原词接近。
-- 只支持单区间编辑；多区间需要多次调用再自行合并。
-- AI 助手只解析不执行，也不校验「改完好不好听」；区间是否选对、当前文件是不是
-  分离后的人声，都按人工已确认处理。
+- 改词期间不改变字/节奏的大致对应关系，新词字数应与原词接近（如需单独延长/缩短某个字的时长，可配合「节拍伸缩」）。
+- CLI 命令行单次调用面向单区间；连续多步编辑与版本回退请在 Web 工作台进行。
+- AI 助手只生成计划不自动替代人工验收，也不校验「改完好不好听」。

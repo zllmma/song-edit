@@ -1,0 +1,31 @@
+# 歌声美化（libs/huawei_beautify_project）推理依赖
+# 整合了 FireRedASR2/FireRedVAD 与 STARS/RMVPE/NSF-HiFiGAN 所需运行库
+setuptools<81
+wheel
+torch==2.1.0+cu118
+torchaudio==2.1.0+cu118
+transformers==4.51.3
+numpy==1.26.1
+cn2an==0.5.23
+kaldiio==2.18.0
+kaldi_native_fbank==1.15
+sentencepiece==0.1.99
+soundfile==0.12.1
+textgrid
+peft>=0.13.2
+pyworld
+pyyaml
+matplotlib
+librosa
+mir_eval
+pretty_midi
+pyloudnorm
+scikit-image
+g2p_en
+einops
+webrtcvad
+praat-parselmouth
+torchmetrics
+pydub
+pypinyin
+jieba

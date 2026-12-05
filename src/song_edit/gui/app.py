@@ -1,223 +1,137 @@
-"""FastAPI 应用：把 song_edit 的能力包成一组 HTTP 接口。
+"""song-edit Studio FastAPI 应用。
 
-设计上刻意「薄」：区间长度、句子数、旋律参数这些语义校验全交给 CLI，
-这里只负责三件事——路径白名单、任务排队、文件流。这样规则只有一处，
-不会出现界面放过了、命令行报错的割裂感。
-
-前端在 static/ 下，纯原生 JS，没有构建步骤也不引 CDN，内网断网可用。
+在 VocalStudio（song-beautify-demo）工作台接口契约的基础上，融合 song-edit 的
+分轨（MelBandRoformer）、词轴（FireRedASR2S）、局部改词（YingMusic）、
+局部改旋律（SoulX-SVS）、混音（stems/delta）以及 DeepSeek 编辑助手 Agent，
+并托管 ``src/song_edit/frontend/dist`` Vue SPA。
 """
 from __future__ import annotations
 
 import asyncio
 import json
-import mimetypes
-import re
-import subprocess
-import sys
-import threading
-import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Dict, List, Optional
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.staticfiles import StaticFiles
 
-from .. import asr, audio, curve, pipeline, score as score_mod, workspace
+from .. import audio as audio_mod, beautify
 from ..agent import AgentError, DeepSeekLLM, SegmentTools, describe as agent_describe, run_chat
-from .jobs import REPO, JobError, JobManager
+from . import versions
+from .jobs import REPO, JobManager
+from .studio import (
+    StudioManager,
+    StudioOps,
+    parse_bpm,
+    parse_multipart_form,
+    parse_time_signature,
+    sentences_to_timeline,
+)
 
-AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif"})
+FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
-_GPU_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+
+class SPAStaticFiles(StaticFiles):
+    """Vue History 路由：静态文件不存在时回退到 index.html（不拦截 /api）。"""
+
+    async def get_response(self, path: str, scope):
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code != 404 or path.startswith("api/") or path == "api":
+                raise
+            return await super().get_response("index.html", scope)
 
 
-# 请求体模型必须是模块级：本文件开了 `from __future__ import annotations`，
-# 注解是字符串，FastAPI 靠模块全局命名空间解析；定义在 create_app 里会解析失败，
-# 表现是 body 被当成 query 参数，报 "Field required"。
-class ProbeIn(BaseModel):
-    path: str
-    n: int = 2000
+class AnalyzeBody(BaseModel):
+    detect: str = "algorithm"
 
 
-class PeaksIn(BaseModel):
-    path: str
+class FixBody(BaseModel):
+    issue_ids: List[str] = Field(default_factory=list)
+
+
+class TechniqueBody(BaseModel):
     start: float
     end: float
-    n: int = 1600
+    technique: str
+    mode: Optional[str] = None
+    strength: float = Field(default=0.65, ge=0.05, le=1.0)
+    rate_hz: float = Field(default=5.4, ge=3.0, le=8.5)
+    semitones: float = Field(default=1.8, ge=0.3, le=5.0)
 
 
-class JobIn(BaseModel):
-    kind: str
-    params: dict[str, Any]
-
-
-class CurveIn(BaseModel):
-    output: str
-
-
-class TrimIn(BaseModel):
-    path: str
+class StretchBody(BaseModel):
     start: float
     end: float
-    threshold_db: float = -40.0
-    margin_ms: float = 20.0
+    delta_beats: Optional[float] = Field(default=None, ge=-8.0, le=16.0)
+    delta_sec: Optional[float] = Field(default=None, ge=-10.0, le=20.0)
+    bpm: Optional[float] = Field(default=None, ge=30.0, le=300.0)
+    sync_accompaniment: bool = True
+    protect_consonant: bool = True
+    word_text: Optional[str] = None
 
 
-class TimelineIn(BaseModel):
-    path: str
+class MixParamsBody(BaseModel):
+    vocal_gain: float = Field(default=0.0, ge=-24.0, le=24.0)
+    accomp_gain: float = Field(default=0.0, ge=-24.0, le=24.0)
 
 
-class HistoryDetailIn(BaseModel):
-    out: str
-
-
-def _hydrate_melody_slots(manifest: dict[str, Any]) -> dict[str, Any]:
-    """为旧的改旋律 manifest 补齐 slots，方便历史回顾画钢琴卷帘。"""
-    if manifest.get("slots") or not ("syllables" in manifest or "plan" in manifest):
-        return manifest
-
-    out = dict(manifest)
-    artifacts = manifest.get("artifacts") or {}
-    pre_dir = artifacts.get("pre")
-    target_path = artifacts.get("target")
-    if pre_dir and target_path:
-        pre_meta = Path(pre_dir) / "metadata.json"
-        target_file = Path(target_path)
-        if pre_meta.is_file() and target_file.is_file():
-            try:
-                orig_segs = json.loads(pre_meta.read_text(encoding="utf-8"))
-                targ_segs = json.loads(target_file.read_text(encoding="utf-8"))
-                if orig_segs and targ_segs:
-                    orig_score = score_mod.parse_segment(orig_segs[0])
-                    targ_score = score_mod.parse_segment(targ_segs[0])
-                    targ_pitches = targ_score.token_pitches
-                    if len(orig_score.token_pitches) == len(targ_pitches):
-                        tok_map = dict(enumerate(targ_pitches))
-                        out["slots"] = pipeline._slot_rows(orig_score, tok_map)
-                        return out
-            except Exception:                               # noqa: BLE001 —— 缓存损坏时降级走 syllables
-                pass
-
-    syllables = manifest.get("syllables") or []
-    out["slots"] = [
-        {
-            "i": k,
-            "tok": k,
-            "syl": int(s.get("i", k)),
-            "text": str(s.get("text", "")),
-            "orig": int(s["orig"]),
-            "new": int(s["new"]),
-        }
-        for k, s in enumerate(syllables)
-        if isinstance(s, dict) and "orig" in s and "new" in s
-    ]
-    return out
-
-
-class AgentIn(BaseModel):
-    """一句指令。history 只放纯文本，见 agent/loop.py 里的说明。"""
-
-    path: str
-    start: float | None = None
-    end: float | None = None
+class ChatBody(BaseModel):
     message: str
-    history: list[dict[str, Any]] = Field(default_factory=list)
-    gpu: int | None = None
-    can_mix: bool = False
+    history: List[Dict[str, Any]] = Field(default_factory=list)
+    selection: Optional[List[float]] = None
+    gpu: Optional[int] = None
 
 
-def _collapse_roots(roots: list[str | Path]) -> list[Path]:
-    """把根目录列表去重、去嵌套，只留最外层的那几个。
-
-    项目目录本来就在家目录底下，两个都留着没意义，提示信息也会很长。
-    """
-    out: list[Path] = []
-    for raw in roots:
-        try:
-            r = Path(raw).expanduser().resolve()
-        except OSError:
-            continue
-        # 已经被已有的根覆盖了
-        if any(r == o or o in r.parents for o in out):
-            continue
-        # 反过来，这个根覆盖了已有的
-        out = [o for o in out if not (o == r or r in o.parents)]
-        out.append(r)
-    return out
-
-
-def _gpu_list(ttl: float = 5.0) -> list[dict[str, Any]]:
-    """nvidia-smi 查一下卡的占用。5 秒缓存，免得界面轮询把 GPU 打满。"""
-    global _GPU_CACHE
-    now = time.time()
-    if _GPU_CACHE is not None and now - _GPU_CACHE[0] < ttl:
-        return _GPU_CACHE[1]
-
-    query = "index,name,memory.total,memory.used,utilization.gpu"
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        _GPU_CACHE = (now, [])
-        return []
-
-    gpus: list[dict[str, Any]] = []
-    for line in out.stdout.strip().splitlines():
-        parts = [x.strip() for x in line.split(",")]
-        if len(parts) < 5:
-            continue
-        try:
-            gpus.append({
-                "index": int(parts[0]),
-                "name": parts[1],
-                "memory_total_mb": int(parts[2]),
-                "memory_used_mb": int(parts[3]),
-                "util": int(parts[4]),
-            })
-        except ValueError:
-            continue
-    _GPU_CACHE = (now, gpus)
-    return gpus
+def _parse_detect_mode(raw: Optional[str]) -> str:
+    text = str(raw or "algorithm").strip().lower()
+    if text in {"model", "musicbert"}:
+        return "model"
+    if text in {"algorithm", "algo", "pipeline", ""}:
+        return "algorithm"
+    raise HTTPException(400, "detect 只能是 algorithm 或 model")
 
 
 def create_app(
     *,
     extra_roots: tuple[str | Path, ...] = (),
     max_concurrent: int = 1,
+    data_dir: str | Path | None = None,
+    frontend_dist: str | Path | None = None,
     agent_runner: Callable[[dict[str, Any], Callable[[dict[str, Any]], None]], dict[str, Any]]
     | None = None,
+    studio_ops: StudioOps | None = None,
+    default_gpu: int | None = None,
 ) -> FastAPI:
-    """建一个应用实例。
-
-    extra_roots: 额外允许读写的目录。
-                 默认放开项目目录 + 家目录（项目本身就在家目录底下，会被折叠成
-                 家目录一项），日常找歌够用了；要摸别的地方用 --allow-root。
-    agent_runner: 一轮 AI 指令解析。默认接 DeepSeek（缺 key 就报错），
-                  测试里可以塞一个假的进来，不必联网。
-    """
-    roots = _collapse_roots([REPO, Path.home(), *extra_roots])
-    manager = JobManager(max_concurrent=max_concurrent)
-    static_dir = Path(__file__).parent / "static"
-
-    # 识别/谱面结果跨请求复用：一次 ASR 冷启动 40 秒，多轮对话里不该重跑
+    """构建 song-edit Studio FastAPI 应用实例。"""
+    del extra_roots  # 兼容旧 cmd_gui 签名；Studio 按 song_id 隔离在 data_dir 内
+    job_manager = JobManager(max_concurrent=max_concurrent)
+    studio = StudioManager(
+        data_dir=Path(data_dir) if data_dir is not None else None,
+        ops=studio_ops,
+        default_gpu=default_gpu,
+    )
+    dist_dir = Path(frontend_dist).resolve() if frontend_dist is not None else FRONTEND_DIST
     agent_cache: dict[tuple, Any] = {}
 
     def default_agent_runner(
-        request: dict[str, Any], emit: Callable[[dict[str, Any]], None]
+        request: dict[str, Any],
+        emit: Callable[[dict[str, Any]], None],
     ) -> dict[str, Any]:
         client = DeepSeekLLM.from_env()
         if not client.available:
             raise AgentError(
-                "没配置 DEEPSEEK_API_KEY，AI 助手用不了。"
-                "在启动服务的终端里 export 一下再重启。"
+                "没配置 DEEPSEEK_API_KEY，智能体暂不可用。"
+                "在启动服务的终端里 export DEEPSEEK_API_KEY 后重启即可。"
             )
         tools = SegmentTools(
-            manager,
+            job_manager,
             path=request["path"],
             start=request.get("start"),
             end=request.get("end"),
@@ -226,6 +140,8 @@ def create_app(
             gpu=request.get("gpu"),
             cache=agent_cache,
             emit=emit,
+            preloaded_timeline=request.get("timeline"),
+            preloaded_issues=request.get("issues"),
         )
         return run_chat(
             path=request["path"],
@@ -241,467 +157,538 @@ def create_app(
         )
 
     app = FastAPI(
-        title="song-edit",
-        version="0.1.0",
-        # 默认的 /docs 会从 CDN 拉 swagger-ui，内网用不了，直接关掉
+        title="song-edit Studio",
+        version="0.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url="/api/openapi.json",
     )
-    app.state.manager = manager
-    app.state.roots = roots
+    app.state.studio = studio
+    app.state.manager = job_manager
     app.state.agent_runner = agent_runner or default_agent_runner
 
     @app.middleware("http")
-    async def freshen_static(request: Request, call_next):
-        """前端资源不让浏览器自作主张缓存。
-
-        Starlette 只发 ETag / Last-Modified，没有 Cache-Control，浏览器会
-        按「距今多久」猜一个过期时间。结果就是改了 app.js、刷新页面却还是
-        旧代码，新加的按钮带着 HTML 里写死的 disabled，怎么点都没反应。
-
-        no-cache 不是「不缓存」，是「每次使用前必须拿 ETag 验一下」——
-        没变化就是 304，几乎没开销。
-        """
+    async def no_cache_html(request: Request, call_next):
         response = await call_next(request)
-        path = request.url.path
-        if path == "/" or path.startswith("/static/"):
+        p = request.url.path
+        if p == "/" or p.startswith("/editor") or p.endswith(".html"):
             response.headers["Cache-Control"] = "no-cache"
         return response
 
-    # ----------------------------------------------------------------------
-    # 路径白名单
-    # ----------------------------------------------------------------------
-    def resolve(raw: str, *, must_exist: bool = True) -> Path:
-        p = Path(raw).expanduser()
-        if not p.is_absolute():
-            p = REPO / p
-        try:
-            p = p.resolve()
-        except OSError as exc:
-            raise HTTPException(400, f"路径无法解析：{raw}") from exc
-        if not any(p == r or r in p.parents for r in roots):
-            allowed = "、".join(str(r) for r in roots)
-            raise HTTPException(
-                403,
-                f"路径不在允许范围内：{p}\n"
-                f"当前允许：{allowed}\n"
-                f"要放开别的目录，启动时加 --allow-root <目录>（可以用 / 表示全部）。",
-            )
-        if must_exist and not p.exists():
-            raise HTTPException(404, f"文件不存在：{p}")
-        return p
+    def _song_or_404(song_id: str) -> Dict[str, Any]:
+        song = studio.get_song(song_id)
+        if song is None:
+            raise HTTPException(404, "song not found")
+        return song
 
-    # ----------------------------------------------------------------------
-    # 环境信息
-    # ----------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # 健康检查
+    # ------------------------------------------------------------------
     @app.get("/api/health")
-    def health() -> dict[str, Any]:
-        envs = []
-        env_root = REPO / "envs"
-        if env_root.is_dir():
-            for env_dir in sorted(env_root.iterdir()):
-                if not env_dir.is_dir() or not (env_dir / "env.conf").is_file():
-                    continue
-                # 上游库各自一个 venv，位置是 envs/<name>/.venv
-                ready = any(
-                    (env_dir / sub / "bin" / "python").is_file()
-                    for sub in (".venv", "")
-                )
-                envs.append({"name": env_dir.name, "ready": ready})
+    async def health() -> Dict[str, Any]:
         return {
-            "ok": True,
-            "repo": str(REPO),
-            "python": sys.version.split()[0],
-            "roots": [str(r) for r in roots],
-            "envs": envs,
-            "gpus": _gpu_list(),
+            "status": "ok",
+            "gpu_busy": bool(studio._gpu_lock.locked()),
+            "gpu_has_free": not studio._gpu_lock.locked(),
+            "gpu_holder": studio._gpu_holder,
+            "gpu_queued": 0,
+            "upload_busy": False,
+            "agent": agent_describe(),
+            "beautify_problems": beautify.check_ready(),
         }
 
-    # ----------------------------------------------------------------------
-    # 音频读取
-    # ----------------------------------------------------------------------
-    # 界面同一时刻只看一个文件，把解码结果缓存一份：拖选区时不用反复读盘。
-    # MP3 每次 open 都要重新解析 ID3（慢，而且 libmpg123 会重复刷标签警告），
-    # 缓存之后放大选区是微秒级。只保留当前一个文件，245s 立体声约 86MB。
-    clip_cache: dict[str, tuple[tuple[int, int], audio.Clip]] = {}
+    # ------------------------------------------------------------------
+    # 歌曲管理（UploadView）
+    # ------------------------------------------------------------------
+    @app.get("/api/songs")
+    async def list_songs() -> List[Dict[str, Any]]:
+        return studio.list_songs()
 
-    def current_clip(path: Path) -> audio.Clip:
-        stat = path.stat()
-        signature = (stat.st_mtime_ns, stat.st_size)
-        cached = clip_cache.get(str(path))
-        if cached is not None and cached[0] == signature:
-            return cached[1]
-        clip = audio.load(path)
-        clip_cache.clear()
-        clip_cache[str(path)] = (signature, clip)
-        return clip
-
-    @app.post("/api/probe")
-    def probe(body: ProbeIn) -> dict[str, Any]:
-        """打开文件：元信息 + 全曲波形包络，一次读盘出全。"""
-        p = resolve(body.path)
-        if p.suffix.lower() not in AUDIO_EXTS:
-            raise HTTPException(400, f"不支持的音频格式：{p.suffix or '(无后缀)'}")
+    @app.post("/api/songs")
+    async def upload_song(request: Request) -> Dict[str, str]:
+        body = await request.body()
+        if len(body) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"文件过大，超过 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB 上限")
+        fields, files = parse_multipart_form(request.headers.get("content-type", ""), body)
+        file_item = files.get("file")
+        if file_item is None:
+            raise HTTPException(400, "缺少音频文件字段 file")
+        filename, payload = file_item
+        if not payload:
+            raise HTTPException(400, "上传的音频文件为空")
         try:
-            clip = current_clip(p)
-        except Exception as exc:  # soundfile 对坏文件会抛各种异常
-            raise HTTPException(400, f"读不了这个文件：{exc}") from exc
-        mins, maxs = audio.envelope(clip, body.n)
-        return {
-            "path": str(p),
-            **audio.describe(clip),
-            "peaks": {"min": mins, "max": maxs},
-        }
+            bpm = parse_bpm(fields.get("bpm"))
+            ts = parse_time_signature(fields.get("time_signature"))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        song_id = studio.create_song_bytes(filename, payload, bpm=bpm, time_signature=ts)
+        return {"song_id": song_id}
 
-    @app.post("/api/peaks")
-    def peaks(body: PeaksIn) -> dict[str, Any]:
-        """选区放大后的波形细节。和 /api/probe 分开是为了两个分辨率互不牵制。"""
-        p = resolve(body.path)
-        if body.end <= body.start:
-            raise HTTPException(400, "选区终点必须大于起点")
+    @app.post("/api/songs/demo")
+    async def create_demo(request: Request) -> Dict[str, str]:
+        body = await request.body()
+        fields, _ = parse_multipart_form(request.headers.get("content-type", ""), body) if body else ({}, {})
         try:
-            clip = current_clip(p)
-        except Exception as exc:
-            raise HTTPException(400, f"读不了这个文件：{exc}") from exc
-        if body.start >= clip.duration:
-            raise HTTPException(400, f"选区起点超出文件时长（{clip.duration:.2f}s）")
-        mins, maxs = audio.envelope(clip, body.n, start=body.start, end=body.end)
-        return {"start": body.start, "end": body.end, "min": mins, "max": maxs}
+            bpm = parse_bpm(fields.get("bpm"))
+            ts = parse_time_signature(fields.get("time_signature"))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        try:
+            song_id = studio.create_demo_song(bpm=bpm, time_signature=ts)
+        except FileNotFoundError as exc:
+            raise HTTPException(500, str(exc)) from exc
+        return {"song_id": song_id}
 
-    @app.post("/api/timeline")
-    def timeline(body: TimelineIn) -> dict[str, Any]:
-        """读取已缓存的整曲字级时间轴（只读缓存，不触发模型推理）。"""
-        p = resolve(body.path)
-        data = asr.load_cached_timeline(p)
-        return {"cached": data is not None, "timeline": data}
+    @app.get("/api/songs/{song_id}")
+    async def get_song(song_id: str) -> Dict[str, Any]:
+        song = _song_or_404(song_id)
+        return studio.song_summary_payload(song)
 
-    @app.get("/api/media")
-    def media(path: str, download: bool = False) -> FileResponse:
-        """音频流。默认 inline 给 <audio> 播，带 download=1 就变成下载。
+    @app.delete("/api/songs/{song_id}")
+    async def delete_song(song_id: str) -> Response:
+        try:
+            ok = studio.delete_song(song_id)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not ok:
+            raise HTTPException(404, "song not found")
+        return Response(status_code=204)
 
-        FileResponse 自带 Range 支持，播放器才能拖动进度条。
-        """
-        p = resolve(path)
-        if p.suffix.lower() not in AUDIO_EXTS:
-            raise HTTPException(400, "不是音频文件")
-        mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-        return FileResponse(
-            p,
-            media_type=mime,
-            filename=p.name,
-            content_disposition_type="attachment" if download else "inline",
+    # ------------------------------------------------------------------
+    # 处理 / 分析 / 修复 / 任务轮询
+    # ------------------------------------------------------------------
+    @app.post("/api/songs/{song_id}/process")
+    async def process_song(song_id: str) -> Dict[str, str]:
+        _song_or_404(song_id)
+        return {"job_id": studio.start_process(song_id)}
+
+    @app.post("/api/songs/{song_id}/analyze")
+    async def analyze_song(song_id: str, body: Optional[AnalyzeBody] = None) -> Dict[str, str]:
+        _song_or_404(song_id)
+        mode = _parse_detect_mode(None if body is None else body.detect)
+        return {"job_id": studio.start_analyze(song_id, mode)}
+
+    @app.post("/api/songs/{song_id}/fix")
+    async def fix_song(song_id: str, body: FixBody) -> Dict[str, str]:
+        _song_or_404(song_id)
+        return {"job_id": studio.start_fix(song_id, body.issue_ids, revert=False)}
+
+    @app.post("/api/songs/{song_id}/unfix")
+    async def unfix_song(song_id: str, body: FixBody) -> Dict[str, str]:
+        _song_or_404(song_id)
+        return {"job_id": studio.start_fix(song_id, body.issue_ids, revert=True)}
+
+    @app.post("/api/songs/{song_id}/technique")
+    async def technique_song(song_id: str, body: TechniqueBody) -> Dict[str, str]:
+        song = _song_or_404(song_id)
+        duration = float(song.get("duration") or 0.0)
+        if body.start < 0 or body.end <= body.start + 0.05:
+            raise HTTPException(400, "选区范围无效（至少需要 0.05 秒）")
+        if duration > 0 and body.start >= duration:
+            raise HTTPException(400, "选区起点超出音频总长")
+        tech = body.technique.strip().lower()
+        if tech not in beautify.TECHNIQUE_DEFAULT_MODES:
+            raise HTTPException(400, f"不支持的技巧类型：{body.technique}")
+        resolved_mode = (body.mode or beautify.TECHNIQUE_DEFAULT_MODES[tech]).strip().lower()
+        if (tech, resolved_mode) not in beautify.TECHNIQUE_LABELS:
+            raise HTTPException(400, f"技巧 {tech} 不支持模式：{resolved_mode}")
+        job_id = studio.start_technique(
+            song_id,
+            start=body.start,
+            end=min(body.end, duration) if duration > 0 else body.end,
+            technique=tech,
+            mode=resolved_mode,
+            strength=body.strength,
+            rate_hz=body.rate_hz,
+            semitones=body.semitones,
         )
+        return {"job_id": job_id}
 
-    # ----------------------------------------------------------------------
-    # 上传 / 浏览
-    # ----------------------------------------------------------------------
-    @app.post("/api/upload")
-    async def upload(request: Request, name: str) -> dict[str, Any]:
-        suffix = Path(name).suffix.lower()
-        if suffix not in AUDIO_EXTS:
-            raise HTTPException(400, f"不支持的音频格式：{suffix or '(无后缀)'}")
-
-        dest_dir = REPO / "outputs" / "uploads"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        stem = re.sub(r"[^\w.\-]+", "_", Path(name).stem)[:60] or "upload"
-        dest = dest_dir / f"{stem}{suffix}"
-        index = 1
-        while dest.exists():
-            dest = dest_dir / f"{stem}-{index}{suffix}"
-            index += 1
-
-        size = 0
-        try:
-            with dest.open("wb") as fh:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > MAX_UPLOAD_BYTES:
-                        raise HTTPException(413, f"文件超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB")
-                    fh.write(chunk)
-        except HTTPException:
-            dest.unlink(missing_ok=True)
-            raise
-        except OSError as exc:
-            dest.unlink(missing_ok=True)
-            raise HTTPException(500, f"写文件失败：{exc}") from exc
-
-        if size == 0:
-            dest.unlink(missing_ok=True)
-            raise HTTPException(400, "上传内容为空")
-        return {"path": str(dest), "size": size}
-
-    @app.get("/api/browse")
-    def browse(path: str = "") -> dict[str, Any]:
-        target = resolve(path or str(REPO))
-        if target.is_file():
-            target = target.parent
-
-        entries = []
-        try:
-            children = sorted(target.iterdir(), key=lambda c: (not c.is_dir(), c.name.lower()))
-        except OSError as exc:
-            raise HTTPException(400, f"读不了目录：{exc}") from exc
-
-        for child in children:
-            if child.name.startswith("."):
-                continue
-            is_dir = child.is_dir()
-            if not is_dir and child.suffix.lower() not in AUDIO_EXTS | {".json", ".txt"}:
-                continue
-            try:
-                stat = child.stat()
-            except OSError:
-                continue
-            entries.append({
-                "name": child.name,
-                "path": str(child),
-                "dir": is_dir,
-                "size": None if is_dir else stat.st_size,
-                "mtime": stat.st_mtime,
-            })
-            if len(entries) >= 2000:
-                break
-
-        parent = "" if any(target == r for r in roots) else str(target.parent)
-        return {"cwd": str(target), "parent": parent, "entries": entries}
-
-    # ----------------------------------------------------------------------
-    # AI 助手：一句话 -> 表单参数
-    # ----------------------------------------------------------------------
-    @app.get("/api/agent/info")
-    def agent_info() -> dict[str, Any]:
-        """界面用它决定要不要把指令框点亮，顺便提示 key 配没配。"""
-        return agent_describe()
-
-    @app.post("/api/agent/chat")
-    async def agent_chat(body: AgentIn) -> StreamingResponse:
-        """解析一句指令，把事件流回去。
-
-        用 SSE 是因为中间会经历「思考中 -> 识别唱词(几十秒) -> 分析谱面 -> 结果」，
-        一次 JSON 请求会让人干等且看不出卡在哪。格式和任务日志那套一样。
-        """
-        p = resolve(body.path)
-        if (body.start is None) != (body.end is None):
-            raise HTTPException(400, "区间起点和终点必须同时给出，或者都留空")
-        if body.start is not None and body.end is not None and body.end <= body.start:
-            raise HTTPException(400, "区间终点必须大于起点")
-        message = (body.message or "").strip()
-        if not message:
-            raise HTTPException(400, "先说要怎么改")
-
-        duration_s: float | None = None
-        try:
-            duration_s = round(audio.probe_duration(p), 3)
-        except Exception:
-            pass
-
-        request = {
-            "path": str(p),
-            "start": body.start,
-            "end": body.end,
-            "duration_s": duration_s,
-            "can_mix": body.can_mix,
-            "message": message,
-            "history": body.history,
-            "gpu": body.gpu,
-        }
-        runner = app.state.agent_runner
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        loop = asyncio.get_running_loop()
-
-        def emit(event: dict[str, Any]) -> None:
-            try:
-                loop.call_soon_threadsafe(queue.put_nowait, event)
-            except RuntimeError:            # 事件循环已经关了（服务在退出）
-                pass
-
-        def work() -> None:
-            try:
-                runner(request, emit)
-            except Exception as exc:        # noqa: BLE001 —— 线程里的异常必须变成事件
-                emit({"type": "error", "message": str(exc) or type(exc).__name__})
-            finally:
-                emit({"type": "end"})
-
-        # 调模型和跑工具子进程都是阻塞的，扔到线程里，事件靠队列回到事件循环
-        threading.Thread(target=work, name="agent-chat", daemon=True).start()
-
-        async def stream():
-            while True:
-                event = await queue.get()
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                if event.get("type") == "end":
-                    return
-
-        return StreamingResponse(
-            stream(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    # ----------------------------------------------------------------------
-    # 任务
-    # ----------------------------------------------------------------------
-    @app.post("/api/trim")
-    def trim_selection(body: TrimIn) -> dict[str, Any]:
-        """把选区两端贴到真正发声的地方，中间不动。"""
-        p = resolve(body.path)
-        if body.end <= body.start:
-            raise HTTPException(400, "选区终点必须大于起点")
-        try:
-            clip = current_clip(p)
-        except Exception as exc:
-            raise HTTPException(400, f"读不了这个文件：{exc}") from exc
-
-        segment = audio.slice_clip(clip, body.start, body.end)
-        bounds = audio.voiced_bounds(
-            segment,
-            threshold_db=body.threshold_db,
-            margin_s=body.margin_ms / 1000.0,
-        )
-        if bounds is None:
+    @app.post("/api/songs/{song_id}/stretch")
+    async def stretch_song(song_id: str, body: StretchBody) -> Dict[str, str]:
+        song = _song_or_404(song_id)
+        duration = float(song.get("duration") or 0.0)
+        if body.start < 0 or body.end <= body.start + 0.05:
+            raise HTTPException(400, "选区范围无效（至少需要 0.05 秒）")
+        if duration > 0 and body.start >= duration:
+            raise HTTPException(400, "选区起点超出音频总长")
+        bpm = float(body.bpm or song.get("bpm") or 120.0)
+        delta_sec = body.delta_sec
+        if delta_sec is None:
+            if body.delta_beats is None:
+                raise HTTPException(400, "请提供 delta_beats 或 delta_sec")
+            delta_sec = float(body.delta_beats) * (60.0 / max(30.0, bpm))
+        if abs(delta_sec) < 0.02:
+            raise HTTPException(400, "伸缩变化量过小（至少 ±0.02 秒）")
+        end_clamped = min(body.end, duration) if duration > 0 else body.end
+        orig_dur = end_clamped - body.start
+        new_dur = orig_dur + delta_sec
+        min_dur = max(0.05, orig_dur * 0.25)
+        max_dur = orig_dur * 5.0
+        if new_dur < min_dur or new_dur > max_dur:
             raise HTTPException(
-                400, f"这段里没检测到声音（阈值 {body.threshold_db:g} dBFS）"
+                400,
+                f"目标时长 {new_dur:.2f}s 超出允许范围 [{min_dur:.2f}s, {max_dur:.2f}s]（0.25x–5.0x）",
             )
-
-        new_start = round(body.start + bounds[0], 3)
-        new_end = round(body.start + bounds[1], 3)
-
-        # 再量一次，看还有多少没裁掉。判断依据是「这个阈值下已经到边界了，
-        # 但实际还有更低电平的残留」——用户可以据此换更严格的档位。
-        residual = audio.voiced_bounds(
-            audio.slice_clip(clip, new_start, new_end), margin_s=0.0,
+        job_id = studio.start_stretch(
+            song_id,
+            start=body.start,
+            end=end_clamped,
+            delta_sec=delta_sec,
+            delta_beats=body.delta_beats,
+            sync_accompaniment=body.sync_accompaniment,
+            protect_consonant=body.protect_consonant,
+            word_text=body.word_text,
         )
-        res_head = res_tail = 0.0
-        if residual is not None:
-            res_head = round(residual[0], 3)
-            res_tail = round((new_end - new_start) - residual[1], 3)
-
-        return {
-            "start": new_start,
-            "end": new_end,
-            "removed_head": round(bounds[0], 3),
-            "removed_tail": round(body.end - body.start - bounds[1], 3),
-            "duration": round(new_end - new_start, 3),
-            "residual_head": res_head,
-            "residual_tail": res_tail,
-        }
-
-    @app.get("/api/history")
-    def history(limit: int = 200) -> list[dict[str, Any]]:
-        """运行历史。读 index.jsonl，不扫盘。"""
-        rows = workspace.read_index()
-        rows.reverse()                      # 最新的在前
-        out: list[dict[str, Any]] = []
-        for row in rows[: max(1, min(limit, 1000))]:
-            item = dict(row)
-            rel = item.get("out")
-            if rel:
-                item["out"] = str((workspace.OUTPUTS / rel).resolve())
-            out.append(item)
-        return out
-
-    @app.post("/api/history/detail")
-    def history_detail(body: HistoryDetailIn) -> dict[str, Any]:
-        """读取单条历史产物对应的 manifest.json，并在需要时补齐旋律槽位。"""
-        p = resolve(body.out)
-        meta_path = workspace.find_manifest(p)
-        if meta_path is None:
-            candidate = p.parent / workspace.MANIFEST
-            if candidate.is_file():
-                meta_path = candidate
-        if meta_path is None or not meta_path.is_file():
-            return {"manifest": None}
-        try:
-            data = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return {"manifest": None}
-        if not isinstance(data, dict):
-            return {"manifest": None}
-        return {"manifest": _hydrate_melody_slots(data), "manifest_path": str(meta_path)}
-
-    @app.post("/api/melody/curve")
-    def melody_curve(body: CurveIn) -> dict[str, Any]:
-        """拿一条改旋律结果，返回原曲 / 期望 / 实际三条旋律曲线。
-
-        工作区就是产物所在的目录（edit_melody 默认把 edited_vocals.wav
-        写在工作区根上），里面 pre/、target.json、svs/ 都是现成的。
-        """
-        p = resolve(body.output)
-        try:
-            return curve.melody_curves(p.parent)
-        except curve.CurveError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.post("/api/jobs")
-    def create_job(body: JobIn) -> dict[str, Any]:
-        try:
-            job = manager.submit(body.kind, body.params)
-        except JobError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        except KeyError as exc:
-            # build_argv 直接下标取值，缺参数就是个 KeyError
-            raise HTTPException(400, f"缺少参数：{exc}") from exc
-        return job.snapshot(full=True)
-
-    @app.get("/api/jobs")
-    def list_jobs(limit: int = 30) -> list[dict[str, Any]]:
-        return manager.list(limit)
+        return {"job_id": job_id}
 
     @app.get("/api/jobs/{job_id}")
-    def get_job(job_id: str) -> dict[str, Any]:
-        job = manager.get(job_id)
+    async def get_job(job_id: str) -> Dict[str, Any]:
+        job = studio.jobs.get(job_id)
         if job is None:
-            raise HTTPException(404, "任务不存在")
-        return job.snapshot(full=True)
-
-    @app.get("/api/jobs/{job_id}/events")
-    async def job_events(job_id: str, since: int = 0) -> StreamingResponse:
-        job = manager.get(job_id)
-        if job is None:
-            raise HTTPException(404, "任务不存在")
-
-        async def stream():
-            cursor = since
-            while True:
-                snap = job.snapshot(cursor)
-                cursor = snap["next_seq"]
-                yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
-                if job.finished:
-                    return
-                await asyncio.sleep(0.4)
-
-        return StreamingResponse(
-            stream(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                # nginx 之类反代要关掉缓冲，否则事件会攒着一起到
-                "X-Accel-Buffering": "no",
-            },
-        )
+            raise HTTPException(404, "job not found")
+        return {k: v for k, v in job.items() if not k.startswith("_") and k != "plan"}
 
     @app.post("/api/jobs/{job_id}/cancel")
-    def cancel_job(job_id: str) -> dict[str, Any]:
-        return {"ok": manager.cancel(job_id)}
+    async def cancel_job(job_id: str) -> Dict[str, Any]:
+        res = studio.cancel_job(job_id)
+        if res is None:
+            raise HTTPException(404, "job not found")
+        return res
 
-    # ----------------------------------------------------------------------
-    # 静态文件
-    # ----------------------------------------------------------------------
-    if static_dir.is_dir():
-        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    # ------------------------------------------------------------------
+    # 谱面 / 音频 / 分轨数据（EditorView）
+    # ------------------------------------------------------------------
+    @app.get("/api/songs/{song_id}/segments")
+    async def get_segments(
+        song_id: str,
+        variant: str = "orig",
+        run_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        song = _song_or_404(song_id)
+        work = Path(song["work_dir"])
+        if variant == "fixed" and run_id:
+            try:
+                path = versions.artifact_path(work, run_id, "result/editor.json")
+                ed = json.loads(path.read_text(encoding="utf-8"))
+                return ed.get("sentencesFixed") or []
+            except (FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+                raise HTTPException(404, "repair run unavailable") from exc
+        if variant == "fixed":
+            return song.get("sentencesFixed") or []
+        if "sentences" not in song:
+            raise HTTPException(404, "not processed")
+        return song.get("sentencesOrig") or song.get("sentences") or []
 
-    @app.get("/")
-    def index() -> FileResponse:
-        page = static_dir / "index.html"
-        if not page.is_file():
-            raise HTTPException(500, "前端文件缺失（src/song_edit/gui/static/index.html）")
-        return FileResponse(page, media_type="text/html")
+    @app.get("/api/songs/{song_id}/notes")
+    async def get_notes(song_id: str) -> List[Dict[str, Any]]:
+        song = _song_or_404(song_id)
+        if "notes" not in song:
+            raise HTTPException(404, "not processed")
+        return song["notes"]
+
+    @app.get("/api/songs/{song_id}/f0")
+    async def get_f0(
+        song_id: str,
+        variant: str = "orig",
+        run_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        song = _song_or_404(song_id)
+        work = Path(song["work_dir"])
+        hop = float((song.get("f0Orig") or {}).get("hopSec") or beautify.HOP_SEC)
+        if variant == "fixed" and run_id:
+            try:
+                path = versions.artifact_path(work, run_id, "result/f0.npy")
+                hz = np.load(path, allow_pickle=False).astype(float).tolist()
+                return {"hopSec": hop, "hz": hz}
+            except (FileNotFoundError, OSError, ValueError):
+                # 某些版本（如纯混音）未改 F0 时退回 orig
+                if "f0Orig" in song:
+                    return song["f0Orig"]
+                raise HTTPException(404, "repair run unavailable")
+        key = "f0Fixed" if variant == "fixed" else "f0Orig"
+        if key not in song:
+            if key == "f0Fixed" and "f0Orig" in song:
+                return song["f0Orig"]
+            raise HTTPException(404, "not processed")
+        return song[key]
+
+    @app.get("/api/songs/{song_id}/waveform")
+    async def get_waveform(song_id: str) -> List[float]:
+        song = _song_or_404(song_id)
+        if "waveform" not in song:
+            raise HTTPException(404, "not processed")
+        return song["waveform"]
+
+    @app.get("/api/songs/{song_id}/mel")
+    async def get_mel(
+        song_id: str,
+        variant: str = "orig",
+        run_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        song = _song_or_404(song_id)
+        work = Path(song["work_dir"])
+        if variant == "fixed" and run_id:
+            try:
+                path = versions.artifact_path(work, run_id, "result/mel_u8.json")
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, OSError, json.JSONDecodeError):
+                return {"hopSec": 0, "nMels": 0, "cols": 0, "data": "", "encoding": "u8"}
+        if variant == "fixed":
+            fixed_path = work / "mel_fixed_u8.json"
+            if fixed_path.is_file():
+                payload = json.loads(fixed_path.read_text(encoding="utf-8"))
+                song["melFixed"] = payload
+                return payload
+            return {"hopSec": 0, "nMels": 0, "cols": 0, "data": "", "encoding": "u8"}
+        mel = song.get("mel")
+        if not mel and (work / "mel_u8.json").is_file():
+            mel = json.loads((work / "mel_u8.json").read_text(encoding="utf-8"))
+            song["mel"] = mel
+        if not mel:
+            raise HTTPException(404, "mel not available")
+        return mel
+
+    @app.get("/api/songs/{song_id}/issues")
+    async def get_issues(song_id: str) -> List[Dict[str, Any]]:
+        song = _song_or_404(song_id)
+        return song.get("issues") or []
+
+    @app.get("/api/songs/{song_id}/audio")
+    async def get_audio(
+        song_id: str,
+        variant: str = "orig",
+        run_id: Optional[str] = None,
+    ) -> FileResponse:
+        song = _song_or_404(song_id)
+        work = Path(song["work_dir"])
+        if variant == "vocals_fixed":
+            try:
+                voc, _ = studio.resolve_version_stems(song, run_id=run_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "vocals unavailable") from exc
+            if not voc.is_file():
+                raise HTTPException(404, "vocals unavailable")
+            return FileResponse(voc, media_type="audio/wav", filename=voc.name)
+        if variant == "accomp_fixed":
+            try:
+                _, acc = studio.resolve_version_stems(song, run_id=run_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "accompaniment unavailable") from exc
+            if acc is None or not acc.is_file():
+                raise HTTPException(404, "accompaniment unavailable")
+            return FileResponse(acc, media_type="audio/wav", filename=acc.name)
+        if variant == "fixed" and run_id:
+            for rel in ("result/audio.wav", "result/vocals.wav"):
+                try:
+                    fixed = versions.artifact_path(work, run_id, rel)
+                    return FileResponse(fixed, media_type="audio/wav", filename=fixed.name)
+                except FileNotFoundError:
+                    continue
+            raise HTTPException(404, "repair run audio unavailable")
+        if variant == "fixed":
+            for cand in (work / "audio_fixed.wav", work / "vocals_fixed.wav"):
+                if cand.is_file():
+                    return FileResponse(cand, media_type="audio/wav", filename=cand.name)
+            raise HTTPException(404, "fixed audio unavailable")
+        wav_path = Path(song.get("wav_path") or "")
+        if not wav_path.is_file():
+            raise HTTPException(404, "audio missing")
+        return FileResponse(wav_path, media_type="audio/wav", filename=wav_path.name)
+
+    @app.post("/api/songs/{song_id}/mix-params")
+    async def update_mix_params(song_id: str, body: MixParamsBody) -> Dict[str, float]:
+        _song_or_404(song_id)
+        return studio.set_mix_params(song_id, body.vocal_gain, body.accomp_gain)
+
+    @app.get("/api/songs/{song_id}/export")
+    async def export_song(
+        song_id: str,
+        run_id: Optional[str] = None,
+        vocal_gain: Optional[float] = None,
+        accomp_gain: Optional[float] = None,
+    ) -> FileResponse:
+        song = _song_or_404(song_id)
+        try:
+            out_wav = await asyncio.to_thread(
+                studio.export_mix,
+                song_id,
+                run_id=run_id,
+                vocal_gain=vocal_gain,
+                accomp_gain=accomp_gain,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(500, f"导出失败：{exc}") from exc
+        base = str(song.get("name") or song_id).strip() or song_id
+        suffix = f"_{run_id[:8]}" if run_id else ""
+        return FileResponse(out_wav, media_type="audio/wav", filename=f"{base}{suffix}_export.wav")
+
+    @app.get("/api/songs/{song_id}/stems/{stem_id}")
+    async def get_stem(song_id: str, stem_id: str) -> FileResponse:
+        path = studio.stem_file(song_id, stem_id)
+        if path is None:
+            raise HTTPException(404, "stem not found")
+        return FileResponse(path, media_type="audio/wav", filename=path.name)
+
+    @app.get("/api/songs/{song_id}/stems/{stem_id}/midi")
+    async def get_stem_midi(song_id: str, stem_id: str) -> Dict[str, Any]:
+        _song_or_404(song_id)
+        data = await asyncio.to_thread(studio.get_stem_midi, song_id, stem_id)
+        if data is None:
+            raise HTTPException(404, "stem midi not available")
+        return data
+
+    @app.get("/api/songs/{song_id}/stems/{stem_id}/midi/download")
+    async def download_stem_midi(song_id: str, stem_id: str) -> FileResponse:
+        song = _song_or_404(song_id)
+        path = await asyncio.to_thread(studio.stem_midi_download_path, song_id, stem_id)
+        if path is None:
+            raise HTTPException(404, "stem midi file not found")
+        fname = f"{song.get('name') or song_id}_{stem_id}.mid"
+        return FileResponse(path, media_type="audio/midi", filename=fname)
+
+    # ------------------------------------------------------------------
+    # 版本历史（repair-runs）
+    # ------------------------------------------------------------------
+    @app.get("/api/songs/{song_id}/repair-runs")
+    async def get_repair_runs(song_id: str) -> Dict[str, Any]:
+        song = _song_or_404(song_id)
+        work = Path(song["work_dir"])
+        try:
+            current = versions.load_current(work)
+        except (OSError, json.JSONDecodeError):
+            current = None
+        return {"current": current, "runs": versions.list_runs(work)}
+
+    @app.get("/api/songs/{song_id}/repair-runs/{run_id}")
+    async def get_repair_run(song_id: str, run_id: str) -> Dict[str, Any]:
+        song = _song_or_404(song_id)
+        work = Path(song["work_dir"])
+        try:
+            return versions.load_manifest(work, run_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "repair run unavailable") from exc
+
+    @app.post("/api/songs/{song_id}/repair-runs/reset")
+    async def reset_repair_runs(song_id: str) -> Dict[str, Any]:
+        try:
+            studio.reset_to_original(song_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"repair_run_id": None, "status": "original"}
+
+    @app.post("/api/songs/{song_id}/repair-runs/{run_id}/activate")
+    async def activate_repair_run(song_id: str, run_id: str) -> Dict[str, Any]:
+        try:
+            studio.activate_version(song_id, run_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"repair_run_id": run_id, "status": "active"}
+
+    @app.get("/api/songs/{song_id}/repair-runs/{run_id}/artifacts/{artifact:path}")
+    async def get_repair_artifact(song_id: str, run_id: str, artifact: str) -> FileResponse:
+        song = _song_or_404(song_id)
+        work = Path(song["work_dir"])
+        try:
+            path = versions.artifact_path(work, run_id, artifact)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "repair artifact unavailable") from exc
+        media_type = "audio/wav" if path.suffix.lower() == ".wav" else None
+        return FileResponse(path, media_type=media_type, filename=path.name)
+
+    # ------------------------------------------------------------------
+    # 编辑助手（增量接入 song-edit Agent：改词 / 改旋律 / 美化 / 分轨 / 混音 / 定位）
+    # ------------------------------------------------------------------
+    @app.post("/api/songs/{song_id}/chat")
+    async def chat_song(song_id: str, body: ChatBody) -> Dict[str, Any]:
+        song = _song_or_404(song_id)
+        msg = (body.message or "").strip()
+        if not msg:
+            raise HTTPException(400, "指令不能为空")
+
+        start: Optional[float] = None
+        end: Optional[float] = None
+        if body.selection and len(body.selection) == 2:
+            a, b = float(body.selection[0]), float(body.selection[1])
+            if b > a:
+                start, end = round(a, 3), round(b, 3)
+
+        vocals_path = studio.active_vocals_path(song)
+        duration_s = float(song.get("duration") or 0.0)
+        sents = song.get("sentencesFixed") or song.get("sentencesOrig") or song.get("sentences") or []
+        timeline = sentences_to_timeline(sents, duration_s)
+
+        events: List[Dict[str, Any]] = []
+        req_payload: Dict[str, Any] = {
+            "song_id": song_id,
+            "path": str(vocals_path),
+            "start": start,
+            "end": end,
+            "duration_s": duration_s,
+            "can_mix": studio.accompaniment_path(song) is not None,
+            "message": msg,
+            "history": body.history,
+            "gpu": body.gpu if body.gpu is not None else studio.default_gpu,
+            "timeline": timeline,
+            "issues": song.get("issues") or [],
+        }
+
+        try:
+            plan = await asyncio.to_thread(app.state.agent_runner, req_payload, events.append)
+        except AgentError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(500, f"智能体解析失败：{exc}") from exc
+
+        action = str((plan or {}).get("action") or "none")
+        say = str((plan or {}).get("say") or "").strip() or "已处理。"
+        ui_action: Optional[Dict[str, Any]] = None
+        job_id: Optional[str] = None
+
+        if action == "select":
+            iv = plan.get("interval")
+            if iv and len(iv) == 2:
+                ui_action = {"type": "select", "start": float(iv[0]), "end": float(iv[1])}
+        elif action == "trim":
+            iv = plan.get("interval")
+            if iv and len(iv) == 2 and vocals_path.is_file():
+                thr = float((plan.get("trim") or {}).get("threshold_db", -40.0))
+                try:
+                    clip = audio_mod.load(vocals_path)
+                    a_s, b_s = float(iv[0]), float(iv[1])
+                    seg = audio_mod.slice_clip(clip, a_s, b_s)
+                    bounds = audio_mod.voiced_bounds(seg, threshold_db=thr)
+                    if bounds is not None:
+                        t0, t1 = a_s + float(bounds[0]), a_s + float(bounds[1])
+                    else:
+                        t0, t1 = a_s, b_s
+                    ui_action = {"type": "select", "start": round(t0, 3), "end": round(t1, 3)}
+                except Exception as exc:
+                    raise HTTPException(400, f"去首尾静音失败：{exc}") from exc
+        elif action in ("lyric", "melody", "beautify", "technique", "stretch", "separate", "mix") and plan.get("execute", True):
+            job_id = studio.start_agent_action(song_id, plan)
+            iv = plan.get("interval")
+            if iv and len(iv) == 2:
+                ui_action = {"type": "select", "start": float(iv[0]), "end": float(iv[1])}
+
+        return {
+            "say": say,
+            "plan": plan,
+            "job_id": job_id,
+            "ui_action": ui_action,
+            "events": events,
+        }
+
+    # ------------------------------------------------------------------
+    # 静态 SPA 托管（正式部署同端口服务 frontend/dist + /api）
+    # ------------------------------------------------------------------
+    if dist_dir.is_dir():
+        app.mount("/", SPAStaticFiles(directory=str(dist_dir), html=True), name="spa")
 
     return app

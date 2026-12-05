@@ -1,0 +1,578 @@
+import { computed, markRaw, ref } from 'vue'
+import { defineStore } from 'pinia'
+import { issueBucket, type Issue, type IssueCategory, type MelSpec, type SongData, type StemMidiData } from '@/api/types'
+import { mergeSentencesForDisplay } from '@/utils/lyrics'
+import { buildMockSong } from '@/api/mock'
+import {
+  audioUrl,
+  backendUp,
+  createDemoSong,
+  fetchIssues,
+  fetchF0,
+  fetchMel,
+  fetchRepairRuns,
+  fetchSegments,
+  fetchStemMidi,
+  loadSongBundle,
+  pollJob,
+  startAnalyze,
+  startFix,
+  startUnfix,
+  startProcess,
+  uploadSong,
+  formatSpeed,
+  toAppError,
+  type AppErrorInfo,
+  type AppErrorKind,
+  type SongMeta,
+} from '@/api/client'
+
+export type PipelineStage = 'idle' | 'align' | 'detect' | 'analyze' | 'fix' | 'ready'
+
+export const useSongStore = defineStore('song', () => {
+  const song = ref<SongData | null>(null)
+  const issues = ref<Issue[]>([])
+  const analyzed = ref(false)
+  const stage = ref<PipelineStage>('idle')
+  const progress = ref(0)
+  const message = ref('')
+  const lastError = ref<AppErrorInfo | null>(null)
+  const waitingGpu = ref(false)
+  const uploadSpeed = ref('')
+  const fileName = ref('')
+  const songId = ref<string | null>(null)
+  const audioOrigUrl = ref<string | null>(null)
+  const audioFixedUrl = ref<string | null>(null)
+  const audioFixedAccompUrl = ref<string | null>(null)
+  const usingBackend = ref(false)
+  const stemMidiMap = ref<Record<string, StemMidiData>>({})
+  const stemMidiLoading = ref<Record<string, boolean>>({})
+  const stemMidiError = ref<Record<string, string>>({})
+  let loadGen = 0
+
+  const openCount = computed(() => issues.value.filter((i) => !i.fixed).length)
+  const fixedCount = computed(() => issues.value.filter((i) => i.fixed).length)
+  const highCount = computed(
+    () => issues.value.filter((i) => !i.fixed && i.severity === 'high').length,
+  )
+
+  const displaySentences = computed(() => mergeSentencesForDisplay(song.value?.sentences ?? []))
+
+  function reportError(e: unknown, fallbackKind: AppErrorKind = 'task') {
+    lastError.value = toAppError(e, fallbackKind)
+  }
+
+  function dismissError() {
+    lastError.value = null
+  }
+
+  function sentencesForVariant(variant: 'orig' | 'fixed') {
+    const data = song.value
+    if (!data) return []
+    if (variant === 'fixed' && data.sentencesFixed?.length) return data.sentencesFixed
+    return data.sentences
+  }
+
+  function sentenceStatus(index: number): 'ok' | 'mid' | 'high' {
+    const group = displaySentences.value.find((g) => g.sourceIndices.includes(index))
+    const idxs = new Set(group?.sourceIndices ?? [index])
+    const list = issues.value.filter((i) => idxs.has(i.sentenceIndex) && !i.fixed)
+    if (list.some((i) => i.severity === 'high')) return 'high'
+    if (list.length) return 'mid'
+    return 'ok'
+  }
+
+  function displayGroupFor(index: number) {
+    return displaySentences.value.find((g) => g.sourceIndices.includes(index)) ?? null
+  }
+
+  function fillDuration(data: SongData) {
+    const hop = data.f0Orig?.hopSec || data.f0Fixed?.hopSec || 512 / 44100
+    const wfDur = (data.waveform?.length ?? 0) * hop
+    data.duration = Math.max(data.duration || 0, wfDur)
+  }
+
+  /** 波形 / F0 / Mel / 歌词 / 音符采样不要进 Vue 深度响应，否则切到 fixed 时每帧触发大量 Proxy 拦截。 */
+  function freezeBuffers(data: SongData) {
+    if (data.waveform) data.waveform = markRaw(data.waveform)
+    if (data.f0Orig) {
+      if (data.f0Orig.hz) data.f0Orig.hz = markRaw(data.f0Orig.hz)
+      data.f0Orig = markRaw(data.f0Orig)
+    }
+    if (data.f0Fixed) {
+      if (data.f0Fixed.hz) data.f0Fixed.hz = markRaw(data.f0Fixed.hz)
+      data.f0Fixed = markRaw(data.f0Fixed)
+    }
+    if (data.sentences) data.sentences = markRaw(data.sentences)
+    if (data.sentencesFixed) data.sentencesFixed = markRaw(data.sentencesFixed)
+    if (data.notes) data.notes = markRaw(data.notes)
+    if (data.mel) {
+      if (data.mel.u8) data.mel.u8 = markRaw(data.mel.u8)
+      data.mel = markRaw(data.mel)
+    }
+    if (data.melFixed) {
+      freezeMel(data.melFixed)
+      data.melFixed = markRaw(data.melFixed)
+    }
+  }
+
+  function freezeMel(mel: MelSpec | null | undefined) {
+    if (!mel) return
+    if (mel.u8) mel.u8 = markRaw(mel.u8)
+    markRaw(mel)
+  }
+
+  function attachSong(data: SongData) {
+    freezeBuffers(data)
+    fillDuration(data)
+    song.value = data
+  }
+
+  function applyFixedView(
+    nextF0: SongData['f0Fixed'],
+    nextMel: MelSpec | null,
+    fixedSent: SongData['sentences'] | undefined,
+  ) {
+    const data = song.value
+    if (!data) return
+    if (nextF0?.hz) nextF0.hz = markRaw(nextF0.hz)
+    if (nextF0) markRaw(nextF0)
+    freezeMel(nextMel)
+    data.f0Fixed = nextF0
+    data.melFixed = nextMel
+    data.sentencesFixed = fixedSent?.length ? markRaw(fixedSent) : undefined
+    syncDurationFromF0()
+  }
+
+  function attachIssues(list: Issue[]) {
+    issues.value = list
+  }
+
+  /** 离开编辑器：丢掉当前歌的特征，避免波形/F0/Mel 一直占着。 */
+  function unload() {
+    loadGen += 1
+    song.value = null
+    issues.value = []
+    analyzed.value = false
+    audioOrigUrl.value = null
+    audioFixedUrl.value = null
+    audioFixedAccompUrl.value = null
+    songId.value = null
+    stage.value = 'idle'
+    progress.value = 0
+    message.value = ''
+    waitingGpu.value = false
+    uploadSpeed.value = ''
+    stemMidiMap.value = {}
+    stemMidiLoading.value = {}
+    stemMidiError.value = {}
+  }
+
+  function stale(token: number) {
+    return token !== loadGen
+  }
+
+  function stillThis(token: number, id: string) {
+    return !stale(token) && songId.value === id
+  }
+
+  function beginLoad(id: string) {
+    const token = ++loadGen
+    usingBackend.value = true
+    if (songId.value !== id) {
+      song.value = null
+      issues.value = []
+      analyzed.value = false
+      audioOrigUrl.value = null
+      audioFixedUrl.value = null
+      stemMidiMap.value = {}
+      stemMidiLoading.value = {}
+      stemMidiError.value = {}
+    }
+    songId.value = id
+    lastError.value = null
+    return token
+  }
+
+  function syncDurationFromF0() {
+    const data = song.value
+    if (!data) return
+    fillDuration(data)
+    const hop = data.f0Fixed?.hopSec || data.f0Orig?.hopSec
+    if (!hop) return
+    const origN = data.f0Orig?.hz?.length ?? 0
+    const fixN = data.f0Fixed?.hz?.length ?? 0
+    data.duration = Math.max(data.duration || 0, origN * hop, fixN * hop)
+  }
+
+  function applyLocal(builtName: string, meta: SongMeta = {}) {
+    const built = buildMockSong()
+    built.song.name = builtName
+    built.song.bpm = meta.bpm ?? 100
+    built.song.timeSignature = meta.timeSignature || '4/4'
+    attachSong(built.song)
+    issues.value = []
+    analyzed.value = false
+    audioOrigUrl.value = null
+    audioFixedUrl.value = null
+    audioFixedAccompUrl.value = null
+    stage.value = 'ready'
+    progress.value = 100
+    message.value = '本地示例数据（后端未连接）'
+  }
+
+  async function openExisting(id: string) {
+    const token = beginLoad(id)
+    stage.value = 'detect'
+    progress.value = 40
+    message.value = '读取已有特征…'
+    try {
+      const repairState = await fetchRepairRuns(id)
+      if (stale(token)) return
+      const currentRunId = repairState.current?.run_id
+      const data = await loadSongBundle(id, currentRunId)
+      if (stale(token)) return
+      attachSong(data)
+      fileName.value = data.name
+      const list = await fetchIssues(id)
+      if (stale(token)) return
+      attachIssues(list)
+      analyzed.value = issues.value.length > 0
+      if (song.value && currentRunId) {
+        const nextMel = await fetchMel(id, 'fixed', currentRunId)
+        if (stale(token) || !song.value) return
+        freezeMel(nextMel)
+        song.value.melFixed = nextMel
+      }
+      const hasAcc = (data.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
+      const accVer = data.accompVersion || 'orig'
+      audioOrigUrl.value = audioUrl(id, 'orig')
+      audioFixedUrl.value = currentRunId ? audioUrl(id, 'vocals_fixed', currentRunId) : audioUrl(id, 'vocals_fixed')
+      audioFixedAccompUrl.value = hasAcc
+        ? `${audioUrl(id, 'accomp_fixed')}&v=${encodeURIComponent(accVer)}`
+        : null
+      stage.value = 'ready'
+      progress.value = 100
+      message.value = '已打开上次结果'
+    } catch (e) {
+      if (stillThis(token, id)) {
+        stage.value = 'ready'
+        waitingGpu.value = false
+        reportError(e, 'network')
+        message.value = '歌曲读取未完成'
+      }
+      throw e
+    }
+  }
+
+  async function ingest(id: string, hasFile: boolean) {
+    const token = beginLoad(id)
+    const jobId = await startProcess(id)
+    await pollJob(jobId, (job) => {
+      if (stale(token)) return
+      stage.value = (job.stage === 'ready' ? 'ready' : job.stage) as PipelineStage
+      progress.value = job.progress
+      message.value = job.message
+      waitingGpu.value = Boolean(job.waiting)
+    })
+    if (stale(token)) return
+    attachSong(await loadSongBundle(id))
+    if (stale(token)) return
+    issues.value = []
+    analyzed.value = false
+    if (hasFile) {
+      const hasAcc = (song.value?.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
+      audioOrigUrl.value = audioUrl(id, 'orig')
+      audioFixedUrl.value = audioUrl(id, 'vocals_fixed')
+      audioFixedAccompUrl.value = hasAcc ? audioUrl(id, 'accomp_fixed') : null
+    } else {
+      audioOrigUrl.value = null
+      audioFixedUrl.value = null
+      stemMidiMap.value = {}
+      stemMidiLoading.value = {}
+      stemMidiError.value = {}
+    }
+    stage.value = 'ready'
+    progress.value = 100
+    waitingGpu.value = false
+  }
+
+  async function loadFromFile(file: File, meta: SongMeta = {}) {
+    fileName.value = file.name
+    stage.value = 'align'
+    progress.value = 1
+    waitingGpu.value = false
+    uploadSpeed.value = ''
+    message.value = '上传音频…'
+    if (await backendUp()) {
+      const id = await uploadSong(file, meta, (p) => {
+        const ratio = p.total > 0 ? p.loaded / p.total : 0
+        progress.value = Math.max(1, Math.min(10, Math.round(ratio * 10)))
+        const pct = Math.round(ratio * 100)
+        message.value = `上传音频 ${pct}%`
+        uploadSpeed.value = formatSpeed(p.speedBps)
+      })
+      uploadSpeed.value = ''
+      message.value = '上传完成，开始处理…'
+      progress.value = 12
+      await ingest(id, true)
+      waitingGpu.value = false
+      return
+    }
+    applyLocal(file.name.replace(/\.[^.]+$/, ''), meta)
+  }
+
+  async function loadDemo(meta: SongMeta = {}) {
+    fileName.value = '示例曲目.wav'
+    stage.value = 'align'
+    progress.value = 5
+    message.value = '加载示例…'
+    if (await backendUp()) {
+      const id = await createDemoSong(meta)
+      await ingest(id, true)
+      return
+    }
+    applyLocal('示例曲目', meta)
+  }
+
+  async function analyze(detect: 'algorithm' | 'model' = 'algorithm') {
+    if (!song.value || !songId.value) return
+    const token = loadGen
+    const id = songId.value
+    stage.value = 'analyze'
+    progress.value = 20
+    waitingGpu.value = false
+    lastError.value = null
+    message.value = detect === 'model' ? '模型检测音高节奏…' : '算法检测音高节奏…'
+    if (usingBackend.value) {
+      try {
+        const jobId = await startAnalyze(id, detect)
+        await pollJob(jobId, (job) => {
+          if (!stillThis(token, id)) return
+          stage.value = (job.stage === 'ready' ? 'ready' : job.stage) as PipelineStage
+          progress.value = job.progress
+          message.value = job.message
+          waitingGpu.value = Boolean(job.waiting)
+        })
+        if (!stillThis(token, id)) return
+        attachIssues(await fetchIssues(id))
+        if (!stillThis(token, id)) return
+        analyzed.value = true
+        if (song.value) {
+          const nextF0 = await fetchF0(id, 'fixed')
+          if (!stillThis(token, id) || !song.value) return
+          if (nextF0?.hz) nextF0.hz = markRaw(nextF0.hz)
+          song.value.sentencesFixed = undefined
+          song.value.melFixed = null
+          song.value.f0Fixed = nextF0
+          fillDuration(song.value)
+        }
+        if (!stillThis(token, id)) return
+        audioFixedUrl.value = audioUrl(id, 'fixed') + `&t=${Date.now()}`
+        stage.value = 'ready'
+        progress.value = 100
+        waitingGpu.value = false
+      } catch (e) {
+        if (stillThis(token, id)) {
+          stage.value = 'ready'
+          waitingGpu.value = false
+          reportError(e)
+          message.value = '分析未完成'
+        }
+        throw e
+      }
+      return
+    }
+    issues.value = buildMockSong().issues.map((i) => ({ ...i, fixed: false }))
+    analyzed.value = true
+    stage.value = 'ready'
+    progress.value = 100
+    message.value = '分析完成'
+  }
+
+  function issuesByCategory(cat: IssueCategory | 'all') {
+    return issues.value.filter((i) => cat === 'all' || issueBucket(i) === cat)
+  }
+
+  async function fixIssues(ids: string[]) {
+    if (!songId.value) return
+    const token = loadGen
+    const id = songId.value
+    stage.value = 'fix'
+    progress.value = 30
+    waitingGpu.value = false
+    lastError.value = null
+    message.value = '执行修复…'
+    if (usingBackend.value) {
+      try {
+        const jobId = await startFix(id, ids)
+        const completed = await pollJob(jobId, (job) => {
+          if (!stillThis(token, id)) return
+          stage.value = (job.stage === 'ready' ? 'ready' : job.stage) as PipelineStage
+          progress.value = job.progress
+          message.value = job.message
+          waitingGpu.value = Boolean(job.waiting)
+        })
+        const completedRunId = completed.repair_run_id
+        if (!completedRunId) throw new Error('修复任务未返回结果版本，请重新打开歌曲')
+        if (!stillThis(token, id)) return
+        const [nextIssues, nextF0, nextMel, fixedSent] = await Promise.all([
+          fetchIssues(id),
+          fetchF0(id, 'fixed', completedRunId),
+          fetchMel(id, 'fixed', completedRunId),
+          fetchSegments(id, 'fixed', completedRunId),
+        ])
+        if (!stillThis(token, id) || !song.value) return
+        attachIssues(nextIssues)
+        applyFixedView(nextF0, nextMel, fixedSent)
+        const hasAcc = (song.value?.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
+        const accVer = song.value?.accompVersion || 'orig'
+        audioFixedUrl.value = audioUrl(id, 'vocals_fixed', completedRunId)
+        audioFixedAccompUrl.value = hasAcc ? `${audioUrl(id, 'accomp_fixed')}&v=${encodeURIComponent(accVer)}` : null
+        stage.value = 'ready'
+        progress.value = 100
+        waitingGpu.value = false
+        message.value = '修复完成。勾选顶栏 A/B 对照：改过的听修后、看绿线，没改的仍是原声'
+      } catch (e) {
+        if (stillThis(token, id)) {
+          stage.value = 'ready'
+          waitingGpu.value = false
+          reportError(e)
+          message.value = '修复未完成'
+        }
+        throw e
+      }
+      return
+    }
+    const set = new Set(ids)
+    issues.value = issues.value.map((i) => (set.has(i.id) ? { ...i, fixed: true } : i))
+    stage.value = 'ready'
+    progress.value = 100
+    message.value = '修复完成'
+  }
+
+  async function unfixIssues(ids: string[]) {
+    if (!ids.length || !songId.value) return
+    const token = loadGen
+    const id = songId.value
+    stage.value = 'fix'
+    progress.value = 30
+    lastError.value = null
+    message.value = '撤销修复…'
+    if (usingBackend.value) {
+      try {
+        const jobId = await startUnfix(id, ids)
+        const completed = await pollJob(jobId, (job) => {
+          if (!stillThis(token, id)) return
+          stage.value = (job.stage === 'ready' ? 'ready' : job.stage) as PipelineStage
+          progress.value = job.progress
+          message.value = job.message
+          waitingGpu.value = Boolean(job.waiting)
+        })
+        const completedRunId = completed.repair_run_id
+        if (!completedRunId) throw new Error('撤销任务未返回结果版本，请重新打开歌曲')
+        if (!stillThis(token, id)) return
+        const [nextIssues, nextF0, nextMel, fixedSent] = await Promise.all([
+          fetchIssues(id),
+          fetchF0(id, 'fixed', completedRunId),
+          fetchMel(id, 'fixed', completedRunId),
+          fetchSegments(id, 'fixed', completedRunId),
+        ])
+        if (!stillThis(token, id) || !song.value) return
+        attachIssues(nextIssues)
+        applyFixedView(nextF0, nextMel, fixedSent)
+        const hasAcc = (song.value?.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
+        const accVer = song.value?.accompVersion || 'orig'
+        audioFixedUrl.value = audioUrl(id, 'vocals_fixed', completedRunId)
+        audioFixedAccompUrl.value = hasAcc ? `${audioUrl(id, 'accomp_fixed')}&v=${encodeURIComponent(accVer)}` : null
+        stage.value = 'ready'
+        progress.value = 100
+        waitingGpu.value = false
+        message.value = issues.value.some((i) => i.fixed) ? '已撤销所选修正' : '已全部撤销，曲线回到原 F0'
+      } catch (e) {
+        if (stillThis(token, id)) {
+          stage.value = 'ready'
+          waitingGpu.value = false
+          reportError(e)
+          message.value = '撤销未完成'
+        }
+        throw e
+      }
+      return
+    }
+    const set = new Set(ids)
+    issues.value = issues.value.map((i) => (set.has(i.id) ? { ...i, fixed: false } : i))
+    if (song.value && !issues.value.some((i) => i.fixed)) {
+      song.value.f0Fixed = { hopSec: song.value.f0Orig.hopSec, hz: song.value.f0Orig.hz }
+    }
+    stage.value = 'ready'
+    progress.value = 100
+    message.value = '已撤销'
+  }
+
+  async function ensureStemMidi(stemId: string): Promise<StemMidiData | null> {
+    const id = songId.value
+    if (!id || !usingBackend.value) return null
+    if (stemMidiMap.value[stemId]) return stemMidiMap.value[stemId]!
+    if (stemMidiLoading.value[stemId]) return null
+    const token = loadGen
+    stemMidiLoading.value = { ...stemMidiLoading.value, [stemId]: true }
+    stemMidiError.value = { ...stemMidiError.value, [stemId]: '' }
+    try {
+      const data = await fetchStemMidi(id, stemId)
+      if (!stillThis(token, id)) return null
+      if (data) {
+        stemMidiMap.value = { ...stemMidiMap.value, [stemId]: data }
+      }
+      return data
+    } catch (e) {
+      if (stillThis(token, id)) {
+        stemMidiError.value = { ...stemMidiError.value, [stemId]: toAppError(e).message }
+      }
+      return null
+    } finally {
+      if (stillThis(token, id)) {
+        stemMidiLoading.value = { ...stemMidiLoading.value, [stemId]: false }
+      }
+    }
+  }
+
+  return {
+    song,
+    issues,
+    analyzed,
+    stage,
+    progress,
+    message,
+    lastError,
+    waitingGpu,
+    uploadSpeed,
+    fileName,
+    songId,
+    audioOrigUrl,
+    audioFixedUrl,
+    audioFixedAccompUrl,
+    usingBackend,
+    stemMidiMap,
+    stemMidiLoading,
+    stemMidiError,
+    ensureStemMidi,
+    openCount,
+    fixedCount,
+    highCount,
+    displaySentences,
+    sentencesForVariant,
+    displayGroupFor,
+    sentenceStatus,
+    loadFromFile,
+    loadDemo,
+    openExisting,
+    unload,
+    analyze,
+    issuesByCategory,
+    fixIssues,
+    unfixIssues,
+    reportError,
+    dismissError,
+  }
+})

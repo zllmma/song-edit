@@ -247,6 +247,79 @@ def test_plan_execute_flag() -> None:
         raise AssertionError("非布尔 execute 应该被拒")
 
 
+def test_plan_technique_validation() -> None:
+    p = normalize(
+        {
+            "action": "technique",
+            "say": "给这段加上自然颤音",
+            "interval": [1.5, 3.2],
+            "technique": {"technique": "vibrato", "mode": "add", "strength": 0.7, "rate_hz": 5.5},
+        },
+        duration_s=10.0,
+    )
+    assert p["action"] == "technique"
+    assert p["execute"] is True
+    assert p["interval"] == [1.5, 3.2]
+    assert p["technique"]["technique"] == "vibrato"
+    assert p["technique"]["mode"] == "add"
+    assert p["technique"]["rate_hz"] == 5.5
+
+    # 缺选区必须拒
+    try:
+        normalize({"action": "technique", "say": "加颤音", "technique": {"technique": "vibrato"}})
+    except PlanError as exc:
+        assert "区间" in str(exc)
+    else:
+        raise AssertionError("technique 无区间应该被拒")
+
+    # 非法 mode 必须拒
+    try:
+        normalize(
+            {"action": "technique", "say": "x", "interval": [1.0, 2.0],
+             "technique": {"technique": "glissando", "mode": "invalid"}},
+            duration_s=10.0,
+        )
+    except PlanError as exc:
+        assert "mode" in str(exc)
+    else:
+        raise AssertionError("非法技巧 mode 应该被拒")
+
+
+def test_plan_stretch_validation() -> None:
+    p = normalize(
+        {
+            "action": "stretch",
+            "say": "把「黑」字多唱一拍并同步拉伸伴奏",
+            "interval": [1.0, 1.6],
+            "stretch": {"delta_beats": 1.0, "sync_accompaniment": True, "word_text": "黑"},
+        },
+        duration_s=10.0,
+    )
+    assert p["action"] == "stretch"
+    assert p["execute"] is True
+    assert p["interval"] == [1.0, 1.6]
+    assert p["stretch"]["delta_beats"] == 1.0
+    assert p["stretch"]["sync_accompaniment"] is True
+    assert p["stretch"]["word_text"] == "黑"
+
+    try:
+        normalize({"action": "stretch", "say": "多唱一拍", "stretch": {"delta_beats": 1.0}})
+    except PlanError as exc:
+        assert "区间" in str(exc)
+    else:
+        raise AssertionError("stretch 无区间应该被拒")
+
+    try:
+        normalize(
+            {"action": "stretch", "say": "x", "interval": [1.0, 1.6], "stretch": {"delta_beats": 0}},
+            duration_s=10.0,
+        )
+    except PlanError as exc:
+        assert "delta_beats" in str(exc)
+    else:
+        raise AssertionError("delta_beats=0 应该被拒")
+
+
 def test_plan_select_trim_separate_mix() -> None:
     p_sel = normalize({"action": "select", "say": "选中第一句", "interval": [10.0, 14.5]})
     assert p_sel["execute"] is False
@@ -770,6 +843,38 @@ def test_chat_maps_401_to_a_readable_error() -> None:
         server.shutdown()
         server.server_close()
 
+
+
+def test_plan_beautify_and_get_issues() -> None:
+    p1 = normalize({"action": "beautify", "say": "修复全部音高问题", "beautify": {"category": "pitch"}})
+    assert p1["action"] == "beautify"
+    assert p1["execute"] is True
+    assert p1["beautify"] == {"category": "pitch", "issue_ids": None, "revert": False}
+
+    p2 = normalize({
+        "action": "beautify",
+        "say": "撤销这条修复",
+        "beautify": {"issue_ids": ["iss_0001"], "revert": True},
+    })
+    assert p2["beautify"] == {"category": "all", "issue_ids": ["iss_0001"], "revert": True}
+
+    try:
+        normalize({"action": "beautify", "say": "x", "beautify": {"category": "invalid"}})
+    except PlanError as exc:
+        assert "beautify.category" in str(exc)
+    else:
+        raise AssertionError("非法 beautify.category 应该报错")
+
+    issues = [
+        {"id": "iss_1", "category": "pitch", "type": "音高偏离", "start": 1.0, "end": 1.5, "value": 30, "unit": "cents", "title": "偏低", "fixed": False},
+        {"id": "iss_2", "category": "timbre", "type": "气口过强", "start": 5.0, "end": 5.4, "value": -6, "unit": "dB", "title": "气口", "fixed": True},
+    ]
+    tl = {"duration_s": 10.0, "sentences": [{"index": 0, "text": "春眠不觉晓", "start": 1.0, "end": 3.0}], "words": []}
+    tools = StubTools(path="a.wav", results={}, preloaded_timeline=tl, preloaded_issues=issues)
+    assert tools.call("get_timeline")["n_sentences"] == 1
+    assert tools.runs == [], "预载词轴不应触发子进程"
+    res = tools.call("get_issues", {"category": "pitch"})
+    assert res["total"] == 1 and res["open"] == 1 and res["items"][0]["id"] == "iss_1"
 
 
 # --------------------------------------------------------------------------

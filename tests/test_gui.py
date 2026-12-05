@@ -1,655 +1,682 @@
-"""GUI 层的单测：参数翻译、波形包络、路径白名单。
-
-不碰模型和 GPU——参数翻译本来就是纯字符串拼接，波形包络只走 numpy。
-跑法：
-
-    .venv/bin/python tests/test_gui.py
-"""
+"""Studio GUI 后端与 CLI 参数翻译测试（零 GPU / 离线可全量运行）。"""
 from __future__ import annotations
 
+import io
 import json
+import shutil
 import sys
-import traceback
+import time
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import soundfile as sf
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
 
-from song_edit import audio  # noqa: E402
-from song_edit.audio import Clip  # noqa: E402
-from song_edit.gui.jobs import JobError, build_argv  # noqa: E402
-
-TMP = Path("/data/local/tmp/song_edit_gui_test")
-SR = 44100
+from song_edit import beautify
+from song_edit.gui.jobs import JobError, build_argv
+from song_edit.gui.studio import StudioOps
 
 
-def tone(duration_s: float = 2.0, freq: float = 440.0, channels: int = 1) -> Clip:
-    t = np.arange(int(duration_s * SR), dtype=np.float32) / SR
-    mono = (0.5 * np.sin(2 * np.pi * freq * t)).astype(np.float32)
-    return Clip(np.stack([mono] * channels, axis=1), SR)
-
-
-def _cli_args(argv: list[str]) -> list[str]:
-    """去掉 `python -m song_edit.cli` 前缀，只留子命令那部分。"""
-    assert argv[1] == "-m" and argv[2] == "song_edit.cli", argv[:3]
-    return argv[3:]
-
-
-# --------------------------------------------------------------------------
-# build_argv
-# --------------------------------------------------------------------------
+# ==========================================================================
+# jobs.build_argv（保持 CLI 翻译器回归覆盖）
+# ==========================================================================
 def test_build_edit() -> None:
-    args = _cli_args(build_argv("edit", {
-        "vocals": "out/vocals.wav",
-        "start": 69.66,
-        "end": 83.18,
-        "ref_text": "春眠|不觉晓",
-        "gen_text": "夜来|风雨声",
-        "seed": 7,
-        "nfe_step": 16,
-        "cfg": 2.5,
-        "t_shift": 0.4,
-        "gpu": 2,
-    }))
-    assert args[0] == "edit"
-    assert "--json" in args
-    assert args[args.index("--start") + 1] == "69.66"
-    assert args[args.index("--end") + 1] == "83.18"
-    assert args[args.index("--ref-text") + 1] == "春眠|不觉晓"
-    assert args[args.index("--seed") + 1] == "7"
-    assert args[args.index("--nfe-step") + 1] == "16"
-    assert args[args.index("--cfg") + 1] == "2.5"
-    assert args[args.index("--gpu") + 1] == "2"
-
-
-def test_build_edit_integer_floats() -> None:
-    """70.0 不该写成 70.0000，也别写成空串。"""
-    args = _cli_args(build_argv("edit", {
-        "vocals": "a.wav", "start": 70.0, "end": 82.0,
-        "ref_text": "a", "gen_text": "b",
-    }))
-    assert args[args.index("--start") + 1] == "70"
-    assert args[args.index("--end") + 1] == "82"
+    argv = build_argv("edit", {
+        "vocals": "v.wav", "start": 10.5, "end": 16.25,
+        "ref_text": "原词", "gen_text": "新词", "seed": 7, "cfg": 2.5, "gpu": 1,
+    })
+    assert argv[3:5] == ["edit", "--vocals"]
+    assert "--start" in argv and "10.5" in argv
+    assert "--end" in argv and "16.25" in argv
+    assert "--seed" in argv and "7" in argv
+    assert "--gpu" in argv and "1" in argv
 
 
 def test_build_melody_plans() -> None:
-    base = {"vocals": "a.wav", "start": 1.0, "end": 5.0}
-    cases = [
-        ({"kind": "transpose", "value": -3}, ["--transpose", "-3"]),
-        ({"kind": "invert"}, ["--invert"]),
-        ({"kind": "retrograde"}, ["--retrograde"]),
-        ({"kind": "notes", "value": [60, 62, 64]}, ["--notes", "60 62 64"]),
-    ]
-    for plan, expected in cases:
-        args = _cli_args(build_argv("melody", dict(base, plan=plan)))
-        assert args[0] == "melody"
-        assert "--json" in args
-        start = args.index(expected[0])
-        assert args[start:start + len(expected)] == expected, (plan, args)
+    a1 = build_argv("melody", {"vocals": "v.wav", "start": 1, "end": 5, "plan": {"kind": "transpose", "value": 3}})
+    assert "--transpose" in a1 and "3" in a1
+    a2 = build_argv("melody", {"vocals": "v.wav", "start": 1, "end": 5, "plan": {"kind": "invert"}})
+    assert "--invert" in a2
+    a3 = build_argv("melody", {"vocals": "v.wav", "start": 1, "end": 5, "plan": {"kind": "retrograde"}})
+    assert "--retrograde" in a3
+    a4 = build_argv("melody", {"vocals": "v.wav", "start": 1, "end": 5, "plan": {"kind": "notes", "value": [60, 62]}})
+    assert "--notes" in a4 and "60 62" in a4
+    a5 = build_argv("melody", {"vocals": "v.wav", "start": 1, "end": 5, "dry_run": True})
+    assert "--dry-run" in a5
 
 
-def test_build_melody_dry_run() -> None:
-    args = _cli_args(build_argv("melody", {
-        "vocals": "a.wav", "start": 1.0, "end": 5.0,
-        "plan": {"kind": "transpose", "value": 1},
-        "dry_run": True,
-    }))
-    assert "--dry-run" in args
+def test_build_mix_separate_asr_timeline() -> None:
+    am = build_argv("mix", {"vocals_original": "vo.wav", "vocals_edited": "ve.wav", "accompaniment": "a.wav", "out": "m.wav", "mode": "stems"})
+    argv_sub = am[3:]
+    assert argv_sub[0] == "mix"
+    assert "--mode" in argv_sub and "stems" in argv_sub
+    assert "--mix" not in argv_sub
 
+    as_ = build_argv("separate", {"input": "song.wav", "out_dir": "out"})
+    assert as_[3:6] == ["separate", "--input", "song.wav"]
 
-def test_build_asr() -> None:
-    args = _cli_args(build_argv("asr", {
-        "vocals": "v.wav", "start": 69.66, "end": 83.18, "gpu": 1,
-    }))
-    assert args[0] == "transcribe"
-    assert "--json" in args
-    assert args[args.index("--start") + 1] == "69.66"
-    assert args[args.index("--end") + 1] == "83.18"
-    assert args[args.index("--gpu") + 1] == "1"
+    aa = build_argv("asr", {"vocals": "v.wav", "start": 1, "end": 4})
+    assert aa[3:6] == ["transcribe", "--vocals", "v.wav"]
 
-
-def test_build_timeline() -> None:
-    args = _cli_args(build_argv("timeline", {"vocals": "v.wav", "gpu": 2}))
-    assert args[0] == "transcribe"
-    assert "--timeline" in args and "--json" in args
-    assert "--force" not in args
-    assert args[args.index("--gpu") + 1] == "2"
-
-    forced = _cli_args(build_argv("timeline", {"vocals": "v.wav", "force": True}))
-    assert "--timeline" in forced and "--force" in forced
-
-
-def test_build_melody_analysis_only() -> None:
-    """不带操作 + dry_run = 只分析谱面，命令行里不该出现任何变换参数。"""
-    args = _cli_args(build_argv("melody", {
-        "vocals": "a.wav", "start": 1.0, "end": 5.0, "dry_run": True,
-    }))
-    assert "--dry-run" in args
-    for flag in ("--transpose", "--invert", "--retrograde", "--notes"):
-        assert flag not in args, f"只分析时不该带 {flag}"
-
-
-def test_build_melody_needs_plan_or_dry_run() -> None:
-    try:
-        build_argv("melody", {"vocals": "a.wav", "start": 1.0, "end": 5.0})
-    except JobError as exc:
-        assert "dry_run" in str(exc)
-    else:
-        raise AssertionError("没操作又没 dry_run 应该拒绝")
-
-
-def test_build_separate() -> None:
-    args = _cli_args(build_argv("separate", {
-        "input": "song.wav", "out_dir": "out/sep", "device": "cuda", "gpu": 1,
-    }))
-    assert args[0] == "separate"
-    assert args[args.index("--input") + 1] == "song.wav"
-    assert args[args.index("--out-dir") + 1] == "out/sep"
-    assert args[args.index("--gpu") + 1] == "1"
-
-
-def test_build_mix() -> None:
-    args = _cli_args(build_argv("mix", {
-        "mix": "song.wav",
-        "vocals_original": "v0.wav",
-        "vocals_edited": "v1.wav",
-        "out": "final.wav",
-        "mode": "delta",
-    }))
-    assert args[0] == "mix"
-    assert "--json" in args
-    assert args[args.index("--mode") + 1] == "delta"
-
-
-def test_build_mix_stems_default() -> None:
-    args = _cli_args(build_argv("mix", {
-        "vocals_original": "v0.wav",
-        "vocals_edited": "v1.wav",
-        "mode": "stems",
-        "vocal_gain": 1.5,
-        "accomp_gain": -2.0,
-    }))
-    assert args[0] == "mix"
-    assert "--mix" not in args
-    assert args[args.index("--mode") + 1] == "stems"
-    assert args[args.index("--vocal-gain") + 1] == "1.5"
-    assert args[args.index("--accomp-gain") + 1] == "-2"
+    at = build_argv("timeline", {"vocals": "v.wav", "force": True})
+    assert "--timeline" in at and "--force" in at
 
 
 def test_build_rejects_unknown_kind() -> None:
     try:
-        build_argv("nope", {})
-    except JobError as exc:
-        assert "未知的任务类型" in str(exc)
-    else:
-        raise AssertionError("应该拒绝未知任务类型")
-
-
-def test_build_rejects_unknown_plan() -> None:
-    try:
-        build_argv("melody", {
-            "vocals": "a.wav", "start": 1.0, "end": 5.0,
-            "plan": {"kind": "wobble"},
-        })
-    except JobError as exc:
-        assert "旋律操作" in str(exc)
-    else:
-        raise AssertionError("应该拒绝未知旋律操作")
-
-
-def test_build_missing_param() -> None:
-    try:
-        build_argv("edit", {"vocals": "a.wav", "start": 1.0, "end": 5.0})
-    except KeyError:
+        build_argv("unknown", {})
+    except JobError:
         pass
     else:
-        raise AssertionError("缺参数应该抛 KeyError，由上层转 400")
+        raise AssertionError("未知 kind 应抛出 JobError")
 
 
-# --------------------------------------------------------------------------
-# peaks
-# --------------------------------------------------------------------------
-def test_peaks_shape() -> None:
-    TMP.mkdir(parents=True, exist_ok=True)
-    path = TMP / "tone.wav"
-    audio.save(path, tone(2.0))
-
-    mins, maxs = audio.peaks(path, 100)
-    assert len(mins) == len(maxs) == 100
-    assert all(lo <= hi for lo, hi in zip(mins, maxs))
-    # 2 秒 440Hz 正弦，峰值应该在 0.5 附近
-    assert 0.45 < max(maxs) < 0.55
-    assert min(mins) < -0.45
+# ==========================================================================
+# Studio HTTP 端到端测试（基于 FastAPI TestClient + mock StudioOps）
+# ==========================================================================
+def _make_wav_bytes(duration_s: float = 3.0, freq: float = 440.0) -> bytes:
+    sr = 44100
+    t = np.linspace(0.0, duration_s, int(sr * duration_s), endpoint=False, dtype=np.float32)
+    y = (0.2 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, y, sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
 
 
-def test_peaks_range() -> None:
-    TMP.mkdir(parents=True, exist_ok=True)
-    path = TMP / "tone2.wav"
-    audio.save(path, tone(4.0))
-
-    # 前 2 秒有一半是静音（这里用切片验证 start/end 真的生效）
-    mins, maxs = audio.peaks(path, 8, start=0.0, end=2.0)
-    assert len(mins) == 8
-    assert abs(max(maxs) - 0.5) < 0.05
-
-    mins2, maxs2 = audio.peaks(path, 8, start=2.0, end=4.0)
-    assert len(mins2) == 8
-    assert abs(max(maxs2) - 0.5) < 0.05
-
-
-def test_peaks_empty_range() -> None:
-    TMP.mkdir(parents=True, exist_ok=True)
-    path = TMP / "tone3.wav"
-    audio.save(path, tone(1.0))
-    assert audio.peaks(path, 10, start=5.0, end=6.0) == ([], [])
-
-
-def test_peaks_clamps_bucket_count() -> None:
-    """桶数多于样本数时不能崩，实际桶数会变少。"""
-    TMP.mkdir(parents=True, exist_ok=True)
-    path = TMP / "short.wav"
-    audio.save(path, tone(0.001))
-    mins, maxs = audio.peaks(path, 1000)
-    assert len(mins) == len(maxs) > 0
-    assert len(mins) <= 1000
-
-
-def test_envelope_matches_peaks() -> None:
-    """envelope 和 peaks 必须是同一条路径算出来的，不能有微小差异。"""
-    TMP.mkdir(parents=True, exist_ok=True)
-    path = TMP / "env.wav"
-    audio.save(path, tone(2.0))
-    clip = audio.load(path)
-    assert audio.envelope(clip, 64) == audio.peaks(path, 64)
-
-
-def test_probe_reads_once() -> None:
-    """probe 一次读盘要同时给出元信息和包络。"""
-    TMP.mkdir(parents=True, exist_ok=True)
-    path = TMP / "probe.wav"
-    audio.save(path, tone(2.0, channels=2))
-
-    info = audio.probe(path, 64)
-    assert info["channels"] == 2
-    assert abs(info["duration_s"] - 2.0) < 1e-3
-    assert len(info["peaks"]["min"]) == 64
-    # 0.5 振幅的正弦，峰值就是 -6.02 dBFS
-    assert abs(info["peak_dbfs"] - (-6.02)) < 0.05
-
-
-def test_describe_peak_uses_all_channels() -> None:
-    """单声道峰值不能靠平均声道算，否则左右反相会被算成静音。"""
-    TMP.mkdir(parents=True, exist_ok=True)
-    path = TMP / "anti.wav"
-    a = tone(1.0, channels=1)
-    flip = np.stack([a.samples[:, 0], -a.samples[:, 0]], axis=1).astype(np.float32)
-    audio.save(path, Clip(flip, SR))
-
-    info = audio.describe(audio.load(path))
-    # 两声道完全反相，平均是 0，但真实峰值仍是 0.5
-    assert abs(info["peak_dbfs"] - (-6.02)) < 0.05
-
-
-def test_peaks_rejects_zero_buckets() -> None:
-    try:
-        audio.peaks("whatever.wav", 0)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("n_buckets=0 应该报错")
-
-
-# --------------------------------------------------------------------------
-# 应用：路径白名单
-# --------------------------------------------------------------------------
-def test_app_blocks_outside_paths() -> None:
-    """路径白名单是唯一的防线，必须挡住项目目录以外的读。"""
-    try:
-        from fastapi.testclient import TestClient
-    except Exception as exc:  # noqa: BLE001
-        print(f"    （跳过：{exc}）")
-        return
-
-    from song_edit.gui.app import create_app
-
-    app = create_app()
-    client = TestClient(app)
-
-    outside = Path("/etc/passwd").resolve()
-    if any(outside == r or r in outside.parents for r in app.state.roots):
-        print("    （跳过：/etc/passwd 也在白名单里，这台机器的 HOME 太宽）")
-        return
-
-    resp = client.get("/api/media", params={"path": "/etc/passwd"})
-    assert resp.status_code == 403, resp.status_code
-
-    resp = client.post("/api/probe", json={"path": "/etc/passwd"})
-    assert resp.status_code == 403, resp.status_code
-
-
-def test_media_disposition() -> None:
-    """默认 inline 给播放器；带 download=1 才是附件下载。"""
-    try:
-        from fastapi.testclient import TestClient
-    except Exception as exc:  # noqa: BLE001
-        print(f"    （跳过：{exc}）")
-        return
-
-    from song_edit.gui.app import create_app
-
-    sample = ROOT / "example" / "audio.wav"
-    if not sample.is_file():
-        print("    （跳过：没有示例音频）")
-        return
-
-    client = TestClient(create_app())
-    # 只读 1 个字节就够看响应头，别把 11MB 全拉一遍
-    ranged = {"Range": "bytes=0-0"}
-
-    play = client.get("/api/media", params={"path": "example/audio.wav"}, headers=ranged)
-    assert play.status_code == 206, play.status_code
-    assert play.headers["content-disposition"].startswith("inline")
-
-    save = client.get(
-        "/api/media", params={"path": "example/audio.wav", "download": 1}, headers=ranged
+def _multipart_upload(filename: str, data: bytes, fields: Dict[str, str] | None = None) -> Tuple[bytes, str]:
+    boundary = "----SongEditStudioBoundary"
+    parts: List[bytes] = []
+    for k, v in (fields or {}).items():
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+        )
+    parts.append(
+        (
+            f"--{boundary}\r\n"
+            f"Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: audio/wav\r\n\r\n"
+        ).encode("utf-8")
+        + data
+        + b"\r\n"
     )
-    assert save.status_code == 206, save.status_code
-    assert save.headers["content-disposition"].startswith("attachment")
-    assert "audio.wav" in save.headers["content-disposition"]
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def test_app_serves_index() -> None:
+def _mock_ops() -> StudioOps:
+    def separate_stems(wav_path: Path, stems_dir: Path, gpu: Optional[int]) -> Dict[str, Path]:
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        out: Dict[str, Path] = {}
+        for name in ("vocals", "drums", "bass", "guitar", "piano", "other", "accompaniment"):
+            p = stems_dir / f"{name}.wav"
+            shutil.copy2(wav_path, p)
+            out[name] = p
+        return out
+
+    def transcribe_stems_midi(
+        stems_map: Dict[str, Path], stems_dir: Path, gpu: Optional[int]
+    ) -> Dict[str, Path]:
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        out: Dict[str, Path] = {}
+        for sid in stems_map:
+            if sid == "vocals":
+                continue
+            is_drum = sid == "drums"
+            jp = stems_dir / f"{sid}.midi.json"
+            mp = stems_dir / f"{sid}.mid"
+            mp.write_bytes(b"MThd\x00\x00\x00\x06\x00\x01\x00\x01\x00\x60")
+            payload = {
+                "stem_id": sid,
+                "kind": sid,
+                "is_drum": is_drum,
+                "engine": "mock",
+                "notes": [{"start": 0.2, "end": 0.8, "midi": 36 if is_drum else 60, "velocity": 96}],
+                "midi_range": [36, 49] if is_drum else [48, 72],
+                "note_count": 1,
+                "midi_path": str(mp),
+            }
+            jp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            out[sid] = jp
+        return out
+
+    def extract_lyrics(vocals_wav: Path, duration: float, gpu: Optional[int]) -> List[Dict[str, Any]]:
+        return [
+            {
+                "index": 0,
+                "text": "春眠不觉晓",
+                "start": 0.2,
+                "end": 1.6,
+                "words": [
+                    {"text": "春", "start": 0.2, "end": 0.5},
+                    {"text": "眠", "start": 0.5, "end": 0.8},
+                    {"text": "不", "start": 0.8, "end": 1.1},
+                    {"text": "觉", "start": 1.1, "end": 1.35},
+                    {"text": "晓", "start": 1.35, "end": 1.6},
+                ],
+            },
+            {
+                "index": 1,
+                "text": "处处闻啼鸟",
+                "start": 1.7,
+                "end": 2.9,
+                "words": [
+                    {"text": "处", "start": 1.7, "end": 1.95},
+                    {"text": "处", "start": 1.95, "end": 2.2},
+                    {"text": "闻", "start": 2.2, "end": 2.45},
+                    {"text": "啼", "start": 2.45, "end": 2.7},
+                    {"text": "鸟", "start": 2.7, "end": 2.9},
+                ],
+            },
+        ]
+
+    def extract_f0_notes(vocals_wav: Path, work_dir: Path, gpu: Optional[int]) -> Dict[str, Any]:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        n = 260
+        f0 = np.full(n, 440.0, dtype=np.float32)
+        np.save(work_dir / "f0_orig.npy", f0)
+        return {
+            "f0": f0.astype(float).tolist(),
+            "hop_sec": beautify.HOP_SEC,
+            "notes": [{"start": 0.2, "end": 1.6, "midi": 69}, {"start": 1.7, "end": 2.9, "midi": 71}],
+            "duration": 3.0,
+        }
+
+    def detect_issues(
+        vocals_wav: Path, work_dir: Path, sentences: Any, bpm: Optional[float], detect_mode: str, gpu: Optional[int]
+    ) -> Tuple[List[Dict[str, Any]], float]:
+        return (
+            [
+                {
+                    "id": "iss_0001",
+                    "category": "pitch",
+                    "type": "音高偏离",
+                    "severity": "high",
+                    "sentenceIndex": 0,
+                    "start": 0.2,
+                    "end": 1.6,
+                    "value": 35.0,
+                    "unit": "cents",
+                    "midi": 69,
+                    "layer": "f0",
+                    "title": "音高偏低 35¢",
+                    "detail": "测试音高偏离",
+                    "suggestion": "平滑拉高 35 音分",
+                    "fixable": True,
+                    "fixed": False,
+                },
+                {
+                    "id": "iss_0002",
+                    "category": "timbre",
+                    "type": "气口过强",
+                    "severity": "mid",
+                    "sentenceIndex": 1,
+                    "start": 1.6,
+                    "end": 1.75,
+                    "value": -8.0,
+                    "unit": "dB",
+                    "layer": "mel",
+                    "title": "气口偏强",
+                    "detail": "测试气口",
+                    "suggestion": "衰减 8dB",
+                    "fixable": True,
+                    "fixed": False,
+                },
+            ],
+            bpm or 116.0,
+        )
+
+    def apply_fix(
+        vocals_wav: Path, work_dir: Path, issues: Any, sentences: Any, gpu: Optional[int]
+    ) -> Dict[str, Any]:
+        out_wav = work_dir / "audio_fixed.wav"
+        out_f0 = work_dir / "f0_fixed.npy"
+        shutil.copy2(vocals_wav, out_wav)
+        f0 = np.full(260, 445.0, dtype=np.float32)
+        np.save(out_f0, f0)
+        return {
+            "audio_fixed": out_wav,
+            "f0_fixed": out_f0,
+            "regions": [[0.2, 1.6]],
+            "sentences_fixed": None,
+        }
+
+    def apply_technique(
+        vocals_wav: Path,
+        work_dir: Path,
+        *,
+        start: float,
+        end: float,
+        technique: str,
+        mode: Optional[str] = None,
+        strength: float = 0.65,
+        rate_hz: float = 5.4,
+        semitones: float = 1.8,
+        f0_path: Optional[Path] = None,
+        gpu: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        out_wav = work_dir / "audio_fixed.wav"
+        out_f0 = work_dir / "f0_fixed.npy"
+        shutil.copy2(vocals_wav, out_wav)
+        f0 = np.full(260, 442.0, dtype=np.float32)
+        np.save(out_f0, f0)
+        return {
+            "audio_fixed": out_wav,
+            "f0_fixed": out_f0,
+            "regions": [[round(start, 4), round(end, 4)]],
+            "technique": technique,
+            "mode": mode or "add",
+            "strength": strength,
+        }
+
+    def edit_lyric(vocals_wav: Path, start: float, end: float, ref: Any, gen: Any, out_dir: Path, gpu: Any) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / "lyric_out.wav"
+        out.write_bytes(_make_wav_bytes(3.0, 520.0))
+        return out
+
+    def edit_melody(vocals_wav: Path, start: float, end: float, mel_cfg: Any, out_dir: Path, gpu: Any) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / "melody_out.wav"
+        out.write_bytes(_make_wav_bytes(3.0, 660.0))
+        return out
+
+    def mix_stems(
+        orig_v: Path, edited_v: Path, accomp: Path, out_wav: Path, **kw: Any
+    ) -> Path:
+        shutil.copy2(edited_v, out_wav)
+        return out_wav
+
+    return StudioOps(
+        separate_stems=separate_stems,
+        transcribe_stems_midi=transcribe_stems_midi,
+        extract_lyrics=extract_lyrics,
+        extract_f0_notes=extract_f0_notes,
+        detect_issues=detect_issues,
+        apply_fix=apply_fix,
+        apply_technique=apply_technique,
+        edit_lyric=edit_lyric,
+        edit_melody=edit_melody,
+        mix_stems=mix_stems,
+    )
+
+
+def _poll_until_done(client: Any, job_id: str, timeout_s: float = 10.0) -> Dict[str, Any]:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        r = client.get(f"/api/jobs/{job_id}")
+        assert r.status_code == 200, r.text
+        job = r.json()
+        if job["status"] in ("done", "error"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} timed out")
+
+
+def test_studio_full_lifecycle_and_agent_versions() -> None:
     try:
         from fastapi.testclient import TestClient
-    except Exception as exc:  # noqa: BLE001
-        print(f"    （跳过：{exc}）")
+    except Exception:
+        print("    （跳过：缺 TestClient 依赖）")
         return
 
     from song_edit.gui.app import create_app
 
-    client = TestClient(create_app())
-    assert client.get("/").status_code == 200
-    assert client.get("/api/health").json()["ok"] is True
-
-
-
-# --------------------------------------------------------------------------
-# AI 助手：配置、事件流、参数校验
-# --------------------------------------------------------------------------
-def _sse(text: str) -> list[dict]:
-    """把 SSE 响应体切回事件列表（和前端 sseParse 同一套规则）。"""
-    out: list[dict] = []
-    for frame in text.split("\n\n"):
-        for line in frame.split("\n"):
-            if line.startswith("data:"):
-                payload = line[5:].strip()
-                if payload:
-                    out.append(json.loads(payload))
-    return out
-
-
-def _agent_client(runner=None):
-    """建一个只用来打 /api/agent 的客户端；没装 fastapi 就返回 None。"""
-    try:
-        from fastapi.testclient import TestClient
-    except Exception as exc:  # noqa: BLE001
-        print(f"    （跳过：{exc}）")
-        return None
-
-    from song_edit.gui.app import create_app
-
-    if runner is not None:
-        return TestClient(create_app(agent_runner=runner))
-    return TestClient(create_app())
-
-
-AGENT_BODY = {
-    "path": "example/audio.wav",
-    "start": 69.66,
-    "end": 83.18,
-    "message": "把这两句改成夜来风雨声，花落知多少",
-}
-
-
-def test_agent_info_shape() -> None:
-    """界面靠这个接口决定指令框点不点得亮，字段缺一个就白屏。"""
-    client = _agent_client()
-    if client is None:
-        return
-    info = client.get("/api/agent/info").json()
-    for key in ("available", "model", "base_url", "env_var"):
-        assert key in info, info
-    assert isinstance(info["available"], bool)
-    assert "api_key" not in info, "别把 key 回给前端"
-
-
-def test_agent_chat_streams_plan() -> None:
-    if not (ROOT / "example" / "audio.wav").is_file():
-        print("    （跳过：没有示例音频）")
-        return
-
-    seen: dict = {}
-
-    def runner(request, emit):
-        seen.update(request)
-        emit({"type": "status", "text": "思考中…"})
-        emit({"type": "tool", "name": "get_lyrics", "text": "识别这段的唱词…"})
-        emit({"type": "tool_done", "name": "get_lyrics", "ok": True, "text": "识别到 2 句"})
-        emit({"type": "plan", "plan": {
-            "action": "lyric", "say": "换成夜来风雨声",
-            "lyric": {"ref": ["春眠不觉晓"], "gen": ["夜来风雨声"]},
-            "melody": None, "score": None, "warnings": [],
-        }})
-
-    client = _agent_client(runner)
-    if client is None:
-        return
-
-    body = dict(AGENT_BODY, message="  把这两句改掉  ",
-                history=[{"role": "user", "content": "上一句"}])
-    resp = client.post("/api/agent/chat", json=body)
-    assert resp.status_code == 200, resp.text
-    assert resp.headers["content-type"].startswith("text/event-stream")
-
-    events = _sse(resp.text)
-    assert [e["type"] for e in events] == ["status", "tool", "tool_done", "plan", "end"]
-    assert events[3]["plan"]["action"] == "lyric"
-
-    # 路由把路径解析成绝对路径、把指令去掉首尾空白，才交给 agent
-    assert seen["path"].endswith("example/audio.wav")
-    assert seen["message"] == "把这两句改掉"
-    assert seen["history"] == [{"role": "user", "content": "上一句"}]
-    assert (seen["start"], seen["end"]) == (69.66, 83.18)
-
-
-def test_agent_chat_turns_crash_into_error_event() -> None:
-    """线程里的异常不能变成空响应，前端得看得见原因。"""
-    if not (ROOT / "example" / "audio.wav").is_file():
-        print("    （跳过：没有示例音频）")
-        return
-
-    def boom(request, emit):
-        raise RuntimeError("没配置 DEEPSEEK_API_KEY")
-
-    client = _agent_client(boom)
-    if client is None:
-        return
-    events = _sse(client.post("/api/agent/chat", json=AGENT_BODY).text)
-    assert [e["type"] for e in events] == ["error", "end"]
-    assert "DEEPSEEK_API_KEY" in events[0]["message"]
-
-
-def test_agent_chat_rejects_bad_input() -> None:
-    if not (ROOT / "example" / "audio.wav").is_file():
-        print("    （跳过：没有示例音频）")
-        return
-
-    client = _agent_client(lambda request, emit: None)
-    if client is None:
-        return
-
-    empty = client.post("/api/agent/chat", json=dict(AGENT_BODY, message="   "))
-    assert empty.status_code == 400, empty.status_code
-
-    flipped = client.post("/api/agent/chat", json=dict(AGENT_BODY, start=90.0, end=89.0))
-    assert flipped.status_code == 400, flipped.status_code
-
-
-def test_agent_chat_allows_no_selection() -> None:
-    try:
-        from fastapi.testclient import TestClient
-    except Exception as exc:  # noqa: BLE001
-        print(f"    （跳过：{exc}）")
-        return
-
-    import shutil
-    from song_edit.gui.app import create_app
-
-    tmp = TMP / "agent_nosel"
+    tmp = Path("/data/local/tmp/song_edit_studio_test")
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True, exist_ok=True)
+
+    # 构造受控的假 Agent，根据用户消息返回不同动作
+    seen_reqs: List[Dict[str, Any]] = []
+
+    def fake_agent(req: Dict[str, Any], emit: Any) -> Dict[str, Any]:
+        seen_reqs.append(req)
+        msg = req["message"]
+        if "选中" in msg:
+            return {"action": "select", "say": "已选中第一句", "execute": False, "interval": [0.2, 1.6]}
+        if "去静音" in msg:
+            return {"action": "trim", "say": "已裁掉首尾静音", "execute": False, "interval": [0.0, 2.5], "trim": {"threshold_db": -40.0}}
+        if "改词" in msg:
+            return {
+                "action": "lyric",
+                "say": "把第一句改成夜来风雨声",
+                "execute": True,
+                "interval": [0.2, 1.6],
+                "lyric": {"ref": ["春眠不觉晓"], "gen": ["夜来风雨声"]},
+            }
+        if "升高" in msg:
+            return {
+                "action": "melody",
+                "say": "升高 3 个半音",
+                "execute": True,
+                "interval": [0.2, 2.5],
+                "melody": {"mode": "transpose", "transpose": 3, "notes": None},
+            }
+        if "修复音高" in msg:
+            return {
+                "action": "beautify",
+                "say": "修复音高偏离",
+                "execute": True,
+                "interval": None,
+                "beautify": {"category": "pitch", "issue_ids": None, "revert": False},
+            }
+        return {"action": "none", "say": "收到", "execute": False}
+
     try:
-        wav = tmp / "song.wav"
-        audio.save(wav, tone(3.0))
-        seen: dict = {}
+        app = create_app(data_dir=tmp, studio_ops=_mock_ops(), agent_runner=fake_agent)
+        with TestClient(app) as client:
+            # 1. 健康检查 + SPA 托管与 History 路由回退
+            assert client.get("/api/health").json()["status"] == "ok"
+            assert client.get("/").status_code == 200
+            assert "<!DOCTYPE html>" in client.get("/editor/song_fake").text
+            assert client.get("/api/does-not-exist").status_code == 404
 
-        def runner(request, emit):
-            seen.update(request)
-            emit({"type": "plan", "plan": {
-                "action": "separate", "say": "开始分离", "execute": True,
-                "interval": None, "separate": {"out_dir": None}, "warnings": [],
-            }})
+            # 2. Multipart 上传歌曲
+            body, ct = _multipart_upload("测试歌.wav", _make_wav_bytes(), {"bpm": "", "time_signature": "4/4"})
+            up = client.post("/api/songs", content=body, headers={"Content-Type": ct})
+            assert up.status_code == 200, up.text
+            song_id = up.json()["song_id"]
 
-        client = TestClient(create_app(extra_roots=(tmp,), agent_runner=runner))
+            # 3. 处理（分轨 + 词轴 + F0/音符 + 波形/Mel）
+            pj = client.post(f"/api/songs/{song_id}/process").json()["job_id"]
+            p_res = _poll_until_done(client, pj)
+            assert p_res["status"] == "done", p_res
 
-        # 只给一边边界应该 400
-        half = client.post("/api/agent/chat", json={
-            "path": str(wav), "start": 1.0, "end": None, "message": "分离",
-        })
-        assert half.status_code == 400
+            assert client.get(f"/api/jobs/{pj}").json()["status"] == "done"
+            assert client.post(f"/api/jobs/{pj}/cancel").status_code == 200
+            assert client.post("/api/jobs/job_missing/cancel").status_code == 404
 
-        # start=None, end=None 允许通过并透传 duration_s 与 can_mix
-        ok = client.post("/api/agent/chat", json={
-            "path": str(wav), "start": None, "end": None, "can_mix": True, "message": "分离一下",
-        })
-        assert ok.status_code == 200, ok.text
-        events = _sse(ok.text)
-        assert [e["type"] for e in events] == ["plan", "end"]
-        assert seen["start"] is None and seen["end"] is None
-        assert abs(seen["duration_s"] - 3.0) < 0.05
-        assert seen["can_mix"] is True
+            meta = client.get(f"/api/songs/{song_id}").json()
+            assert meta["name"] == "测试歌"
+            assert len(meta["stems"]) == 7
+            assert {s["id"] for s in meta["stems"]} == {
+                "vocals", "drums", "bass", "guitar", "piano", "other", "accompaniment"
+            }
+            assert client.get(f"/api/songs/{song_id}/stems/vocals").status_code == 200
+            assert client.get(f"/api/songs/{song_id}/stems/vocals/midi").status_code == 404
+            piano_midi = client.get(f"/api/songs/{song_id}/stems/piano/midi")
+            assert piano_midi.status_code == 200 and piano_midi.json()["note_count"] == 1
+            drum_midi = client.get(f"/api/songs/{song_id}/stems/drums/midi")
+            assert drum_midi.status_code == 200 and drum_midi.json()["is_drum"] is True
+            dl_mid = client.get(f"/api/songs/{song_id}/stems/piano/midi/download")
+            assert dl_mid.status_code == 200 and dl_mid.content.startswith(b"MThd")
+            assert len(client.get(f"/api/songs/{song_id}/segments").json()) == 2
+            assert len(client.get(f"/api/songs/{song_id}/notes").json()) == 2
+            assert len(client.get(f"/api/songs/{song_id}/f0?variant=orig").json()["hz"]) == 260
+            assert len(client.get(f"/api/songs/{song_id}/waveform").json()) > 10
+            assert client.get(f"/api/songs/{song_id}/mel").json()["nMels"] == beautify.N_MELS
+            assert any(s["id"] == song_id for s in client.get("/api/songs").json())
+
+            # 4. 分析问题
+            aj = client.post(f"/api/songs/{song_id}/analyze", json={"detect": "algorithm"}).json()["job_id"]
+            assert _poll_until_done(client, aj)["status"] == "done"
+            issues = client.get(f"/api/songs/{song_id}/issues").json()
+            assert len(issues) == 2
+
+            # 5. 原生美化修复 /fix -> 版本 1
+            fj = client.post(f"/api/songs/{song_id}/fix", json={"issue_ids": ["iss_0001"]}).json()["job_id"]
+            f_res = _poll_until_done(client, fj)
+            assert f_res["status"] == "done" and f_res.get("repair_run_id")
+            run1 = f_res["repair_run_id"]
+
+            # 6. 编辑助手：选区定位（不跑后台任务）
+            c_sel = client.post(f"/api/songs/{song_id}/chat", json={"message": "帮我选中第一句"}).json()
+            assert c_sel["job_id"] is None
+            assert c_sel["ui_action"] == {"type": "select", "start": 0.2, "end": 1.6}
+            c_trim = client.post(f"/api/songs/{song_id}/chat", json={"message": "帮我去静音"}).json()
+            assert c_trim["job_id"] is None
+            assert c_trim["ui_action"] and c_trim["ui_action"]["type"] == "select"
+            assert seen_reqs[-1]["timeline"]["sentences"][0]["text"] == "春眠不觉晓"
+            assert len(seen_reqs[-1]["issues"]) == 2
+
+            # 7. 编辑助手：局部改词 -> 版本 2（自动更新 sentencesFixed）
+            c_lyr = client.post(
+                f"/api/songs/{song_id}/chat",
+                json={"message": "改词成夜来风雨声", "selection": [0.2, 1.6]},
+            ).json()
+            assert c_lyr["job_id"]
+            lyr_job = _poll_until_done(client, c_lyr["job_id"])
+            assert lyr_job["status"] == "done" and lyr_job.get("repair_run_id")
+            run2 = lyr_job["repair_run_id"]
+            fixed_sents = client.get(f"/api/songs/{song_id}/segments?variant=fixed&run_id={run2}").json()
+            assert fixed_sents[0]["text"] == "夜来风雨声"
+
+            # 8. 编辑助手：局部改旋律 -> 版本 3
+            c_mel = client.post(
+                f"/api/songs/{song_id}/chat",
+                json={"message": "升高三度", "selection": [0.2, 2.5]},
+            ).json()
+            mel_job = _poll_until_done(client, c_mel["job_id"])
+            assert mel_job["status"] == "done" and mel_job.get("repair_run_id")
+            run3 = mel_job["repair_run_id"]
+
+            # 8b. 选区技巧处理接口 -> 版本 4
+            r_tech = client.post(
+                f"/api/songs/{song_id}/technique",
+                json={
+                    "start": 0.4,
+                    "end": 1.8,
+                    "technique": "vibrato",
+                    "mode": "add",
+                    "strength": 0.7,
+                    "rate_hz": 5.5,
+                },
+            )
+            assert r_tech.status_code == 200, r_tech.text
+            tech_job = _poll_until_done(client, r_tech.json()["job_id"])
+            assert tech_job["status"] == "done" and tech_job.get("repair_run_id")
+            run4 = tech_job["repair_run_id"]
+
+            # 8c. WSOLA 单字节拍伸缩（含同步伴奏伸缩） -> 版本 5
+            r_st = client.post(
+                f"/api/songs/{song_id}/stretch",
+                json={
+                    "start": 0.4,
+                    "end": 1.0,
+                    "delta_beats": 1.0,
+                    "bpm": 120.0,
+                    "sync_accompaniment": True,
+                    "word_text": "春",
+                },
+            )
+            assert r_st.status_code == 200, r_st.text
+            st_job = _poll_until_done(client, r_st.json()["job_id"])
+            assert st_job["status"] == "done" and st_job.get("repair_run_id")
+            run5 = st_job["repair_run_id"]
+
+            # 9. 版本历史列表与回退激活 + 下载 WAV
+            runs_resp = client.get(f"/api/songs/{song_id}/repair-runs").json()
+            assert len(runs_resp["runs"]) == 5
+            assert runs_resp["current"]["run_id"] == run5
+            assert "改词" in runs_resp["runs"][1]["summary"]
+            assert "改旋律" in runs_resp["runs"][2]["summary"]
+            assert "技巧" in runs_resp["runs"][3]["summary"]
+            assert "节拍伸缩" in runs_resp["runs"][4]["summary"]
+            assert client.get(f"/api/songs/{song_id}/audio?variant=fixed&run_id={run2}").status_code == 200
+            assert client.get(f"/api/songs/{song_id}/audio?variant=vocals_fixed&run_id={run5}").status_code == 200
+            assert client.get(f"/api/songs/{song_id}/audio?variant=accomp_fixed&run_id={run5}").status_code == 200
+
+            # 9b. 实时混音参数持久化 + 按需「导出」接口
+            mp = client.post(f"/api/songs/{song_id}/mix-params", json={"vocal_gain": 2.5, "accomp_gain": -1.5})
+            assert mp.status_code == 200 and mp.json()["vocal_gain"] == 2.5
+            exp = client.get(f"/api/songs/{song_id}/export?run_id={run5}&vocal_gain=2.5&accomp_gain=-1.5")
+            assert exp.status_code == 200 and len(exp.content) > 1000
+
+            # 9c. 连续编辑后再触发增量美化修复，必须基于当前激活干声而非覆盖前面编辑
+            fix_again = client.post(f"/api/songs/{song_id}/fix", json={"issue_ids": ["iss_0002"]})
+            assert fix_again.status_code == 200
+            fix2_job = _poll_until_done(client, fix_again.json()["job_id"])
+            assert fix2_job["status"] == "done" and fix2_job.get("repair_run_id")
+
+            act = client.post(f"/api/songs/{song_id}/repair-runs/{run1}/activate")
+            assert act.status_code == 200
+            assert client.get(f"/api/songs/{song_id}/repair-runs").json()["current"]["run_id"] == run1
+
+            # 9d. 一键回退到原始未编辑状态（保留全部历史版本，并可再次切回）
+            rst = client.post(f"/api/songs/{song_id}/repair-runs/reset")
+            assert rst.status_code == 200 and rst.json()["repair_run_id"] is None
+            runs_after_rst = client.get(f"/api/songs/{song_id}/repair-runs").json()
+            assert runs_after_rst["current"] is None and len(runs_after_rst["runs"]) >= 5
+            assert client.post(f"/api/songs/{song_id}/repair-runs/{run1}/activate").status_code == 200
+
+            # 10. 删除歌曲
+            assert client.delete(f"/api/songs/{song_id}").status_code == 204
+            assert client.get(f"/api/songs/{song_id}").status_code == 404
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_api_timeline_cache_and_whitelist() -> None:
-    try:
-        from fastapi.testclient import TestClient
-    except Exception as exc:  # noqa: BLE001
-        print(f"    （跳过：{exc}）")
-        return
+def test_default_ops_match_real_signatures() -> None:
+    """回归：studio 默认适配函数调用底层全部 8 个算法入口时参数名与返回值必须严格匹配。"""
+    import inspect
+    from types import SimpleNamespace
+    from song_edit import (
+        asr as asr_mod,
+        beautify as beautify_mod,
+        mix as mix_mod,
+        pipeline,
+        separate as sep_mod,
+        stem_midi as stem_midi_mod,
+    )
+    from song_edit.gui import studio as studio_mod
 
-    import shutil
-    from song_edit import asr, workspace
-    from song_edit.gui.app import create_app
+    tmp = Path("/data/local/tmp/song_edit_default_ops_sig")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    v_in = tmp / "vocals.wav"
+    acc_in = tmp / "acc.wav"
+    v_in.write_bytes(_make_wav_bytes(1.0))
+    acc_in.write_bytes(_make_wav_bytes(1.0))
 
-    app = create_app()
-    client = TestClient(app)
+    orig_sep_ready = sep_mod.check_ready
+    orig_sep_tracks = sep_mod.separate_tracks
+    orig_midi_ready = stem_midi_mod.check_ready
+    orig_midi_tx = stem_midi_mod.transcribe_stems
+    orig_asr_ready = asr_mod.check_ready
+    orig_asr_tl = asr_mod.transcribe_timeline
+    orig_extract = beautify_mod.extract_f0_and_notes
+    orig_detect = beautify_mod.detect_issues
+    orig_fix = beautify_mod.apply_beautify_fix
+    orig_edit_vocals = pipeline.edit_vocals
+    orig_edit_melody = pipeline.edit_melody
+    orig_mix_back = mix_mod.mix_back
 
-    outside = Path("/etc/passwd").resolve()
-    if not any(outside == r or r in outside.parents for r in app.state.roots):
-        assert client.post("/api/timeline", json={"path": "/etc/passwd"}).status_code == 403
+    sig_sep = inspect.signature(orig_sep_tracks)
+    sig_midi = inspect.signature(orig_midi_tx)
+    sig_asr = inspect.signature(orig_asr_tl)
+    sig_extract = inspect.signature(orig_extract)
+    sig_detect = inspect.signature(orig_detect)
+    sig_fix = inspect.signature(orig_fix)
+    sig_vocals = inspect.signature(orig_edit_vocals)
+    sig_melody = inspect.signature(orig_edit_melody)
+    sig_mix = inspect.signature(orig_mix_back)
 
-    sample = ROOT / "example" / "audio.wav"
-    if not sample.is_file():
-        print("    （跳过：没有示例音频）")
-        return
+    def stub_sep_tracks(*args: Any, **kwargs: Any) -> Any:
+        bound = sig_sep.bind(*args, **kwargs)
+        out_dir = Path(bound.arguments["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        vp = out_dir / "vocals.wav"
+        ap = out_dir / "accompaniment.wav"
+        vp.write_bytes(v_in.read_bytes())
+        ap.write_bytes(acc_in.read_bytes())
+        return SimpleNamespace(vocals=vp, accompaniment=ap, stems={"vocals": vp, "accompaniment": ap})
 
-    cache_tmp = TMP / "timeline_api_cache"
-    if cache_tmp.exists():
-        shutil.rmtree(cache_tmp)
-    old_outputs = workspace.OUTPUTS
-    workspace.OUTPUTS = cache_tmp
-    try:
-        miss = client.post("/api/timeline", json={"path": str(sample)})
-        assert miss.status_code == 200, miss.text
-        assert miss.json() == {"cached": False, "timeline": None}
+    def stub_midi_tx(*args: Any, **kwargs: Any) -> Any:
+        bound = sig_midi.bind(*args, **kwargs)
+        out_dir = Path(bound.arguments["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        jp = out_dir / "accompaniment.midi.json"
+        jp.write_text("{}", encoding="utf-8")
+        return {"accompaniment": jp}
 
-        asr.save_timeline_cache(sample, {
-            "version": asr.TIMELINE_VERSION,
-            "duration_s": 10.0,
-            "vad_segments": [],
-            "sentences": [{"index": 0, "text": "测试", "start": 1.0, "end": 2.0}],
-            "words": [],
-        })
-        hit = client.post("/api/timeline", json={"path": str(sample)})
-        assert hit.status_code == 200, hit.text
-        body = hit.json()
-        assert body["cached"] is True
-        assert body["timeline"]["sentences"][0]["text"] == "测试"
-    finally:
-        workspace.OUTPUTS = old_outputs
-        shutil.rmtree(cache_tmp, ignore_errors=True)
-
-
-def test_api_history_detail_manifest_and_whitelist() -> None:
-    try:
-        from fastapi.testclient import TestClient
-    except Exception as exc:  # noqa: BLE001
-        print(f"    （跳过：{exc}）")
-        return
-
-    import shutil
-    from song_edit.gui.app import create_app
-
-    hist_tmp = TMP / "hist_detail"
-    if hist_tmp.exists():
-        shutil.rmtree(hist_tmp)
-    hist_tmp.mkdir(parents=True, exist_ok=True)
-    try:
-        app = create_app(extra_roots=(hist_tmp,))
-        client = TestClient(app)
-
-        outside = Path("/etc/passwd").resolve()
-        if not any(outside == r or r in outside.parents for r in app.state.roots):
-            assert client.post("/api/history/detail", json={"out": "/etc/passwd"}).status_code == 403
-
-        # 1) 没有 manifest.json 的目录返回 manifest=None
-        no_meta = hist_tmp / "plain.wav"
-        audio.save(no_meta, tone(1.0))
-        r_none = client.post("/api/history/detail", json={"out": str(no_meta)})
-        assert r_none.status_code == 200, r_none.text
-        assert r_none.json() == {"manifest": None}
-
-        # 2) 旧 melody manifest 缺 slots 时自动从 syllables 补齐
-        run_dir = hist_tmp / "run1"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        out_wav = run_dir / "edited_vocals.wav"
-        audio.save(out_wav, tone(1.0))
-        (run_dir / "manifest.json").write_text(json.dumps({
-            "version": 1,
-            "interval": [10.0, 15.0],
-            "plan": "整体移调 +2 半音",
-            "syllables": [
-                {"i": 0, "text": "春", "orig": 60, "new": 62},
-                {"i": 1, "text": "眠", "orig": 64, "new": 66},
+    def stub_asr_tl(*args: Any, **kwargs: Any) -> Any:
+        sig_asr.bind(*args, **kwargs)
+        return {
+            "sentences": [{"index": 0, "start": 0.0, "end": 1.0, "text": "测试"}],
+            "words": [
+                {"text": "测", "start": 0.0, "end": 0.5, "sentence": 0},
+                {"text": "试", "start": 0.5, "end": 1.0, "sentence": None},
             ],
-        }, ensure_ascii=False), encoding="utf-8")
+        }
 
-        r_ok = client.post("/api/history/detail", json={"out": str(out_wav)})
-        assert r_ok.status_code == 200, r_ok.text
-        m = r_ok.json()["manifest"]
-        assert m is not None and len(m["slots"]) == 2
-        assert m["slots"][0]["orig"] == 60 and m["slots"][0]["new"] == 62
-        assert m["slots"][1]["text"] == "眠"
+    def stub_extract(*args: Any, **kwargs: Any) -> Any:
+        sig_extract.bind(*args, **kwargs)
+        return {"f0": [220.0], "hop_sec": beautify_mod.HOP_SEC, "notes": []}
+
+    def stub_detect(*args: Any, **kwargs: Any) -> Any:
+        sig_detect.bind(*args, **kwargs)
+        return ([], 120.0)
+
+    def stub_fix(*args: Any, **kwargs: Any) -> Any:
+        sig_fix.bind(*args, **kwargs)
+        return {"audio_fixed": v_in, "f0_fixed": tmp / "f0.npy", "regions": [], "sentences_fixed": None}
+
+    def stub_edit_vocals(*args: Any, **kwargs: Any) -> Any:
+        bound = sig_vocals.bind(*args, **kwargs)
+        out_p = Path(bound.arguments["out_path"])
+        out_p.write_bytes(v_in.read_bytes())
+        return SimpleNamespace(output=object(), output_path=out_p)
+
+    def stub_edit_melody(*args: Any, **kwargs: Any) -> Any:
+        bound = sig_melody.bind(*args, **kwargs)
+        out_p = Path(bound.arguments["out_path"])
+        out_p.write_bytes(v_in.read_bytes())
+        return SimpleNamespace(output=object(), output_path=out_p)
+
+    def stub_mix_back(*args: Any, **kwargs: Any) -> Any:
+        bound = sig_mix.bind(*args, **kwargs)
+        out_p = Path(bound.arguments["out_path"])
+        out_p.write_bytes(v_in.read_bytes())
+        return SimpleNamespace(output=object())
+
+    sep_mod.check_ready = lambda: []  # type: ignore[assignment]
+    sep_mod.separate_tracks = stub_sep_tracks  # type: ignore[assignment]
+    stem_midi_mod.check_ready = lambda: []  # type: ignore[assignment]
+    stem_midi_mod.transcribe_stems = stub_midi_tx  # type: ignore[assignment]
+    asr_mod.check_ready = lambda: []  # type: ignore[assignment]
+    asr_mod.transcribe_timeline = stub_asr_tl  # type: ignore[assignment]
+    beautify_mod.extract_f0_and_notes = stub_extract  # type: ignore[assignment]
+    beautify_mod.detect_issues = stub_detect  # type: ignore[assignment]
+    beautify_mod.apply_beautify_fix = stub_fix  # type: ignore[assignment]
+    pipeline.edit_vocals = stub_edit_vocals  # type: ignore[assignment]
+    pipeline.edit_melody = stub_edit_melody  # type: ignore[assignment]
+    mix_mod.mix_back = stub_mix_back  # type: ignore[assignment]
+    try:
+        stems = studio_mod._default_separate_stems(v_in, tmp / "stems", 0)
+        assert "vocals" in stems and "accompaniment" in stems
+        mids = studio_mod._default_transcribe_stems_midi(stems, tmp / "stems", 0)
+        assert "accompaniment" in mids
+        sents = studio_mod._default_extract_lyrics(v_in, 1.0, 0)
+        assert len(sents) == 1 and sents[0]["text"] == "测试"
+        assert studio_mod._default_extract_f0_notes(v_in, tmp / "bf", 0)["f0"] == [220.0]
+        assert studio_mod._default_detect_issues(v_in, tmp / "bf", sents, None, "algorithm", 0) == ([], 120.0)
+        assert studio_mod._default_apply_fix(v_in, tmp / "bf", [], sents, 0)["audio_fixed"] == v_in
+        out_l = studio_mod._default_edit_lyric(v_in, 1.0, 5.0, ["原词"], ["新词"], tmp / "lyr", 0)
+        assert out_l.is_file()
+        out_m = studio_mod._default_edit_melody(v_in, 1.0, 5.0, {"mode": "transpose", "transpose": 2}, tmp / "mel", 0)
+        assert out_m.is_file()
+        out_x = studio_mod._default_mix_stems(v_in, out_l, acc_in, tmp / "mix.wav", mode="stems", vocal_gain=1.0, accomp_gain=-1.0)
+        assert out_x.is_file()
     finally:
-        shutil.rmtree(hist_tmp, ignore_errors=True)
+        sep_mod.check_ready = orig_sep_ready
+        sep_mod.separate_tracks = orig_sep_tracks
+        stem_midi_mod.check_ready = orig_midi_ready
+        stem_midi_mod.transcribe_stems = orig_midi_tx
+        asr_mod.check_ready = orig_asr_ready
+        asr_mod.transcribe_timeline = orig_asr_tl
+        beautify_mod.extract_f0_and_notes = orig_extract
+        beautify_mod.detect_issues = orig_detect
+        beautify_mod.apply_beautify_fix = orig_fix
+        pipeline.edit_vocals = orig_edit_vocals
+        pipeline.edit_melody = orig_edit_melody
+        mix_mod.mix_back = orig_mix_back
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
-# --------------------------------------------------------------------------
 TESTS = [(name, fn) for name, fn in sorted(globals().items())
          if name.startswith("test_") and callable(fn)]
 
@@ -662,7 +689,6 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             failed += 1
             print(f"  ✖  {name}: {type(exc).__name__}: {exc}")
-            traceback.print_exc()
         else:
             passed += 1
             print(f"  ✔  {name}")

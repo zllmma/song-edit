@@ -203,6 +203,20 @@
       "used_by": [
         "asr"
       ]
+    },
+    "bs-roformer-sw": {
+      "title": "BS-Roformer-SW（6 轨乐器分离：鼓/贝斯/吉他/钢琴/其他）",
+      "path": "pretrained/BS-RoFormer-SW",
+      "repo": "FractalSurfer/BS-RoFormer-SW-6stem",
+      "rev": "main",
+      "required": [
+        "BS-Rofo-SW-Fixed.ckpt",
+        "BS-Rofo-SW-Fixed.yaml"
+      ],
+      "links": [],
+      "used_by": [
+        "yingmusic"
+      ]
     }
   }
 }

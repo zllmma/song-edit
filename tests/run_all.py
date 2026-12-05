@@ -45,15 +45,17 @@ def main() -> int:
         total_p += p
         total_f += fl
 
-    # 前端那点纯逻辑用 node 跑；机器上没有 node 就跳过，不影响结论
-    js = HERE / "test_frontend.js"
+    # 前端时间映射回归用 node 跑；机器上没有 node 就跳过，不影响结论
+    js = HERE.parent / "src" / "song_edit" / "frontend" / "src" / "utils" / "timeMap.regression.mjs"
     node = shutil.which("node")
     if js.is_file() and node:
         print(f"\n{js.name}")
         proc = subprocess.run([node, str(js)], capture_output=True, text=True)
-        print((proc.stdout + proc.stderr).rstrip())
+        out_txt = (proc.stdout + proc.stderr).rstrip()
+        if out_txt:
+            print(out_txt)
         if proc.returncode == 0:
-            total_p += proc.stdout.count("✔") or 1
+            total_p += out_txt.count("✔") or 1
         else:
             total_f += 1
     elif js.is_file():

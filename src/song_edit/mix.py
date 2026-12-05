@@ -184,13 +184,22 @@ def mix_back(
     out_path = Path(out_path)
     audio.save(out_path, out)
 
-    delta = v1.samples - v0.samples
+    # 诊断统计：时间伸缩（如 WSOLA）后 v1 与 v0 长度或声道数可能不同，按公共区间对齐计算
+    n_common = min(len(v1.samples), len(v0.samples))
+    if n_common > 0:
+        a1 = v1.samples[:n_common]
+        a0 = v0.samples[:n_common]
+        if a1.shape[1] != a0.shape[1]:
+            a1 = a1.mean(axis=1, keepdims=True)
+            a0 = a0.mean(axis=1, keepdims=True)
+        delta = a1 - a0
+        delta_rms = float(np.sqrt((delta.astype(np.float64) ** 2).mean()))
+    else:
+        delta_rms = 0.0
     stats = {
         "samples": len(out),
         "duration_s": round(out.duration, 3),
-        "delta_rms_db": round(
-            20 * math.log10(max(float(np.sqrt((delta.astype(np.float64) ** 2).mean())), 1e-12)), 2
-        ),
+        "delta_rms_db": round(20 * math.log10(max(delta_rms, 1e-12)), 2),
         "peak_before_dbfs": round(peak_before, 2),
         "peak_after_dbfs": round(20 * math.log10(max(audio.peak_linear(out), 1e-12)), 2),
     }

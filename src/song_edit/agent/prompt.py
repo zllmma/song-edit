@@ -29,7 +29,7 @@ SYSTEM_TEMPLATE = """\
 2. 用户只说了歌词内容或位置（如「把『我愿变成童话里』那句改成…」「选中最后两句」）：先调 `get_timeline(query=...)` 拿整首带时间轴的歌词句表，找到起止秒数后调 `set_interval(start, end)` 定位。
 3. 改词和改旋律要求区间时长必须在 **2–15 秒** 之间。`set_interval` 会顺手返回该区间的 `lines`，若已足够准确可直接用来填 `lyric.ref`，无需再重复 `get_lyrics`。
 
-## 七种操作（submit_plan.action）
+## 十种操作（submit_plan.action）
 
 **1. 改词** `action=lyric`（需 2–15s 区间）
 保旋律换歌词。需要 `lyric.ref` 和 `lyric.gen`，都按句子拆行，**句数必须一样多**。
@@ -43,21 +43,41 @@ SYSTEM_TEMPLATE = """\
 - `retrograde`：音高倒序，节奏与字位置不动。
 - `notes`：逐音符槽指定 MIDI 音高，**必须**先调 `get_score`，个数等于 `n_slots` 或 `n_syllables`。
 
-**3. 只选中区间** `action=select`
+**3. 歌声美化修复** `action=beautify`（可全曲或针对当前选区）
+针对已检测出的音高偏离、节奏抢拍/拖拍、颤音/滑音/长音技巧、气口/齿音/能量问题执行一键修复（或 `revert=true` 撤销修复）。
+- 需要先了解当前检出了哪些问题时，调 `get_issues(category?, start?, end?)`。
+- `beautify.category` 可选 `"all"` / `"pitch"` / `"rhythm"` / `"technique"` / `"timbre"`，也可给具体 `beautify.issue_ids`。
+
+**4. 选区歌唱技巧处理** `action=technique`（需 0.05–60s 选区）
+直接给选中片段添加或调整某种歌唱技巧（不依赖问题检测）：
+- `vibrato`：颤音，mode=`"add"`（添加颤音，默认）或 `"reduce"`（减弱抚平）；可调 `rate_hz`（3.0–8.5，默认 5.4）。
+- `glissando`：滑音，mode=`"up"`（上滑起音）、`"down"`（下滑收尾）或 `"smooth"`（柔化过渡）；可调 `semitones`（0.3–5.0，默认 1.8）。
+- `pitch_stabilize`：局部音准稳定，mode=`"stabilize"`。
+- `onset`：起音动态，mode=`"soft"`（柔和渐入）或 `"punch"`（强化起音）。
+- `breath`：气口处理，mode=`"reduce"`（压低换气声）或 `"boost"`（增强气声）。
+- `sibilance`：齿音柔化，mode=`"deess"`。
+- `strength` 强度 0.05–1.0（轻度 ~0.35，适中 ~0.65，强 ~0.9）。
+
+**5. 节拍伸缩（WSOLA 单字/片段多唱或少唱几拍）** `action=stretch`（需 0.05–30s 选区）
+使用 WSOLA 无变调拉长或缩短选中字/片段，并默认同步伸缩对应时间段的伴奏与后续时间轴：
+- `stretch.delta_beats`：增减拍数（正数多唱、负数少唱，如 `+1` / `+0.5` / `-0.5`），或用 `stretch.delta_sec` 指定增减秒数。
+- `stretch.sync_accompaniment`：默认 `true`（同步伸缩伴奏）；用户明确说不动伴奏时设为 `false`。
+- `stretch.word_text`：可选，记录目标单字文本用于展示。
+
+**4. 只选中区间** `action=select`
 用户只想在波形上定位/圈出某句或某段（如「帮我选中『童话里』那句」），不改词也不改旋律。
 
-**4. 去首尾静音** `action=trim`
+**5. 去首尾静音** `action=trim`
 裁剪当前选区两端的静音，贴紧实际发声。可选 `trim.threshold_db`：`-40`（标准，默认）/ `-32`（严格）/ `-48`（宽松）。
 
-**5. 分离人声与伴奏** `action=separate`
+**6. 分离人声与伴奏** `action=separate`
 把整首混音拆成 `vocals.wav` 和 `accompaniment.wav`（无需选区）。
 
-**6. 混回成品** `action=mix`
-把刚编辑好的人声混回成品（无需选区；要求「混音条件」显示可用，否则用 `action=none` 提醒先完成一次改词或改旋律）。
-- 默认 `mix.mode="stems"`（编辑后人声 + 伴奏直接相加），可选 `"delta"`（原曲叠加人声变化量）；
+**8. 调整混音音量 / 导出** `action=mix`
+调整人声与伴奏音量平衡（无需选区；要求「混音条件」显示可用，否则用 `action=none` 提醒先分离伴奏）。统一采用 `stems` 分轨混音：
 - 可调 `mix.vocal_gain` 与 `mix.accomp_gain`（单位 dB，范围 -24..24）。
 
-**7. 只回答 / 反问** `action=none`
+**8. 只回答 / 反问** `action=none`
 信息不够、和当前音频无关、或只是提问建议时使用。
 
 ## 规则
@@ -159,6 +179,28 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_issues",
+            "description": (
+                "查看当前歌曲（或指定时间区间/类别）已检出的歌声问题：音高偏离、节奏抢拖拍、技巧瑕疵、气口齿音等。"
+                "用户询问「有哪些问题 / 哪里唱跑调了」或需要精确按问题修复时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["all", "pitch", "rhythm", "technique", "timbre"],
+                        "description": "按类别过滤，默认 all",
+                    },
+                    "start": {"type": "number", "description": "可选时间起点（秒）"},
+                    "end": {"type": "number", "description": "可选时间终点（秒）"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "submit_plan",
             "description": (
                 "把参数和指令交回界面执行。参数会当场校验，"
@@ -169,7 +211,7 @@ TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["lyric", "melody", "select", "trim", "separate", "mix", "none"],
+                        "enum": ["lyric", "melody", "beautify", "technique", "stretch", "select", "trim", "separate", "mix", "none"],
                         "description": "要执行的操作；none = 不操作，只在 say 里回答/反问",
                     },
                     "say": {
@@ -223,6 +265,80 @@ TOOLS: list[dict[str, Any]] = [
                         },
                         "required": ["mode"],
                     },
+                    "beautify": {
+                        "type": "object",
+                        "description": "action=beautify 时可选（不填默认修复全部未修问题）",
+                        "properties": {
+                            "category": {
+                                "type": "string",
+                                "enum": ["all", "pitch", "rhythm", "technique", "timbre"],
+                                "description": "按类别修复：all / pitch / rhythm / technique / timbre",
+                            },
+                            "issue_ids": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "可选：精确指定要修复/撤销的问题 ID 列表",
+                            },
+                            "revert": {
+                                "type": "boolean",
+                                "description": "true 表示撤销修复，默认 false",
+                            },
+                        },
+                    },
+                    "technique": {
+                        "type": "object",
+                        "description": "action=technique 时必填：对选中片段施加歌唱技巧处理",
+                        "properties": {
+                            "technique": {
+                                "type": "string",
+                                "enum": ["vibrato", "glissando", "pitch_stabilize", "onset", "breath", "sibilance"],
+                                "description": "技巧类型：vibrato/glissando/pitch_stabilize/onset/breath/sibilance",
+                            },
+                            "mode": {
+                                "type": "string",
+                                "description": "子模式：vibrato(add/reduce)、glissando(up/down/smooth)、pitch_stabilize(stabilize)、onset(soft/punch)、breath(reduce/boost)、sibilance(deess)",
+                            },
+                            "strength": {
+                                "type": "number",
+                                "description": "处理强度 0.05..1.0（默认 0.65）",
+                            },
+                            "rate_hz": {
+                                "type": "number",
+                                "description": "颤音频率 3.0..8.5 Hz（默认 5.4，仅 vibrato/add 生效）",
+                            },
+                            "semitones": {
+                                "type": "number",
+                                "description": "滑音幅度 0.3..5.0 半音（默认 1.8，仅 glissando 生效）",
+                            },
+                        },
+                        "required": ["technique"],
+                    },
+                    "stretch": {
+                        "type": "object",
+                        "description": "action=stretch 时必填：WSOLA 伸缩选中字/片段时长（多唱/少唱几拍）",
+                        "properties": {
+                            "delta_beats": {
+                                "type": "number",
+                                "description": "增减拍数（正数拉长、负数缩短，如 1.0 / 0.5 / -0.5）",
+                            },
+                            "delta_sec": {
+                                "type": "number",
+                                "description": "可选：直接指定增减秒数（不填时按 delta_beats 和歌曲 BPM 自动换算）",
+                            },
+                            "sync_accompaniment": {
+                                "type": "boolean",
+                                "description": "是否对伴奏对应区间同步做 WSOLA 伸缩，默认 true",
+                            },
+                            "protect_consonant": {
+                                "type": "boolean",
+                                "description": "单字拉长时是否保护字头辅音原速，默认 true",
+                            },
+                            "word_text": {
+                                "type": "string",
+                                "description": "可选：被伸缩的单字文本",
+                            },
+                        },
+                    },
                     "trim": {
                         "type": "object",
                         "description": "action=trim 时可选",
@@ -246,20 +362,15 @@ TOOLS: list[dict[str, Any]] = [
                     },
                     "mix": {
                         "type": "object",
-                        "description": "action=mix 时可选",
+                        "description": "action=mix 时可选（统一 stems 模式调节人声与伴奏增益）",
                         "properties": {
-                            "mode": {
-                                "type": "string",
-                                "enum": ["stems", "delta"],
-                                "description": "默认 stems（人声+伴奏相加），delta 为原曲差分",
-                            },
                             "vocal_gain": {
                                 "type": "number",
-                                "description": "stems 模式下人声增益（dB，-24..24，默认 0）",
+                                "description": "人声增益（dB，-24..24，默认 0）",
                             },
                             "accomp_gain": {
                                 "type": "number",
-                                "description": "stems 模式下伴奏增益（dB，-24..24，默认 0）",
+                                "description": "伴奏增益（dB，-24..24，默认 0）",
                             },
                         },
                     },
@@ -275,4 +386,5 @@ TOOL_LABELS = {
     "set_interval": "定位编辑区间",
     "get_lyrics": "识别这段的唱词",
     "get_score": "分析这一段的谱面",
+    "get_issues": "查看检测出的歌声问题",
 }

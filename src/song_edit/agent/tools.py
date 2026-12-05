@@ -89,6 +89,8 @@ class SegmentTools:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         cache: dict[tuple, Any] | None = None,
         emit: Callable[[dict[str, Any]], None] | None = None,
+        preloaded_timeline: dict[str, Any] | None = None,
+        preloaded_issues: list[dict[str, Any]] | None = None,
     ) -> None:
         self.manager = manager
         self.path = str(path)
@@ -107,8 +109,9 @@ class SegmentTools:
 
         self._score: dict | None = None
         self._lines: list[str] | None = None
-        self._timeline: dict | None = None
-        self._timeline_loaded = False
+        self._timeline: dict | None = preloaded_timeline
+        self._timeline_loaded = preloaded_timeline is not None
+        self._issues: list[dict[str, Any]] | None = list(preloaded_issues) if preloaded_issues is not None else None
         # 失败也记住：谱面分析炸了，模型重试三次会白等三个一分钟
         self._score_error: str | None = None
         self._lines_error: str | None = None
@@ -145,7 +148,58 @@ class SegmentTools:
             return self.lyrics()
         if name == "get_score":
             return self.score_summary()
+        if name == "get_issues":
+            return self.issues_summary(
+                category=params.get("category"),
+                start=params.get("start"),
+                end=params.get("end"),
+            )
         raise ToolError(f"没有这个工具：{name}")
+
+    def issues_summary(
+        self,
+        *,
+        category: str | None = None,
+        start: Any = None,
+        end: Any = None,
+    ) -> dict[str, Any]:
+        items = list(self._issues or [])
+        cat = str(category or "all").strip().lower()
+        lo = float(start) if start is not None else self.start
+        hi = float(end) if end is not None else self.end
+        filtered = []
+        for iss in items:
+            if cat != "all" and str(iss.get("category") or "") != cat:
+                continue
+            a = float(iss.get("start", 0.0))
+            b = float(iss.get("end", a))
+            if lo is not None and hi is not None and (b < lo or a > hi):
+                continue
+            filtered.append(iss)
+        by_cat: dict[str, int] = {}
+        for iss in filtered:
+            c = str(iss.get("category") or "unknown")
+            by_cat[c] = by_cat.get(c, 0) + 1
+        return {
+            "total": len(filtered),
+            "open": sum(1 for x in filtered if not x.get("fixed")),
+            "fixed": sum(1 for x in filtered if x.get("fixed")),
+            "by_category": by_cat,
+            "items": [
+                {
+                    "id": x.get("id"),
+                    "category": x.get("category"),
+                    "type": x.get("type"),
+                    "start": x.get("start"),
+                    "end": x.get("end"),
+                    "value": x.get("value"),
+                    "unit": x.get("unit"),
+                    "title": x.get("title"),
+                    "fixed": bool(x.get("fixed")),
+                }
+                for x in filtered[:30]
+            ],
+        }
 
     def cached_lines(self) -> list[str] | None:
         return self._lines if self._lines is not None else self._cached("lines")

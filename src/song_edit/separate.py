@@ -25,6 +25,16 @@ LIB_DIR = REPO / "libs" / "YingMusic-Singer-Plus"
 ENV_PYTHON = REPO / "envs" / "yingmusic" / ".venv" / "bin" / "python"
 WORKER = REPO / "workers" / "separate.py"
 
+MULTI_ENV_PYTHON = REPO / "envs" / "separate" / ".venv" / "bin" / "python"
+MULTI_WORKER = REPO / "workers" / "separate_multi.py"
+
+BS_ROFORMER_DIR = REPO / "pretrained" / "BS-RoFormer-SW"
+BS_ROFORMER_CONFIG = BS_ROFORMER_DIR / "BS-Rofo-SW-Fixed.yaml"
+BS_ROFORMER_CKPT = BS_ROFORMER_DIR / "BS-Rofo-SW-Fixed.ckpt"
+BS_ROFORMER_WORKER = REPO / "workers" / "separate_bsroformer.py"
+
+DEFAULT_MULTI_MODEL = "bs_roformer_sw"
+
 CKPT_ROOT = REPO / "pretrained" / "YingMusic-Singer-Plus" / "ckpts"
 ROFORMER_CONFIG = CKPT_ROOT / "config_vocals_mel_band_roformer_kj.yaml"
 ROFORMER_CKPT = CKPT_ROOT / "MelBandRoformer.ckpt"
@@ -45,13 +55,14 @@ class SeparateResult:
     duration_s: float
     gain_applied: float
     elapsed_s: float
+    stems: dict[str, Path] = field(default_factory=dict)
     receipt: dict = field(default_factory=dict)
     command: list[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
 def check_ready() -> list[str]:
-    """检查 env / worker / 权重，返回问题列表（空 = 可用）。"""
+    """检查人声/伴奏分离 env / worker / 权重，返回问题列表（空 = 可用）。"""
     problems = []
     if not ENV_PYTHON.exists():
         problems.append(f"缺少环境：{ENV_PYTHON}（运行 envs/install.sh yingmusic）")
@@ -63,6 +74,114 @@ def check_ready() -> list[str]:
         if not p.is_file():
             problems.append(f"缺少分离器权重：{p}（运行 scripts/models.py status）")
     return problems
+
+
+def check_multi_ready(model: str = DEFAULT_MULTI_MODEL) -> list[str]:
+    """检查多轨乐器分离环境、worker 与权重是否就绪。"""
+    problems = []
+    if model == "bs_roformer_sw":
+        if not ENV_PYTHON.exists():
+            problems.append(f"缺少环境：{ENV_PYTHON}（运行 envs/install.sh yingmusic）")
+        if not BS_ROFORMER_WORKER.is_file():
+            problems.append(f"缺少多轨分离 worker：{BS_ROFORMER_WORKER}")
+        if not LIB_DIR.is_dir():
+            problems.append(f"缺少上游代码：{LIB_DIR}")
+        for p in (BS_ROFORMER_CONFIG, BS_ROFORMER_CKPT):
+            if not p.is_file():
+                problems.append(f"缺少 BS-Roformer-SW 文件：{p}")
+        return problems
+    if not MULTI_ENV_PYTHON.exists():
+        problems.append(f"缺少多轨分离环境：{MULTI_ENV_PYTHON}（运行 envs/install.sh separate）")
+    if not MULTI_WORKER.is_file():
+        problems.append(f"缺少多轨分离 worker：{MULTI_WORKER}")
+    return problems
+
+
+def _build_multi_env(gpu: int | None) -> dict[str, str]:
+    env = dict(os.environ)
+    if gpu is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    env.setdefault("TORCH_HOME", str(Path.home() / ".cache/song-edit/torch"))
+    env.setdefault("HF_HOME", str(Path.home() / ".cache/song-edit/huggingface"))
+    return env
+
+
+def separate_instrumental_stems(
+    accompaniment_path: str | Path,
+    out_dir: str | Path,
+    *,
+    model: str = DEFAULT_MULTI_MODEL,
+    gpu: int | None = None,
+    device: str = "auto",
+    subtype: str = "PCM_24",
+    fold_vocals_into_other: bool = True,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> dict[str, Path]:
+    """将伴奏拆分为 drums/bass/guitar/piano/other（默认 BS-Roformer-SW，支持 htdemucs_6s）。"""
+    inp = Path(accompaniment_path)
+    out_dir = Path(out_dir)
+    if not inp.is_file():
+        raise SeparateError(f"输入伴奏不存在：{inp}")
+    problems = check_multi_ready(model)
+    if problems:
+        raise SeparateError("多轨分离环境未就绪：\n  " + "\n  ".join(problems))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if model == "bs_roformer_sw":
+        cmd = [
+            str(ENV_PYTHON),
+            str(BS_ROFORMER_WORKER),
+            "--input", str(inp.resolve()),
+            "--out-dir", str(out_dir.resolve()),
+            "--config", str(BS_ROFORMER_CONFIG),
+            "--checkpoint", str(BS_ROFORMER_CKPT),
+            "--device", str(device),
+            "--subtype", str(subtype),
+        ]
+        run_cwd: str | None = str(LIB_DIR)
+        run_env = _build_env(gpu)
+    else:
+        cmd = [
+            str(MULTI_ENV_PYTHON),
+            str(MULTI_WORKER),
+            "--input", str(inp.resolve()),
+            "--out-dir", str(out_dir.resolve()),
+            "--model", str(model),
+            "--device", str(device),
+            "--subtype", str(subtype),
+        ]
+        run_cwd = None
+        run_env = _build_multi_env(gpu)
+    if fold_vocals_into_other:
+        cmd.append("--fold-vocals-into-other")
+
+    log.info("多轨分离 %s (%s) → %s（GPU=%s）", inp.name, model, out_dir,
+             gpu if gpu is not None else "默认")
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=run_cwd,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SeparateError(
+            f"多轨分离超时（>{timeout_s}s）。stderr 尾部：\n{(exc.stderr or '')[-1500:]}"
+        ) from exc
+
+    if proc.returncode != 0:
+        raise SeparateError(
+            f"多轨分离失败，退出码 {proc.returncode}\n--- stderr ---\n"
+            f"{(proc.stderr or proc.stdout or '')[-2500:]}"
+        )
+    receipt = _parse_receipt(proc.stdout)
+    out: dict[str, Path] = {}
+    for name, raw_p in (receipt.get("stems") or {}).items():
+        p = Path(raw_p)
+        if p.is_file() and p.stat().st_size > 0:
+            out[str(name)] = p
+    return out
 
 
 def _build_env(gpu: int | None) -> dict[str, str]:
@@ -101,14 +220,14 @@ def separate_tracks(
     gpu: int | None = None,
     device: str = "cuda",
     subtype: str = "PCM_24",
+    multi: bool = True,
+    multi_model: str = DEFAULT_MULTI_MODEL,
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> SeparateResult:
-    """把 `input_path` 拆成 `<out_dir>/vocals.wav` 和 `<out_dir>/accompaniment.wav`。
+    """混合多轨分离：MelBandRoformer 抽高纯度人声+伴奏，再用 htdemucs_6s 细分乐器分轨。
 
-    Args:
-        gpu: 绑定物理 GPU 编号；None 表示用默认可见设备。
-        device: 传给 worker 的 torch device（"cuda" / "cpu" / "auto"）。
-        subtype: 输出 wav 的位深；PCM_24 够用，FLOAT 可无损但体积翻倍。
+    产出 `<out_dir>/vocals.wav`、`accompaniment.wav` 以及（当 multi=True 且 envs/separate 就绪时）
+    `drums.wav`、`bass.wav`、`guitar.wav`、`piano.wav`、`other.wav`。
     """
     input_path = Path(input_path)
     out_dir = Path(out_dir)
@@ -154,8 +273,34 @@ def separate_tracks(
         if not p.is_file() or p.stat().st_size == 0:
             raise SeparateError(f"worker 未产出 {p}\nstderr：{(proc.stderr or '')[-1500:]}")
 
-    log.info("完成，耗时 %.1fs（worker 自报 %.1fs）", time.time() - t0,
-             receipt.get("elapsed_s", -1))
+    stems_map: dict[str, Path] = {"vocals": vocals}
+    if multi:
+        chosen_model: str | None = None
+        if not check_multi_ready(multi_model):
+            chosen_model = multi_model
+        elif multi_model != "htdemucs_6s" and not check_multi_ready("htdemucs_6s"):
+            log.info("未就绪 %s，回退使用 htdemucs_6s 多轨分离", multi_model)
+            chosen_model = "htdemucs_6s"
+        if chosen_model is not None:
+            try:
+                inst_stems = separate_instrumental_stems(
+                    accomp,
+                    out_dir,
+                    model=chosen_model,
+                    gpu=gpu,
+                    device=device,
+                    subtype=subtype,
+                    fold_vocals_into_other=True,
+                    timeout_s=timeout_s,
+                )
+                for k, p in inst_stems.items():
+                    if k != "vocals":
+                        stems_map[k] = p
+            except SeparateError as exc:
+                log.warning("多轨细分（%s）失败，降级为 2 轨（vocals + accompaniment）：%s", chosen_model, exc)
+    stems_map["accompaniment"] = accomp
+
+    log.info("完成，共 %d 条分轨，耗时 %.1fs", len(stems_map), time.time() - t0)
 
     return SeparateResult(
         vocals=vocals,
@@ -164,7 +309,8 @@ def separate_tracks(
         channels=int(receipt.get("channels", 0)),
         duration_s=float(receipt.get("duration_s", 0.0)),
         gain_applied=float(receipt.get("gain_applied", 1.0)),
-        elapsed_s=float(receipt.get("elapsed_s", round(time.time() - t0, 2))),
+        elapsed_s=float(round(time.time() - t0, 2)),
+        stems=stems_map,
         receipt=receipt,
         command=cmd,
     )

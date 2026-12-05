@@ -161,6 +161,8 @@ def _tool_summary(name: str, result: dict[str, Any]) -> str:
             f"{result.get('n_syllables')} 个音节 / "
             f"{result.get('n_slots')} 个音符槽"
         )
+    if name == "get_issues":
+        return f"共 {result.get('total', 0)} 处问题（待修 {result.get('open', 0)} 处）"
     return "完成"
 
 
@@ -219,6 +221,7 @@ def _empty_plan(text: str) -> dict[str, Any]:
         "interval": None,
         "lyric": None,
         "melody": None,
+        "beautify": None,
         "trim": None,
         "separate": None,
         "mix": None,

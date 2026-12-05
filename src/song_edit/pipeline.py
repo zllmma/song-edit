@@ -548,6 +548,7 @@ def edit_melody(
         win = pick_prompt_window(base, (start, end))
         if win is None:
             prompt_audio, prompt_meta = seg_path, meta_path
+            prompt_pre = pre_dir
             prompt_info = {"mode": "self", "reason": "找不到不重叠的参考段"}
             warn.append("没有可用的独立参考段，退回自引用 prompt；局部旋律改动可能被复制覆盖")
         else:
