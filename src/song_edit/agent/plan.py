@@ -16,6 +16,7 @@ from typing import Any
 
 ACTIONS = ("lyric", "melody", "beautify", "technique", "stretch", "select", "trim", "separate", "mix", "none")
 MELODY_MODES = ("transpose", "invert", "retrograde", "notes")
+MELODY_BACKENDS = ("hifigan", "soulx")
 BEAUTIFY_CATEGORIES = ("all", "pitch", "rhythm", "technique", "timbre")
 TECHNIQUE_MODES: dict[str, tuple[str, ...]] = {
     "vibrato": ("add", "reduce"),
@@ -260,11 +261,24 @@ def _normalize_lyric(raw: dict, transcript: list[str] | None) -> dict:
 def _normalize_melody(raw: dict, score: dict | None) -> dict:
     melody = raw.get("melody") or {}
     if not isinstance(melody, dict):
-        raise PlanError("melody 要给对象：{mode: ..., transpose/notes: ...}")
+        raise PlanError("melody 要给对象：{mode: ..., transpose/notes: ..., backend?: 'hifigan'|'soulx'}")
 
     mode = str(melody.get("mode") or "").strip()
     if mode not in MELODY_MODES:
         raise PlanError(f"melody.mode 必须是 {MELODY_MODES} 之一，收到 {mode!r}")
+
+    backend_raw = melody.get("backend")
+    backend: str | None = None
+    if backend_raw is not None and str(backend_raw).strip():
+        backend = str(backend_raw).strip().lower()
+        if backend not in MELODY_BACKENDS:
+            raise PlanError(f"melody.backend 必须是 {MELODY_BACKENDS} 之一，收到 {backend_raw!r}")
+
+    def _pack(transpose_val: int | None, notes_val: list[int] | None) -> dict:
+        out = {"mode": mode, "transpose": transpose_val, "notes": notes_val}
+        if backend == "soulx":
+            out["backend"] = backend
+        return out
 
     if mode == "transpose":
         n = _as_int(melody.get("transpose"), "melody.transpose")
@@ -272,7 +286,7 @@ def _normalize_melody(raw: dict, score: dict | None) -> dict:
             raise PlanError("移调 0 半音等于没改，换个非 0 的整数")
         if abs(n) > MAX_SEMITONES:
             raise PlanError(f"移调 {n:+d} 半音超出 ±{MAX_SEMITONES}，模型唱不出来")
-        return {"mode": mode, "transpose": n, "notes": None}
+        return _pack(n, None)
 
     if mode == "notes":
         values = melody.get("notes")
@@ -297,9 +311,9 @@ def _normalize_melody(raw: dict, score: dict | None) -> dict:
                 f"  现有音符槽是：{template}"
             )
         _check_range(notes)
-        return {"mode": mode, "transpose": None, "notes": notes}
+        return _pack(None, notes)
 
-    return {"mode": mode, "transpose": None, "notes": None}
+    return _pack(None, None)
 
 
 def _slot_pitches(score: dict) -> list[int]:
@@ -388,7 +402,7 @@ def normalize(
         "warnings": [],
     }
 
-    if action in ("lyric", "melody"):
+    if action == "lyric":
         if resolved_interval is None:
             if require_interval:
                 raise PlanError(
@@ -399,16 +413,35 @@ def normalize(
             span = resolved_interval[1] - resolved_interval[0]
             if span < 2.0 or span > 15.0:
                 raise PlanError(
-                    f"改词/改旋律的区间必须在 2–15 秒内，当前选中 {span:.2f}s"
+                    f"改词的区间必须在 2–15 秒内，当前选中 {span:.2f}s"
                     f"（{resolved_interval[0]:.2f}–{resolved_interval[1]:.2f}s），请调整 interval。"
                 )
-
-    if action == "lyric":
         plan["lyric"] = _normalize_lyric(raw, transcript)
 
     elif action == "melody":
         plan["melody"] = _normalize_melody(raw, score)
-        new_pitches = _result_pitches(plan["melody"], score)
+        mel = plan["melody"]
+        req_backend = str(mel.get("backend") or "hifigan")
+        if resolved_interval is None:
+            if require_interval:
+                raise PlanError(
+                    "还没有选中区间。先调 get_timeline 查找歌词位置并调 set_interval 选中区间，"
+                    "或在 submit_plan 里带上 interval: [start, end]。"
+                )
+        else:
+            span = resolved_interval[1] - resolved_interval[0]
+            if req_backend == "soulx":
+                if span < 2.0 or span > 60.0:
+                    raise PlanError(
+                        f"SoulX 引擎的改旋律区间必须在 2–60 秒内，当前选中 {span:.2f}s"
+                        f"（{resolved_interval[0]:.2f}–{resolved_interval[1]:.2f}s），请调整 interval 或使用默认 HiFiGAN 引擎。"
+                    )
+            else:
+                if span < 0.08:
+                    raise PlanError(
+                        f"改旋律区间至少需要 0.08 秒，当前选中 {span:.2f}s，请扩大 interval。"
+                    )
+        new_pitches = _result_pitches(mel, score)
         if new_pitches:
             lo, hi = min(new_pitches), max(new_pitches)
             if lo < HARD_LO or hi > HARD_HI:

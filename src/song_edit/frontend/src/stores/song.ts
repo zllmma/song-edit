@@ -14,6 +14,7 @@ import {
   fetchSegments,
   fetchStemMidi,
   loadSongBundle,
+  patchWordTimings,
   pollJob,
   startAnalyze,
   startFix,
@@ -25,6 +26,7 @@ import {
   type AppErrorInfo,
   type AppErrorKind,
   type SongMeta,
+  type WordTimingPatch,
 } from '@/api/client'
 
 export type PipelineStage = 'idle' | 'align' | 'detect' | 'analyze' | 'fix' | 'ready'
@@ -537,6 +539,55 @@ export const useSongStore = defineStore('song', () => {
     }
   }
 
+  function applyWordTimingPatches(variant: 'orig' | 'fixed', updates: WordTimingPatch[]) {
+    const data = song.value
+    if (!data || !updates.length) return
+    const useFixed = variant === 'fixed' && Boolean(data.sentencesFixed?.length)
+    const src = useFixed ? data.sentencesFixed! : data.sentences
+    const next = src.map((s) => ({ ...s, words: s.words.map((w) => ({ ...w })) }))
+    const byIdx = new Map<number, number>()
+    for (let pos = 0; pos < next.length; pos++) {
+      byIdx.set(next[pos]!.index, pos)
+    }
+    const touched = new Set<number>()
+    for (const u of updates) {
+      const pos = byIdx.get(u.sentence_index) ?? u.sentence_index
+      const s = next[pos]
+      if (!s) continue
+      const w = s.words[u.word_index]
+      if (!w) continue
+      w.start = Number(u.start.toFixed(4))
+      w.end = Number(u.end.toFixed(4))
+      touched.add(pos)
+    }
+    for (const pos of touched) {
+      const s = next[pos]!
+      const valid = s.words.filter((w) => w.end > w.start)
+      if (valid.length) {
+        s.start = Number(Math.min(...valid.map((w) => w.start)).toFixed(4))
+        s.end = Number(Math.max(...valid.map((w) => w.end)).toFixed(4))
+      }
+    }
+    if (useFixed) {
+      data.sentencesFixed = markRaw(next)
+    } else {
+      data.sentences = markRaw(next)
+    }
+  }
+
+  async function saveWordTimings(variant: 'orig' | 'fixed', updates: WordTimingPatch[]) {
+    const id = songId.value
+    if (!id || !usingBackend.value || !updates.length) return
+    const updated = await patchWordTimings(id, variant, updates)
+    const data = song.value
+    if (!data || songId.value !== id) return
+    if (variant === 'fixed' && data.sentencesFixed?.length) {
+      data.sentencesFixed = markRaw(updated)
+    } else {
+      data.sentences = markRaw(updated)
+    }
+  }
+
   return {
     song,
     issues,
@@ -557,6 +608,8 @@ export const useSongStore = defineStore('song', () => {
     stemMidiLoading,
     stemMidiError,
     ensureStemMidi,
+    applyWordTimingPatches,
+    saveWordTimings,
     openCount,
     fixedCount,
     highCount,

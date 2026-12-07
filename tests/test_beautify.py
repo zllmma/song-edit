@@ -331,6 +331,101 @@ def test_wsola_stretch_vocals_and_stereo_accompaniment() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_worker_f0_melody_all_modes() -> None:
+    """校验 beautify_worker._apply_f0_melody 四种改旋律模式（纯 CPU）。"""
+    import importlib.util
+
+    worker_path = REPO / "workers" / "beautify_worker.py"
+    spec = importlib.util.spec_from_file_location("beautify_worker_mel_mod", worker_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    hop = mod.HOP_SEC
+    n_frames = int(round(4.0 / hop))
+    f0 = np.zeros(n_frames, dtype=np.float64)
+    # 区间外 [0.1, 0.5] 固定 A4=440Hz，应保持逐帧不变
+    out_a, out_b = int(round(0.1 / hop)), int(round(0.5 / hop))
+    f0[out_a:out_b] = 440.0
+    # 区间内 [1.0, 2.5] 两个清晰音符：C4(60) 和 E4(64)
+    n1_a, n1_b = int(round(1.05 / hop)), int(round(1.65 / hop))
+    n2_a, n2_b = int(round(1.75 / hop)), int(round(2.35 / hop))
+    c4_hz = 440.0 * (2.0 ** ((60.0 - 69.0) / 12.0))
+    e4_hz = 440.0 * (2.0 ** ((64.0 - 69.0) / 12.0))
+    f0[n1_a:n1_b] = c4_hz
+    f0[n2_a:n2_b] = e4_hz
+
+    # 1. transpose +2 半音
+    f_tr, ch_tr, st_tr = mod._apply_f0_melody(f0, 1.0, 2.5, mode="transpose", transpose=2)
+    assert ch_tr is True
+    assert np.array_equal(f_tr[out_a:out_b], f0[out_a:out_b])
+    assert abs(st_tr["delta_median"] - 2.0) < 0.05
+    assert abs(st_tr["max_abs_shift_semitones"] - 2.0) < 0.05
+
+    # 2. retrograde（C4, E4 -> E4, C4）
+    f_rg, ch_rg, st_rg = mod._apply_f0_melody(f0, 1.0, 2.5, mode="retrograde")
+    assert ch_rg is True
+    assert np.array_equal(f_rg[out_a:out_b], f0[out_a:out_b])
+    m1 = 69.0 + 12.0 * np.log2(float(np.median(f_rg[n1_a + 4 : n1_b - 4])) / 440.0)
+    m2 = 69.0 + 12.0 * np.log2(float(np.median(f_rg[n2_a + 4 : n2_b - 4])) / 440.0)
+    assert abs(m1 - 64.0) < 0.2 and abs(m2 - 60.0) < 0.2
+    assert abs(st_rg["max_abs_shift_semitones"] - 4.0) < 0.3
+
+    # 3. invert（C4/E4 轴=62 -> 镜像成 E4/C4）
+    f_iv, ch_iv, _ = mod._apply_f0_melody(f0, 1.0, 2.5, mode="invert")
+    assert ch_iv is True
+    m1_iv = 69.0 + 12.0 * np.log2(float(np.median(f_iv[n1_a + 4 : n1_b - 4])) / 440.0)
+    assert abs(m1_iv - 64.0) < 0.2
+
+    # 4. notes（时间对齐对象列表，精确映射）
+    f_nt, ch_nt, st_nt = mod._apply_f0_melody(
+        f0,
+        1.0,
+        2.5,
+        mode="notes",
+        note_targets=[
+            {"start": 1.05, "end": 1.65, "orig": 60, "new": 62},
+            {"start": 1.75, "end": 2.35, "orig": 64, "new": 67},
+        ],
+    )
+    assert ch_nt is True
+    assert np.array_equal(f_nt[out_a:out_b], f0[out_a:out_b])
+    m2_nt = 69.0 + 12.0 * np.log2(float(np.median(f_nt[n2_a + 4 : n2_b - 4])) / 440.0)
+    assert abs(m2_nt - 67.0) < 0.2
+    assert abs(st_nt["max_abs_shift_semitones"] - 3.0) < 0.2
+
+
+def test_choose_melody_backend_routing() -> None:
+    """校验默认 HiFiGAN 与可选 SoulX（无 auto 自动路由）。"""
+    from song_edit import melody as melody_mod, pipeline
+
+    p2 = melody_mod.MelodyPlan.transpose(2)
+    p6 = melody_mod.MelodyPlan.transpose(6)
+
+    # 默认走 hifigan（不做自动路由）
+    eng, warns = pipeline.choose_melody_backend(p2, hifigan_ready=True, soulx_ready=True)
+    assert eng == "hifigan" and warns == []
+
+    # 大跨度默认也走 hifigan，仅给提醒 warning
+    eng, warns = pipeline.choose_melody_backend(p6, span_s=45.0, hifigan_ready=True, soulx_ready=True)
+    assert eng == "hifigan" and len(warns) == 1
+
+    # 显式 hifigan / soulx
+    eng, warns = pipeline.choose_melody_backend(p6, backend="hifigan", span_s=5.0, hifigan_ready=True, soulx_ready=True)
+    assert eng == "hifigan" and len(warns) == 1
+    eng, warns = pipeline.choose_melody_backend(p2, backend="soulx", span_s=5.0, hifigan_ready=True, soulx_ready=True)
+    assert eng == "soulx" and warns == []
+
+    # 移除 auto 后传 auto 或未知引擎应报错
+    for bad in ("auto", "unknown"):
+        try:
+            pipeline.choose_melody_backend(p2, backend=bad, hifigan_ready=True, soulx_ready=True)
+        except pipeline.EditError as exc:
+            assert "不支持的改旋律引擎" in str(exc)
+        else:
+            raise AssertionError(f"引擎 {bad!r} 应该报错")
+
+
 TESTS = [(name, fn) for name, fn in sorted(globals().items())
          if name.startswith("test_") and callable(fn)]
 

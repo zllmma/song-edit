@@ -1249,6 +1249,43 @@ def _synthesize_f0_regions(
     sr = int(nsf_config["sr"])
     pad_sec = 0.18
     fade_samples = int(0.03 * sr)
+    # 滑窗分块推理（每块 ~44s，重叠 ~0.51s 线性交叉淡入淡出），支持整曲长区间且防显存 OOM
+    chunk_frames = 3800
+    overlap_frames = 44
+    overlap_samples = overlap_frames * hop
+
+    def _infer_nsf_chunked(mel_np: np.ndarray, f0_np: np.ndarray) -> np.ndarray:
+        total_f = int(mel_np.shape[1])
+        if total_f <= chunk_frames:
+            with torch.no_grad():
+                mel_t = torch.FloatTensor(mel_np).unsqueeze(0).to(pm._nsf_device)
+                f0_t = torch.FloatTensor(f0_np).unsqueeze(0).to(pm._nsf_device)
+                return model(mel_t, f0_t).squeeze().cpu().numpy().astype(np.float32)
+
+        y_out = np.array([], dtype=np.float32)
+        pos = 0
+        with torch.no_grad():
+            while pos < total_f:
+                end_f = min(pos + chunk_frames, total_f)
+                mel_t = torch.FloatTensor(mel_np[:, pos:end_f]).unsqueeze(0).to(pm._nsf_device)
+                f0_t = torch.FloatTensor(f0_np[pos:end_f]).unsqueeze(0).to(pm._nsf_device)
+                part = model(mel_t, f0_t).squeeze().cpu().numpy().astype(np.float32)
+                if y_out.size == 0:
+                    y_out = part
+                else:
+                    ov = min(overlap_samples, y_out.size, part.size)
+                    if ov > 0:
+                        w_in = np.linspace(0.0, 1.0, ov, dtype=np.float32)
+                        mixed = y_out[-ov:] * (1.0 - w_in) + part[:ov] * w_in
+                        y_out = np.concatenate([y_out[:-ov], mixed, part[ov:]])
+                    else:
+                        y_out = np.concatenate([y_out, part])
+                if pm._nsf_device.type == "cuda":
+                    torch.cuda.empty_cache()
+                if end_f >= total_f:
+                    break
+                pos = end_f - overlap_frames
+        return y_out
 
     for a, b in merged:
         w0 = max(0.0, a - pad_sec)
@@ -1269,10 +1306,7 @@ def _synthesize_f0_regions(
         f0_prep = pm.prepare_f0_for_nsf(
             f0_slice.astype(np.float64), nsf_config, max_gap_ms=80.0, smooth_sigmas=(1.0,)
         )
-        with torch.no_grad():
-            mel_t = torch.FloatTensor(mel).unsqueeze(0).to(pm._nsf_device)
-            f0_t = torch.FloatTensor(f0_prep).unsqueeze(0).to(pm._nsf_device)
-            synth = model(mel_t, f0_t).squeeze().cpu().numpy().astype(np.float32)
+        synth = _infer_nsf_chunked(mel, f0_prep)
         if synth.size < clip.size:
             synth = np.pad(synth, (0, clip.size - synth.size))
         else:
@@ -2146,6 +2180,7 @@ def _apply_waveform_technique(
 
 
 def cmd_technique(args: argparse.Namespace) -> int:
+    beautify_root = _ensure_beautify_path()
     work_dir = Path(args.work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     device = _resolve_device(args.device)
@@ -2159,14 +2194,15 @@ def cmd_technique(args: argparse.Namespace) -> int:
         raise ValueError(f"技巧 {technique} 不支持模式 {mode!r}（支持：{allowed_modes}）")
     strength = float(np.clip(float(args.strength), 0.05, 1.0))
 
-    audio, sr = _load_mono_44k(Path(args.wav))
+    wav_path = Path(args.wav).resolve()
+    audio, sr = _load_mono_44k(wav_path)
     duration = float(audio.size) / float(sr)
     start_sec = max(0.0, float(args.start))
     end_sec = min(duration, float(args.end))
     if end_sec <= start_sec + 0.05:
         raise ValueError(f"选区时长过短或超出音频范围：[{start_sec:.3f}, {end_sec:.3f}]（总长 {duration:.2f}s）")
 
-    # 读取当前 F0（优先用户传入 -> work_dir/f0_fixed.npy -> work_dir/f0_orig.npy -> 现提）
+    # 读取当前 F0（优先用户传入 -> work_dir/f0_fixed.npy -> work_dir/f0_orig.npy -> 局部现提）
     expected_frames = max(1, int(round(duration / HOP_SEC)))
     f0_base: Optional[np.ndarray] = None
     f0_candidates: List[Path] = []
@@ -2183,7 +2219,9 @@ def cmd_technique(args: argparse.Namespace) -> int:
     needs_f0 = technique in ("vibrato", "glissando", "pitch_stabilize")
     if f0_base is None:
         if needs_f0:
-            f0_base = _extract_rmvpe_f0(audio, sr, device).astype(np.float64)
+            f0_base = _extract_local_f0_rmvpe(
+                audio, sr, start_sec, end_sec, beautify_root, work_dir, device
+            )
         else:
             f0_base = np.zeros(expected_frames, dtype=np.float64)
 
@@ -2243,6 +2281,305 @@ def cmd_technique(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# Subcommand: melody (NSF-HiFiGAN Fast Melody Editing on F0)
+# --------------------------------------------------------------------------
+VALID_MELODY_MODES = ("transpose", "invert", "retrograde", "notes")
+
+
+def _extract_local_f0_rmvpe(
+    audio: np.ndarray,
+    sr: int,
+    start_sec: float,
+    end_sec: float,
+    beautify_root: Path,
+    work_dir: Path,
+    device: str,
+    pad_sec: float = 0.5,
+) -> np.ndarray:
+    """只对 [start - pad, end + pad] 局部窗口提取 RMVPE F0，并放入整曲长度数组。"""
+    duration = float(audio.size) / float(sr) if sr else 0.0
+    total_frames = max(1, int(round(duration / HOP_SEC)))
+    w0 = max(0.0, float(start_sec) - pad_sec)
+    w1 = min(duration, float(end_sec) + pad_sec)
+    s0 = int(round(w0 * sr))
+    s1 = int(round(w1 * sr))
+    if s1 - s0 < HOP_SIZE * 4:
+        return np.zeros(total_frames, dtype=np.float64)
+    tmp_clip = work_dir / "_tmp_local_rmvpe.wav"
+    try:
+        sf.write(str(tmp_clip), np.asarray(audio[s0:s1], dtype=np.float32), sr, subtype="PCM_16")
+        sub_f0 = _extract_f0_rmvpe(tmp_clip, beautify_root, device)
+    finally:
+        tmp_clip.unlink(missing_ok=True)
+    full = np.zeros(total_frames, dtype=np.float64)
+    f0_i0 = max(0, int(round(w0 / HOP_SEC)))
+    n_copy = min(sub_f0.size, total_frames - f0_i0)
+    if n_copy > 0:
+        full[f0_i0 : f0_i0 + n_copy] = sub_f0[:n_copy]
+    return full
+
+
+def _apply_f0_melody(
+    f0: np.ndarray,
+    start_sec: float,
+    end_sec: float,
+    *,
+    mode: str,
+    transpose: float = 0.0,
+    note_targets: Optional[Sequence[Any]] = None,
+    hop_sec: float = HOP_SEC,
+) -> Tuple[np.ndarray, bool, Dict[str, Any]]:
+    """对 [start_sec, end_sec] 按相对半音偏移曲线修改 F0（保留原唱颤音/滑音/微表情）。
+
+    支持四种模式：
+      - transpose: 选区内整体移调 transpose 半音（边界连续有声时短余弦过渡）
+      - invert: 以选区中位音高为轴镜像音符块（单音符时按帧镜像）
+      - retrograde: 选区内音符块中位音高序列倒序
+      - notes:
+          a) 时间对象列表 [{"start", "end", "orig"?, "new"}, ...]（相对整曲秒数）
+          b) 纯数字 MIDI 列表 [60, 62, ...]（按选区检测出的音符块一一对应）
+    """
+    from scipy.ndimage import gaussian_filter1d
+
+    m = str(mode or "").strip().lower()
+    if m not in VALID_MELODY_MODES:
+        raise ValueError(f"不支持的改旋律模式：{mode!r}（支持：{VALID_MELODY_MODES}）")
+
+    out = np.asarray(f0, dtype=np.float64).copy()
+    n = out.size
+    if n == 0:
+        return out, False, {}
+    i0 = max(0, int(round(start_sec / hop_sec)))
+    i1 = min(n, int(round(end_sec / hop_sec)))
+    if i1 - i0 < 4:
+        return out, False, {}
+
+    seg = out[i0:i1].copy()
+    valid = np.isfinite(seg) & (seg > 0.0)
+    if int(np.count_nonzero(valid)) < 4:
+        return out, False, {}
+
+    orig_midi_frames = np.full(seg.size, np.nan, dtype=np.float64)
+    orig_midi_frames[valid] = 69.0 + 12.0 * np.log2(seg[valid] / 440.0)
+    delta_semi = np.zeros(seg.size, dtype=np.float64)
+    notes_detail: List[Dict[str, Any]] = []
+
+    if m == "transpose":
+        shift = float(transpose)
+        if abs(shift) < 1e-6:
+            return out, False, {}
+        delta_semi[:] = shift
+        # 若区间首尾刚好落在持续发声中间，做 2~3 帧短过渡防止拼缝跳变
+        left_voiced = i0 > 0 and np.isfinite(out[i0 - 1]) and out[i0 - 1] > 0.0
+        right_voiced = i1 < n and np.isfinite(out[i1]) and out[i1] > 0.0
+        edge = min(3, max(1, seg.size // 8))
+        if left_voiced and edge >= 2:
+            ramp = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, edge, endpoint=False)))
+            delta_semi[:edge] *= ramp
+        if right_voiced and edge >= 2:
+            ramp = 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, edge, endpoint=False)))
+            delta_semi[-edge:] *= ramp
+        blocks = _notes_from_f0_fallback(seg, hop_sec)
+        for idx_b, b in enumerate(blocks):
+            om = int(b["midi"])
+            notes_detail.append({
+                "i": idx_b,
+                "start": round(start_sec + float(b["start"]), 4),
+                "end": round(start_sec + float(b["end"]), 4),
+                "orig": om,
+                "new": int(round(om + shift)),
+            })
+
+    elif m == "notes" and note_targets and isinstance(note_targets[0], dict):
+        # 时间对齐对象列表：[{"start", "end", "orig"?, "new"}, ...]
+        for idx_t, row in enumerate(note_targets):
+            s_t = float(row.get("start", start_sec))
+            e_t = float(row.get("end", s_t))
+            new_m = float(row["new"])
+            f_a = max(0, int(round((s_t - start_sec) / hop_sec)))
+            f_b = min(seg.size, int(round((e_t - start_sec) / hop_sec)))
+            if f_b <= f_a:
+                continue
+            sub_valid = valid[f_a:f_b]
+            if row.get("orig") is not None and float(row["orig"]) > 0:
+                orig_m = float(row["orig"])
+            elif np.any(sub_valid):
+                orig_m = float(np.median(orig_midi_frames[f_a:f_b][sub_valid]))
+            else:
+                continue
+            delta_semi[f_a:f_b] = new_m - orig_m
+            notes_detail.append({
+                "i": idx_t,
+                "start": round(s_t, 4),
+                "end": round(e_t, 4),
+                "orig": int(round(orig_m)),
+                "new": int(round(new_m)),
+            })
+        if seg.size >= 6:
+            delta_semi = gaussian_filter1d(delta_semi, sigma=1.2, mode="nearest")
+
+    else:
+        blocks = _notes_from_f0_fallback(seg, hop_sec)
+        if not blocks:
+            return out, False, {}
+        orig_midis = [float(b["midi"]) for b in blocks]
+        if m == "invert":
+            if len(blocks) == 1:
+                med = float(np.median(orig_midi_frames[valid]))
+                delta_semi[valid] = 2.0 * (med - orig_midi_frames[valid])
+                new_midis = [orig_midis[0]]
+            else:
+                axis = float(np.median(orig_midis))
+                new_midis = [round(2.0 * axis - om) for om in orig_midis]
+        elif m == "retrograde":
+            new_midis = list(reversed(orig_midis))
+        else:  # notes (list of ints)
+            if not note_targets:
+                raise ValueError("notes 模式必须提供目标音高列表")
+            target_vals = [float(x) for x in note_targets]
+            if len(target_vals) != len(blocks):
+                raise ValueError(
+                    f"音符数量不匹配：选区内检测到 {len(blocks)} 个音符块，收到 {len(target_vals)} 个目标音高"
+                )
+            new_midis = target_vals
+
+        if not (m == "invert" and len(blocks) == 1):
+            for idx_b, (b, om, nm) in enumerate(zip(blocks, orig_midis, new_midis)):
+                f_a = max(0, int(round(float(b["start"]) / hop_sec)))
+                f_b = min(seg.size, int(round(float(b["end"]) / hop_sec)))
+                if f_b > f_a:
+                    delta_semi[f_a:f_b] = nm - om
+                notes_detail.append({
+                    "i": idx_b,
+                    "start": round(start_sec + float(b["start"]), 4),
+                    "end": round(start_sec + float(b["end"]), 4),
+                    "orig": int(round(om)),
+                    "new": int(round(nm)),
+                })
+            if seg.size >= 6:
+                delta_semi = gaussian_filter1d(delta_semi, sigma=1.5, mode="nearest")
+
+    max_abs_shift = float(np.max(np.abs(delta_semi[valid]))) if np.any(valid) else 0.0
+    if max_abs_shift < 1e-4:
+        return out, False, {
+            "max_abs_shift_semitones": 0.0,
+            "n_notes": len(notes_detail),
+            "notes": notes_detail,
+        }
+
+    new_seg = seg.copy()
+    new_seg[valid] = np.clip(seg[valid] * np.exp2(delta_semi[valid] / 12.0), F0_FLOOR, F0_CEIL)
+    out[i0:i1] = new_seg
+
+    new_midi_frames = 69.0 + 12.0 * np.log2(new_seg[valid] / 440.0)
+    orig_v = orig_midi_frames[valid]
+    orig_med = float(np.median(orig_v))
+    new_med = float(np.median(new_midi_frames))
+    stats: Dict[str, Any] = {
+        "max_abs_shift_semitones": round(max_abs_shift, 3),
+        "orig_range": [int(round(float(np.min(orig_v)))), int(round(float(np.max(orig_v))))],
+        "new_range": [int(round(float(np.min(new_midi_frames)))), int(round(float(np.max(new_midi_frames))))],
+        "orig_median": round(orig_med, 2),
+        "new_median": round(new_med, 2),
+        "delta_median": round(new_med - orig_med, 2),
+        "n_notes": len(notes_detail),
+        "notes": notes_detail,
+    }
+    return out, True, stats
+
+
+def cmd_melody(args: argparse.Namespace) -> int:
+    beautify_root = _ensure_beautify_path()
+    work_dir = Path(args.work_dir).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    device = _resolve_device(args.device)
+
+    mode = str(args.mode).strip().lower()
+    if mode not in VALID_MELODY_MODES:
+        raise ValueError(f"不支持的改旋律模式：{mode!r}（支持：{VALID_MELODY_MODES}）")
+
+    wav_path = Path(args.wav).resolve()
+    audio, sr = _load_mono_44k(wav_path)
+    duration = float(audio.size) / float(sr)
+    start_sec = max(0.0, float(args.start))
+    end_sec = min(duration, float(args.end))
+    if end_sec <= start_sec + 0.08:
+        raise ValueError(f"选区时长过短或超出音频范围：[{start_sec:.3f}, {end_sec:.3f}]（总长 {duration:.2f}s）")
+
+    note_targets = None
+    if args.notes_json:
+        note_targets = json.loads(Path(args.notes_json).read_text(encoding="utf-8"))
+
+    # 优先复用已有整曲 F0；若没有（如 CLI 单独跑），仅对局部选区窗口跑 RMVPE，省去整曲耗时
+    expected_frames = max(1, int(round(duration / HOP_SEC)))
+    f0_base: Optional[np.ndarray] = None
+    f0_candidates: List[Path] = []
+    if args.f0_path:
+        f0_candidates.append(Path(args.f0_path))
+    f0_candidates.extend([work_dir / "f0_fixed.npy", work_dir / "f0_orig.npy"])
+    for cand in f0_candidates:
+        if cand.is_file():
+            arr = np.load(cand, allow_pickle=False).astype(np.float64).reshape(-1)
+            if abs(arr.size - expected_frames) <= max(15, int(expected_frames * 0.02)):
+                f0_base = arr
+                break
+
+    if f0_base is None:
+        f0_base = _extract_local_f0_rmvpe(
+            audio, sr, start_sec, end_sec, beautify_root, work_dir, device
+        )
+
+    f0_fixed, changed, stats = _apply_f0_melody(
+        f0_base,
+        start_sec,
+        end_sec,
+        mode=mode,
+        transpose=float(args.transpose),
+        note_targets=note_targets,
+        hop_sec=HOP_SEC,
+    )
+    if not changed:
+        raise ValueError("当前选区内未检测到有效可改旋律的人声片段（或音高无实际变化），请调整选区或参数。")
+
+    if args.dry_run:
+        Path(args.out_json).write_text(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "mode": mode,
+                    "regions": [[round(start_sec, 4), round(end_sec, 4)]],
+                    "stats": stats,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return 0
+
+    fixed_audio = _synthesize_f0_regions(audio, f0_fixed, [(start_sec, end_sec)], device)
+    out_wav = Path(args.out_wav).resolve() if args.out_wav else (work_dir / "audio_fixed.wav")
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    out_f0 = work_dir / "f0_fixed.npy"
+    sf.write(str(out_wav), np.clip(fixed_audio, -1.0, 1.0).astype(np.float32), sr, subtype="PCM_16")
+    np.save(out_f0, f0_fixed.astype(np.float32))
+
+    Path(args.out_json).write_text(
+        json.dumps(
+            {
+                "audio_fixed": str(out_wav),
+                "f0_fixed": str(out_f0),
+                "regions": [[round(start_sec, 4), round(end_sec, 4)]],
+                "mode": mode,
+                "stats": stats,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="huawei_beautify_project worker for song-edit")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2284,6 +2621,20 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--out-json", required=True)
     pt.add_argument("--device", default="auto")
 
+    pm = sub.add_parser("melody")
+    pm.add_argument("--wav", required=True)
+    pm.add_argument("--work-dir", required=True)
+    pm.add_argument("--start", type=float, required=True)
+    pm.add_argument("--end", type=float, required=True)
+    pm.add_argument("--mode", required=True, choices=list(VALID_MELODY_MODES))
+    pm.add_argument("--transpose", type=float, default=0.0)
+    pm.add_argument("--notes-json", default="")
+    pm.add_argument("--f0-path", default="")
+    pm.add_argument("--out-wav", default="")
+    pm.add_argument("--out-json", required=True)
+    pm.add_argument("--dry-run", action="store_true")
+    pm.add_argument("--device", default="auto")
+
     return p
 
 
@@ -2297,6 +2648,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return cmd_fix(args)
     if args.cmd == "technique":
         return cmd_technique(args)
+    if args.cmd == "melody":
+        return cmd_melody(args)
     return 2
 
 

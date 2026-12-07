@@ -77,9 +77,30 @@ class StretchBody(BaseModel):
     word_text: Optional[str] = None
 
 
+class MelodyBody(BaseModel):
+    start: float
+    end: float
+    mode: str = "transpose"
+    transpose: Optional[int] = Field(default=None, ge=-24, le=24)
+    notes: Optional[List[int]] = None
+    backend: str = "hifigan"
+
+
 class MixParamsBody(BaseModel):
     vocal_gain: float = Field(default=0.0, ge=-24.0, le=24.0)
     accomp_gain: float = Field(default=0.0, ge=-24.0, le=24.0)
+
+
+class WordTimingPatch(BaseModel):
+    sentence_index: int
+    word_index: int
+    start: float
+    end: float
+
+
+class UpdateSegmentsBody(BaseModel):
+    variant: str = "orig"
+    updates: List[WordTimingPatch] = Field(default_factory=list)
 
 
 class ChatBody(BaseModel):
@@ -342,6 +363,44 @@ def create_app(
         )
         return {"job_id": job_id}
 
+    @app.post("/api/songs/{song_id}/melody")
+    async def melody_song(song_id: str, body: MelodyBody) -> Dict[str, str]:
+        song = _song_or_404(song_id)
+        duration = float(song.get("duration") or 0.0)
+        if body.start < 0 or body.end <= body.start + 0.08:
+            raise HTTPException(400, "选区范围无效（至少需要 0.08 秒）")
+        if duration > 0 and body.start >= duration:
+            raise HTTPException(400, "选区起点超出音频总长")
+        mode = str(body.mode or "").strip().lower()
+        if mode not in ("transpose", "invert", "retrograde", "notes"):
+            raise HTTPException(400, f"不支持的改旋律模式：{body.mode}")
+        backend = str(body.backend or "hifigan").strip().lower()
+        if backend not in ("hifigan", "soulx"):
+            raise HTTPException(400, f"不支持的改旋律引擎：{body.backend}")
+        if mode == "transpose":
+            if body.transpose is None or int(body.transpose) == 0:
+                raise HTTPException(400, "移调半音数不能为 0")
+        elif mode == "notes":
+            if not body.notes:
+                raise HTTPException(400, "notes 模式必须提供目标音高列表")
+        end_clamped = min(body.end, duration) if duration > 0 else body.end
+        span = end_clamped - body.start
+        if backend == "soulx" and not (2.0 <= span <= 60.0):
+            raise HTTPException(
+                400,
+                f"SoulX 引擎仅支持 2–60 秒选区（当前 {span:.2f}s），请调整区间或切换到快速 HiFiGAN 引擎",
+            )
+        job_id = studio.start_melody(
+            song_id,
+            start=body.start,
+            end=end_clamped,
+            mode=mode,
+            transpose=body.transpose,
+            notes=body.notes,
+            backend=backend,
+        )
+        return {"job_id": job_id}
+
     @app.get("/api/jobs/{job_id}")
     async def get_job(job_id: str) -> Dict[str, Any]:
         job = studio.jobs.get(job_id)
@@ -379,6 +438,21 @@ def create_app(
         if "sentences" not in song:
             raise HTTPException(404, "not processed")
         return song.get("sentencesOrig") or song.get("sentences") or []
+
+    @app.patch("/api/songs/{song_id}/segments")
+    async def update_segments(song_id: str, body: UpdateSegmentsBody) -> List[Dict[str, Any]]:
+        if not body.updates:
+            raise HTTPException(400, "updates 不能为空")
+        try:
+            return studio.update_word_timings(
+                song_id,
+                variant=body.variant,
+                updates=[u.model_dump() for u in body.updates],
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "song not found") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.get("/api/songs/{song_id}/notes")
     async def get_notes(song_id: str) -> List[Dict[str, Any]]:

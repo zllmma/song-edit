@@ -538,6 +538,72 @@ def apply_region_technique(
         out_json.unlink(missing_ok=True)
 
 
+HIFIGAN_RECOMMENDED_MAX_SHIFT = 4.0
+
+
+def apply_region_melody(
+    vocals_wav: Path,
+    work_dir: Path,
+    *,
+    start: float,
+    end: float,
+    mode: str,
+    transpose: float = 0.0,
+    note_targets: Optional[Sequence[Any]] = None,
+    f0_path: Optional[Path] = None,
+    out_wav: Optional[Path] = None,
+    dry_run: bool = False,
+    gpu: Optional[int] = None,
+) -> Dict[str, Any]:
+    """用美化项目的 NSF-HiFiGAN 对 [start, end] 快速改旋律（±4 半音内优先推荐）。"""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    m = str(mode or "").strip().lower()
+    if m not in ("transpose", "invert", "retrograde", "notes"):
+        raise BeautifyError(f"不支持的改旋律模式：{mode!r}")
+
+    with tempfile.NamedTemporaryFile(suffix=".json", dir=work_dir, delete=False) as of_tmp:
+        out_json = Path(of_tmp.name)
+    notes_json: Optional[Path] = None
+    try:
+        argv = [
+            "melody",
+            "--wav", str(vocals_wav),
+            "--work-dir", str(work_dir),
+            "--start", str(float(start)),
+            "--end", str(float(end)),
+            "--mode", m,
+            "--transpose", str(float(transpose)),
+            "--out-json", str(out_json),
+        ]
+        if note_targets is not None:
+            with tempfile.NamedTemporaryFile(suffix=".json", dir=work_dir, delete=False) as nf_tmp:
+                notes_json = Path(nf_tmp.name)
+            notes_json.write_text(json.dumps(list(note_targets), ensure_ascii=False), encoding="utf-8")
+            argv += ["--notes-json", str(notes_json)]
+        if f0_path is not None and f0_path.is_file():
+            argv += ["--f0-path", str(f0_path)]
+        if out_wav is not None:
+            argv += ["--out-wav", str(out_wav)]
+        if dry_run:
+            argv.append("--dry-run")
+        _run_worker(argv, gpu=gpu)
+        res = json.loads(out_json.read_text(encoding="utf-8"))
+        out: Dict[str, Any] = {
+            "mode": m,
+            "regions": res.get("regions") or [[round(float(start), 4), round(float(end), 4)]],
+            "stats": res.get("stats") or {},
+            "dry_run": bool(res.get("dry_run", dry_run)),
+        }
+        if not dry_run:
+            out["audio_fixed"] = Path(res["audio_fixed"])
+            out["f0_fixed"] = Path(res["f0_fixed"])
+        return out
+    finally:
+        out_json.unlink(missing_ok=True)
+        if notes_json is not None:
+            notes_json.unlink(missing_ok=True)
+
+
 _WSOLA_MOD: Any = None
 
 

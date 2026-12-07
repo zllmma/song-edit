@@ -877,6 +877,66 @@ def test_plan_beautify_and_get_issues() -> None:
     assert res["total"] == 1 and res["open"] == 1 and res["items"][0]["id"] == "iss_1"
 
 
+def test_plan_melody_backend_and_fast_interval() -> None:
+    # 默认走 HiFiGAN（省略 backend 或传 hifigan）：不写入多余 backend 字段，不限 2–60s
+    p_short = normalize(
+        {"action": "melody", "say": "这个字升两半音", "interval": [1.0, 1.8],
+         "melody": {"mode": "transpose", "transpose": 2}},
+        duration_s=10.0,
+    )
+    assert p_short["melody"] == {"mode": "transpose", "transpose": 2, "notes": None}
+    assert p_short["interval"] == [1.0, 1.8]
+
+    p_hf_large = normalize(
+        {"action": "melody", "say": "用 HiFiGAN 升五度", "interval": [1.0, 1.8],
+         "melody": {"mode": "transpose", "transpose": 7, "backend": "hifigan"}},
+        duration_s=10.0,
+    )
+    assert p_hf_large["melody"] == {"mode": "transpose", "transpose": 7, "notes": None}
+
+    # 默认整曲 180s + 大跨度也不走 SoulX，应直接放行
+    p_full = normalize(
+        {"action": "melody", "say": "整首歌升七半音", "interval": [0.0, 180.0],
+         "melody": {"mode": "transpose", "transpose": 7}},
+        duration_s=180.0,
+    )
+    assert p_full["interval"] == [0.0, 180.0]
+
+    # 显式指定 SoulX：保留 backend='soulx'，限制 2–60s（45s 放行，<2s 或 >60s 拒绝）
+    p_soulx_long = normalize(
+        {"action": "melody", "say": "用 SoulX 副歌 45 秒升七半音", "interval": [30.0, 75.0],
+         "melody": {"mode": "transpose", "transpose": 7, "backend": "soulx"}},
+        duration_s=180.0,
+    )
+    assert p_soulx_long["interval"] == [30.0, 75.0]
+    assert p_soulx_long["melody"]["backend"] == "soulx"
+
+    for bad_iv in ([1.0, 1.8], [10.0, 75.0]):
+        try:
+            normalize(
+                {"action": "melody", "say": "SoulX 升七半音", "interval": bad_iv,
+                 "melody": {"mode": "transpose", "transpose": 7, "backend": "soulx"}},
+                duration_s=180.0,
+            )
+        except PlanError as exc:
+            assert "2–60" in str(exc)
+        else:
+            raise AssertionError(f"显式 SoulX + 非 2–60s 选区应被拒绝：{bad_iv}")
+
+    # 移除 auto 后，传 auto 或 unknown 均报错
+    for bad in ("auto", "unknown"):
+        try:
+            normalize(
+                {"action": "melody", "say": "x", "interval": [1.0, 4.0],
+                 "melody": {"mode": "transpose", "transpose": 2, "backend": bad}},
+                duration_s=10.0,
+            )
+        except PlanError as exc:
+            assert "melody.backend" in str(exc)
+        else:
+            raise AssertionError(f"非法 melody.backend={bad!r} 应该被拒")
+
+
 # --------------------------------------------------------------------------
 TESTS = [(name, fn) for name, fn in sorted(globals().items())
          if name.startswith("test_") and callable(fn)]

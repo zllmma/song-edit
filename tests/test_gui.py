@@ -487,10 +487,25 @@ def test_studio_full_lifecycle_and_agent_versions() -> None:
             assert st_job["status"] == "done" and st_job.get("repair_run_id")
             run5 = st_job["repair_run_id"]
 
+            # 8d. 直接调用 /melody 端点：SoulX 超出 2-15s 应 400，HiFiGAN 短选区应放行 -> 版本 6
+            bad_mel = client.post(
+                f"/api/songs/{song_id}/melody",
+                json={"start": 0.4, "end": 1.2, "mode": "transpose", "transpose": 2, "backend": "soulx"},
+            )
+            assert bad_mel.status_code == 400
+            r_mel = client.post(
+                f"/api/songs/{song_id}/melody",
+                json={"start": 0.4, "end": 1.2, "mode": "transpose", "transpose": 2, "backend": "hifigan"},
+            )
+            assert r_mel.status_code == 200, r_mel.text
+            mel2_job = _poll_until_done(client, r_mel.json()["job_id"])
+            assert mel2_job["status"] == "done" and mel2_job.get("repair_run_id")
+            run6 = mel2_job["repair_run_id"]
+
             # 9. 版本历史列表与回退激活 + 下载 WAV
             runs_resp = client.get(f"/api/songs/{song_id}/repair-runs").json()
-            assert len(runs_resp["runs"]) == 5
-            assert runs_resp["current"]["run_id"] == run5
+            assert len(runs_resp["runs"]) == 6
+            assert runs_resp["current"]["run_id"] == run6
             assert "改词" in runs_resp["runs"][1]["summary"]
             assert "改旋律" in runs_resp["runs"][2]["summary"]
             assert "技巧" in runs_resp["runs"][3]["summary"]
@@ -504,6 +519,50 @@ def test_studio_full_lifecycle_and_agent_versions() -> None:
             assert mp.status_code == 200 and mp.json()["vocal_gain"] == 2.5
             exp = client.get(f"/api/songs/{song_id}/export?run_id={run5}&vocal_gain=2.5&accomp_gain=-1.5")
             assert exp.status_code == 200 and len(exp.content) > 1000
+
+            # 9b-2. 画布单字起止时间微调持久化（orig 与 fixed）
+            orig_before = client.get(f"/api/songs/{song_id}/segments?variant=orig").json()
+            w_last_orig = orig_before[0]["words"][-1]
+            p_orig = client.patch(
+                f"/api/songs/{song_id}/segments",
+                json={
+                    "variant": "orig",
+                    "updates": [{
+                        "sentence_index": 0,
+                        "word_index": len(orig_before[0]["words"]) - 1,
+                        "start": w_last_orig["start"],
+                        "end": round(w_last_orig["end"] + 0.08, 4),
+                    }],
+                },
+            )
+            assert p_orig.status_code == 200, p_orig.text
+            assert abs(p_orig.json()[0]["end"] - (w_last_orig["end"] + 0.08)) < 1e-3
+            orig_after = client.get(f"/api/songs/{song_id}/segments?variant=orig").json()
+            assert abs(orig_after[0]["words"][-1]["end"] - (w_last_orig["end"] + 0.08)) < 1e-3
+
+            fixed_before = client.get(f"/api/songs/{song_id}/segments?variant=fixed").json()
+            p_fixed = client.patch(
+                f"/api/songs/{song_id}/segments",
+                json={
+                    "variant": "fixed",
+                    "updates": [{
+                        "sentence_index": 0,
+                        "word_index": 0,
+                        "start": round(fixed_before[0]["words"][0]["start"] - 0.05, 4),
+                        "end": fixed_before[0]["words"][0]["end"],
+                    }],
+                },
+            )
+            assert p_fixed.status_code == 200, p_fixed.text
+            fixed_snap = client.get(f"/api/songs/{song_id}/segments?variant=fixed&run_id={run6}").json()
+            assert abs(fixed_snap[0]["words"][0]["start"] - (fixed_before[0]["words"][0]["start"] - 0.05)) < 1e-3
+
+            # 非法字起止边界返回 400
+            bad_patch = client.patch(
+                f"/api/songs/{song_id}/segments",
+                json={"variant": "orig", "updates": [{"sentence_index": 0, "word_index": 0, "start": 1.0, "end": 0.9}]},
+            )
+            assert bad_patch.status_code == 400
 
             # 9c. 连续编辑后再触发增量美化修复，必须基于当前激活干声而非覆盖前面编辑
             fix_again = client.post(f"/api/songs/{song_id}/fix", json={"issue_ids": ["iss_0002"]})

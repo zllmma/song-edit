@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { stemMidiDownloadUrl } from '@/api/client'
+import { stemMidiDownloadUrl, type WordTimingPatch } from '@/api/client'
 import { hexAlpha, issueBucket, issueColor, issueMatchesChip, type StemMidiData } from '@/api/types'
 import { buildNoteBlobs, type TimelineSelection } from '@/utils/lyrics'
 import { makeTimeMapper, mapIssueTimes } from '@/utils/timeMap'
@@ -14,7 +14,14 @@ const wrap = ref<HTMLDivElement | null>(null)
 const AXIS_GUTTER = 48
 const LYRIC_LANE_H = 52
 const EDGE_HIT_PX = 8
+const WORD_EDGE_HIT_PX = 5
+const MIN_WORD_DUR = 0.04
+const COUPLE_GAP_S = 0.025
 const DRAG_THRESHOLD_PX = 4
+const ISSUE_LABEL_MIN_PX = 48
+const ISSUE_DRAW_MIN_PX = 28
+const WORD_DETAIL_MIN_PX = 40
+const SENTENCE_BAR_MIN_PX = 18
 const TICK_STEPS = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800]
 
 function clockLabel(seconds: number, fractional = false) {
@@ -82,19 +89,6 @@ const visibleRhythmCaptions = computed(() => {
   return out
 })
 
-const visibleSections = computed(() => (song.song?.sections ?? []).flatMap((section) => {
-  const start = originalToViewTime.value(section.start)
-  const end = originalToViewTime.value(section.end)
-  const visibleStart = Math.max(start, player.viewStart)
-  const visibleEnd = Math.min(end, player.viewEnd)
-  if (visibleEnd <= visibleStart) return []
-  return [{
-    ...section,
-    x: (visibleStart - player.viewStart) * player.pxPerSec,
-    width: (visibleEnd - visibleStart) * player.pxPerSec,
-  }]
-}))
-
 const rulerPlayhead = computed(() => {
   const x = (player.currentTime - player.viewStart) * player.pxPerSec
   return x >= 0 && x <= player.viewWidthPx ? x : null
@@ -104,6 +98,8 @@ type TimedWordRef = {
   end: number
   text: string
   sentenceIndex: number
+  sentencePos: number
+  wordIndex: number
   sentenceStart: number
   sentenceEnd: number
 }
@@ -130,13 +126,37 @@ type ResizeGesture = {
   anchorTime: number
   previous: TimelineSelection | null
 }
-let gesture: PanGesture | RangeGesture | LyricRangeGesture | ResizeGesture | null = null
+type WordEdgeGesture = {
+  mode: 'word-edge'
+  pointerId: number
+  variant: 'orig' | 'fixed'
+  flatIdx: number
+  edge: 'start' | 'end'
+  coupledFlatIdx: number | null
+  minTime: number
+  maxTime: number
+  origSnapshot: WordTimingPatch[]
+  lastPatches: WordTimingPatch[]
+  currentTime: number
+  wordText: string
+  syncSelection: boolean
+}
+type HoverWordEdge = {
+  flatIdx: number
+  edge: 'start' | 'end'
+  time: number
+  text: string
+  start: number
+  end: number
+}
+let gesture: PanGesture | RangeGesture | LyricRangeGesture | ResizeGesture | WordEdgeGesture | null = null
 let lastLyricAnchor: TimedWordRef | null = null
 let lastLyricTap: { at: number; sentenceIndex: number } | null = null
 let edgePanRaf = 0
 let lastClientX = 0
 let lastClientY = 0
 const hoverCursor = ref<'ew-resize' | 'lyric' | null>(null)
+const hoverWordEdge = ref<HoverWordEdge | null>(null)
 
 const selectionRect = computed(() => {
   const selection = player.timelineSelection
@@ -718,11 +738,14 @@ function drawBottomLyricsAndPlayhead(
 
   paint.textAlign = 'center'
   paint.textBaseline = 'middle'
+  const pps = player.pxPerSec
+  const showWordDetail = pps >= WORD_DETAIL_MIN_PX
+  const showSentenceBars = !showWordDetail && pps >= SENTENCE_BAR_MIN_PX
   const now = player.currentTime
   const lyricY = h - lyricH + 4
   const lyricBlockH = 28
   const gapPx = 3
-  if (!isInstrumentalStem.value && comparing && songData.sentencesFixed?.length) {
+  if (showWordDetail && !isInstrumentalStem.value && comparing && songData.sentencesFixed?.length) {
     const nSent = Math.min(songData.sentences.length, songData.sentencesFixed.length)
     for (let si = 0; si < nSent; si++) {
       const origS = songData.sentences[si]!
@@ -753,57 +776,111 @@ function drawBottomLyricsAndPlayhead(
   }
   const activeSelection = player.timelineSelection
   const selGroupSet = selectedSentenceGroupSet.value
-  for (const s of lyricSentences) {
-    if (s.end < t0 || s.start > t1) continue
-    const inSel = selGroupSet.has(s.index)
-    for (const word of s.words) {
-      if (word.end < t0 || word.start > t1) continue
-      const x1 = xOf(word.start, left)
-      const x2 = xOf(word.end, left)
-      const bx = x1 + gapPx / 2
-      const bw = Math.max(10, x2 - x1 - gapPx)
-      const singing = now >= word.start && now < word.end
+  if (showWordDetail) {
+    for (const s of lyricSentences) {
+      if (s.end < t0 || s.start > t1) continue
+      const inSel = selGroupSet.has(s.index)
+      for (const word of s.words) {
+        if (word.end < t0 || word.start > t1) continue
+        const x1 = xOf(word.start, left)
+        const x2 = xOf(word.end, left)
+        const bx = x1 + gapPx / 2
+        const bw = Math.max(10, x2 - x1 - gapPx)
+        const singing = now >= word.start && now < word.end
+        const inRange = Boolean(
+          activeSelection &&
+            word.end > activeSelection.start + 0.005 &&
+            word.start < activeSelection.end - 0.005,
+        )
+        paint.beginPath()
+        if (typeof paint.roundRect === 'function') paint.roundRect(bx, lyricY, bw, lyricBlockH, 5)
+        else paint.rect(bx, lyricY, bw, lyricBlockH)
+        paint.fillStyle = singing
+          ? 'rgba(251,191,36,0.28)'
+          : inRange
+            ? 'rgba(113, 77, 207, 0.22)'
+            : inSel
+              ? 'rgba(101, 77, 204, 0.12)'
+              : 'rgba(58, 48, 104, 0.06)'
+        paint.fill()
+        paint.strokeStyle = singing
+          ? 'rgba(251,191,36,0.7)'
+          : inRange
+            ? 'rgba(88, 61, 185, 0.67)'
+            : inSel
+              ? 'rgba(101, 77, 204, 0.40)'
+              : 'rgba(58, 48, 104, 0.12)'
+        paint.lineWidth = inRange ? 1.4 : 1
+        paint.stroke()
+        paint.fillStyle = singing ? '#a46419' : inRange ? '#37258b' : inSel ? '#4b39ac' : '#394360'
+        paint.font = singing || inRange
+          ? 'bold 13.5px "PingFang SC","Noto Sans CJK SC",sans-serif'
+          : '13px "PingFang SC","Noto Sans CJK SC",sans-serif'
+        paint.fillText(word.text, bx + bw / 2, lyricY + lyricBlockH / 2 + 0.5)
+      }
+    }
+  } else if (showSentenceBars) {
+    for (const s of lyricSentences) {
+      if (s.end < t0 || s.start > t1 || s.end <= s.start) continue
+      const x1 = xOf(s.start, left)
+      const x2 = xOf(s.end, left)
+      const bx = x1 + 1.5
+      const bw = Math.max(4, x2 - x1 - 3)
+      const singing = now >= s.start && now < s.end
       const inRange = Boolean(
         activeSelection &&
-          word.end > activeSelection.start + 0.005 &&
-          word.start < activeSelection.end - 0.005,
+          s.end > activeSelection.start + 0.01 &&
+          s.start < activeSelection.end - 0.01,
       )
+      const inSel = selGroupSet.has(s.index)
       paint.beginPath()
-      if (typeof paint.roundRect === 'function') paint.roundRect(bx, lyricY, bw, lyricBlockH, 5)
-      else paint.rect(bx, lyricY, bw, lyricBlockH)
+      if (typeof paint.roundRect === 'function') paint.roundRect(bx, lyricY + 2, bw, lyricBlockH - 4, 5)
+      else paint.rect(bx, lyricY + 2, bw, lyricBlockH - 4)
       paint.fillStyle = singing
-        ? 'rgba(251,191,36,0.28)'
+        ? 'rgba(251,191,36,0.24)'
         : inRange
-          ? 'rgba(113, 77, 207, 0.22)'
+          ? 'rgba(113, 77, 207, 0.18)'
           : inSel
-            ? 'rgba(101, 77, 204, 0.12)'
-            : 'rgba(58, 48, 104, 0.06)'
+            ? 'rgba(101, 77, 204, 0.10)'
+            : 'rgba(58, 48, 104, 0.05)'
       paint.fill()
       paint.strokeStyle = singing
-        ? 'rgba(251,191,36,0.7)'
+        ? 'rgba(251,191,36,0.65)'
         : inRange
-          ? 'rgba(88, 61, 185, 0.67)'
+          ? 'rgba(88, 61, 185, 0.55)'
           : inSel
-            ? 'rgba(101, 77, 204, 0.40)'
-            : 'rgba(58, 48, 104, 0.12)'
-      paint.lineWidth = inRange ? 1.4 : 1
+            ? 'rgba(101, 77, 204, 0.35)'
+            : 'rgba(58, 48, 104, 0.14)'
+      paint.lineWidth = inRange ? 1.2 : 1
       paint.stroke()
-      paint.fillStyle = singing ? '#a46419' : inRange ? '#37258b' : inSel ? '#4b39ac' : '#394360'
-      paint.font = singing || inRange
-        ? 'bold 13.5px "PingFang SC","Noto Sans CJK SC",sans-serif'
-        : '13px "PingFang SC","Noto Sans CJK SC",sans-serif'
-      paint.fillText(word.text, bx + bw / 2, lyricY + lyricBlockH / 2 + 0.5)
+      if (bw >= 28 && s.text) {
+        paint.save()
+        paint.beginPath()
+        paint.rect(bx + 4, lyricY + 2, bw - 8, lyricBlockH - 4)
+        paint.clip()
+        paint.fillStyle = singing ? '#a46419' : inRange ? '#37258b' : inSel ? '#4b39ac' : '#4a5270'
+        paint.font = '11.5px "PingFang SC","Noto Sans CJK SC",sans-serif'
+        paint.textAlign = 'left'
+        paint.fillText(s.text, bx + 6, lyricY + lyricBlockH / 2 + 0.5)
+        paint.restore()
+      }
     }
+    paint.textAlign = 'center'
+  } else {
+    paint.fillStyle = '#7a7899'
+    paint.font = '11px "PingFang SC","Noto Sans CJK SC",sans-serif'
+    paint.fillText('视图较缩略，滚轮放大可查看逐字歌词与检测标注', left + (w - left) / 2, lyricY + lyricBlockH / 2)
   }
 
   if (!isInstrumentalStem.value) {
     const captionY = h - 10
     for (const cap of visibleRhythmCaptions.value) {
       if (cap.end < t0 || cap.start > t1) continue
+      const selected = player.selectedIssueId === cap.id
+      if (pps < ISSUE_LABEL_MIN_PX && !selected) continue
       const rx = xOf(cap.start, left)
       const rx2 = xOf(cap.end, left)
       if (rx2 < left || rx > w) continue
-      const selected = player.selectedIssueId === cap.id
       paint.fillStyle = hexAlpha(cap.color, cap.fixed ? 0.12 : 0.28)
       paint.fillRect(rx, h - 18, Math.max(16, rx2 - rx), 16)
       paint.strokeStyle = selected ? '#302956' : cap.color
@@ -814,6 +891,66 @@ function drawBottomLyricsAndPlayhead(
       paint.textAlign = 'center'
       paint.textBaseline = 'middle'
       paint.fillText(cap.fixed ? `✓ ${cap.tag}` : cap.tag, (rx + rx2) / 2, captionY)
+    }
+
+    // 悬停或拖动单字起止线时绘制醒目抓手与贯穿谱面的垂直对齐线
+    const activeEdge =
+      gesture && gesture.mode === 'word-edge'
+        ? (() => {
+            const cur = cachedTimedWords.value[gesture.flatIdx]
+            return {
+              time: gesture.currentTime,
+              text: gesture.wordText,
+              start: cur?.start ?? gesture.currentTime,
+              end: cur?.end ?? gesture.currentTime,
+              dragging: true,
+            }
+          })()
+        : hoverWordEdge.value
+          ? {
+              time: hoverWordEdge.value.time,
+              text: hoverWordEdge.value.text,
+              start: hoverWordEdge.value.start,
+              end: hoverWordEdge.value.end,
+              dragging: false,
+            }
+          : null
+
+    if (activeEdge && activeEdge.time >= t0 && activeEdge.time <= t1) {
+      const gx = xOf(activeEdge.time, left)
+      if (gx >= left && gx <= w) {
+        if (activeEdge.dragging) {
+          paint.save()
+          paint.strokeStyle = '#5144cc'
+          paint.lineWidth = 1.5
+          paint.setLineDash([4, 3])
+          paint.beginPath()
+          paint.moveTo(gx, 0)
+          paint.lineTo(gx, h - lyricH)
+          paint.stroke()
+          paint.setLineDash([])
+          const dur = Math.max(0, activeEdge.end - activeEdge.start)
+          const badge = `「${activeEdge.text}」 ${activeEdge.start.toFixed(2)}–${activeEdge.end.toFixed(2)}s (${dur.toFixed(2)}s)`
+          paint.font = '11px "PingFang SC","Noto Sans CJK SC",sans-serif'
+          const tw = paint.measureText(badge).width
+          const bx = Math.max(left + 4, Math.min(w - tw - 16, gx - (tw + 12) / 2))
+          const by = 8
+          paint.fillStyle = 'rgba(81, 68, 204, 0.92)'
+          paint.beginPath()
+          if (typeof paint.roundRect === 'function') paint.roundRect(bx, by, tw + 12, 22, 6)
+          else paint.rect(bx, by, tw + 12, 22)
+          paint.fill()
+          paint.fillStyle = '#ffffff'
+          paint.textAlign = 'left'
+          paint.textBaseline = 'middle'
+          paint.fillText(badge, bx + 6, by + 11)
+          paint.restore()
+        }
+        paint.save()
+        paint.fillStyle = '#5144cc'
+        paint.fillRect(gx - 1.5, lyricY - 2, 3, lyricBlockH + 4)
+        paint.restore()
+      }
     }
   }
   paint.textBaseline = 'alphabetic'
@@ -1461,8 +1598,14 @@ function paintVocalScene(
     }
   }
 
+  const pps = player.pxPerSec
+  const showIssueLabels = pps >= ISSUE_LABEL_MIN_PX
+  const showIssueBodies = pps >= ISSUE_DRAW_MIN_PX
+
   for (const iss of song.issues) {
     if (!issueVisible(iss)) continue
+    const selected = player.selectedIssueId === iss.id
+    if (!showIssueBodies && !selected) continue
     const { start: tStart, end: tEnd } = issueTimes(iss)
     if (tEnd < t0 || tStart > t1) continue
     const layer = issueLayer(iss)
@@ -1471,7 +1614,7 @@ function paintVocalScene(
     const x = xOf(tStart, left)
     const x2 = xOf(tEnd, left)
     const boxW = Math.max(8, x2 - x)
-    const selected = player.selectedIssueId === iss.id
+    const drawTextAndArrow = showIssueLabels || selected
     const color = issueColor(iss)
     const techDash =
       iss.type === '颤音不平稳'
@@ -1520,10 +1663,10 @@ function paintVocalScene(
           paint.lineWidth = 2
           paint.stroke()
         }
-        if (Number.isFinite(destMidi)) {
+        if (drawTextAndArrow && Number.isFinite(destMidi)) {
           drawVArrow(midX + 10, midY, yMidi(destMidi), iss.fixed ? '#23785f' : color, `${iss.value >= 0 ? '+' : ''}${Math.round(iss.value)}¢`)
         }
-      } else {
+      } else if (drawTextAndArrow) {
         paint.fillStyle = iss.fixed ? '#23785f' : color
         paint.font = '11px sans-serif'
         paint.textAlign = 'left'
@@ -1559,14 +1702,16 @@ function paintVocalScene(
       paint.moveTo(xFrom, y - 11)
       paint.lineTo(markTo, y - 11)
       paint.stroke()
-      paint.fillStyle = color
-      paint.font = '11px sans-serif'
-      paint.textAlign = 'center'
-      paint.fillText(
-        `${iss.fixed ? '✓ ' : ''}${iss.value >= 0 ? '+' : ''}${Math.round(iss.value)}ms`,
-        (xFrom + markTo) / 2,
-        y - 26,
-      )
+      if (drawTextAndArrow) {
+        paint.fillStyle = color
+        paint.font = '11px sans-serif'
+        paint.textAlign = 'center'
+        paint.fillText(
+          `${iss.fixed ? '✓ ' : ''}${iss.value >= 0 ? '+' : ''}${Math.round(iss.value)}ms`,
+          (xFrom + markTo) / 2,
+          y - 26,
+        )
+      }
       continue
     }
 
@@ -1582,22 +1727,24 @@ function paintVocalScene(
     paint.setLineDash([4, 3])
     paint.strokeRect(x, y, boxW, bh)
     paint.setLineDash([])
-    paint.font = '11px sans-serif'
-    paint.textAlign = 'left'
-    const caption = iss.fixed ? iss.type + ' ✓' : iss.type
-    const labelY = Math.max(melTop + 14, y + 14)
-    paint.save()
-    paint.lineWidth = 2
-    paint.strokeStyle = '#0d0f14'
-    paint.strokeText(caption, x + 4, labelY)
-    paint.fillStyle = '#f1edf7'
-    paint.fillText(caption, x + 4, labelY)
-    paint.restore()
+    if (drawTextAndArrow) {
+      paint.font = '11px sans-serif'
+      paint.textAlign = 'left'
+      const caption = iss.fixed ? iss.type + ' ✓' : iss.type
+      const labelY = Math.max(melTop + 14, y + 14)
+      paint.save()
+      paint.lineWidth = 2
+      paint.strokeStyle = '#0d0f14'
+      paint.strokeText(caption, x + 4, labelY)
+      paint.fillStyle = '#f1edf7'
+      paint.fillText(caption, x + 4, labelY)
+      paint.restore()
+    }
   }
 
   cachedComparing = comparing
   cachedStretchSents = stretchSents
-  if (comparing && songData.sentencesFixed?.length) {
+  if (pps >= WORD_DETAIL_MIN_PX && comparing && songData.sentencesFixed?.length) {
     const bandTop = h - lyricH - 20
     const bandBot = h - lyricH
     let labeled = false
@@ -1670,16 +1817,20 @@ function isInLyricLane(clientY: number, canvasRect: DOMRect) {
 const cachedTimedWords = computed<TimedWordRef[]>(() => {
   const sents = song.sentencesForVariant(player.variant)
   const out: TimedWordRef[] = []
-  for (const s of sents) {
+  for (let sp = 0; sp < sents.length; sp++) {
+    const s = sents[sp]!
     const sStart = s.start
     const sEnd = s.end
-    for (const w of s.words) {
+    for (let wi = 0; wi < s.words.length; wi++) {
+      const w = s.words[wi]!
       if (w.end > w.start) {
         out.push({
           start: w.start,
           end: w.end,
           text: w.text,
           sentenceIndex: s.index,
+          sentencePos: sp,
+          wordIndex: wi,
           sentenceStart: sStart,
           sentenceEnd: sEnd,
         })
@@ -1688,6 +1839,38 @@ const cachedTimedWords = computed<TimedWordRef[]>(() => {
   }
   return out
 })
+
+function hitWordEdge(
+  clientX: number,
+  clientY: number,
+  canvasRect: DOMRect,
+): { flatIdx: number; edge: 'start' | 'end'; word: TimedWordRef } | null {
+  if (isInstrumentalStem.value || player.pointerMode === 'pan' || player.pxPerSec < WORD_DETAIL_MIN_PX) return null
+  const localY = clientY - canvasRect.top
+  const laneTop = canvasRect.height - LYRIC_LANE_H
+  if (localY < laneTop + 2 || localY > laneTop + 34) return null
+  const localX = clientX - canvasRect.left
+  if (localX < AXIS_GUTTER - WORD_EDGE_HIT_PX) return null
+
+  const words = cachedTimedWords.value
+  let best: { flatIdx: number; edge: 'start' | 'end'; word: TimedWordRef; dist: number } | null = null
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!
+    if (w.end < player.viewStart - 0.5 || w.start > player.viewEnd + 0.5) continue
+    const x1 = xOf(w.start, AXIS_GUTTER)
+    const x2 = xOf(w.end, AXIS_GUTTER)
+    const hitPx = Math.min(WORD_EDGE_HIT_PX, Math.max(2.5, (x2 - x1) * 0.25))
+    const d1 = Math.abs(localX - x1)
+    const d2 = Math.abs(localX - x2)
+    if (d1 <= hitPx && (!best || d1 < best.dist)) {
+      best = { flatIdx: i, edge: 'start', word: w, dist: d1 }
+    }
+    if (d2 <= hitPx && (!best || d2 < best.dist)) {
+      best = { flatIdx: i, edge: 'end', word: w, dist: d2 }
+    }
+  }
+  return best ? { flatIdx: best.flatIdx, edge: best.edge, word: best.word } : null
+}
 
 function wordAtTime(t: number, preferNearest = false): TimedWordRef | null {
   const words = cachedTimedWords.value
@@ -1729,9 +1912,69 @@ function stopEdgePan() {
   edgePanRaf = 0
 }
 
+function buildWordEdgePatches(g: WordEdgeGesture, nextTime: number): WordTimingPatch[] {
+  const words = cachedTimedWords.value
+  const target = words[g.flatIdx]
+  if (!target) return []
+  const t = Number(Math.max(g.minTime, Math.min(g.maxTime, nextTime)).toFixed(3))
+  const patches: WordTimingPatch[] = []
+  if (g.edge === 'start') {
+    patches.push({
+      sentence_index: target.sentenceIndex,
+      word_index: target.wordIndex,
+      start: t,
+      end: target.end,
+    })
+    if (g.coupledFlatIdx != null) {
+      const prev = words[g.coupledFlatIdx]
+      if (prev) {
+        patches.push({
+          sentence_index: prev.sentenceIndex,
+          word_index: prev.wordIndex,
+          start: prev.start,
+          end: t,
+        })
+      }
+    }
+  } else {
+    patches.push({
+      sentence_index: target.sentenceIndex,
+      word_index: target.wordIndex,
+      start: target.start,
+      end: t,
+    })
+    if (g.coupledFlatIdx != null) {
+      const nxt = words[g.coupledFlatIdx]
+      if (nxt) {
+        patches.push({
+          sentence_index: nxt.sentenceIndex,
+          word_index: nxt.wordIndex,
+          start: t,
+          end: nxt.end,
+        })
+      }
+    }
+  }
+  return patches
+}
+
 function applySelectionForPointer(clientX: number, clientY: number, rect: DOMRect) {
   if (!gesture || gesture.mode === 'pan') return
   const t = timeAtClientX(clientX, rect)
+  if (gesture.mode === 'word-edge') {
+    const clamped = Number(Math.max(gesture.minTime, Math.min(gesture.maxTime, t)).toFixed(3))
+    const patches = buildWordEdgePatches(gesture, clamped)
+    if (!patches.length) return
+    gesture.currentTime = clamped
+    gesture.lastPatches = patches
+    song.applyWordTimingPatches(gesture.variant, patches)
+    if (gesture.syncSelection) {
+      const p0 = patches[0]!
+      player.selectTimeRange(p0.start, p0.end)
+    }
+    scheduleDraw()
+    return
+  }
   if (gesture.mode === 'range') {
     player.selectedIssueId = null
     player.selectTimeRange(gesture.startTime, t)
@@ -1816,7 +2059,90 @@ function onDown(e: PointerEvent) {
   lastClientX = e.clientX
   lastClientY = e.clientY
 
-  // 1) 已有选区时，拖左右边缘直接微调选区
+  // 1) 下方歌词带单字起止线：优先命中最靠近鼠标的单字边界（拖动直接调整该字起止）
+  if (!pan && inLyric) {
+    const wordEdge = hitWordEdge(e.clientX, e.clientY, rect)
+    if (wordEdge) {
+      const words = cachedTimedWords.value
+      const { flatIdx, edge, word } = wordEdge
+      const prev = flatIdx > 0 ? words[flatIdx - 1]! : null
+      const nxt = flatIdx + 1 < words.length ? words[flatIdx + 1]! : null
+      const songDur = song.song?.duration ?? Math.max(word.end + 10, 60)
+
+      let coupledFlatIdx: number | null = null
+      let minTime = 0
+      let maxTime = songDur
+      const origSnapshot: WordTimingPatch[] = [
+        {
+          sentence_index: word.sentenceIndex,
+          word_index: word.wordIndex,
+          start: word.start,
+          end: word.end,
+        },
+      ]
+
+      if (edge === 'start') {
+        if (prev && word.start - prev.end <= COUPLE_GAP_S) {
+          coupledFlatIdx = flatIdx - 1
+          minTime = prev.start + MIN_WORD_DUR
+          origSnapshot.push({
+            sentence_index: prev.sentenceIndex,
+            word_index: prev.wordIndex,
+            start: prev.start,
+            end: prev.end,
+          })
+        } else {
+          minTime = prev ? prev.end : 0
+        }
+        maxTime = word.end - MIN_WORD_DUR
+      } else {
+        minTime = word.start + MIN_WORD_DUR
+        if (nxt && nxt.start - word.end <= COUPLE_GAP_S) {
+          coupledFlatIdx = flatIdx + 1
+          maxTime = nxt.end - MIN_WORD_DUR
+          origSnapshot.push({
+            sentence_index: nxt.sentenceIndex,
+            word_index: nxt.wordIndex,
+            start: nxt.start,
+            end: nxt.end,
+          })
+        } else {
+          maxTime = nxt ? nxt.start : songDur
+        }
+      }
+
+      if (maxTime >= minTime) {
+        const curSel = player.timelineSelection
+        const syncSelection = Boolean(
+          curSel &&
+            Math.abs(curSel.start - word.start) < 0.025 &&
+            Math.abs(curSel.end - word.end) < 0.025,
+        )
+        const variant = player.variant === 'fixed' && song.song?.sentencesFixed?.length ? 'fixed' : 'orig'
+        el.setPointerCapture(e.pointerId)
+        gesture = {
+          mode: 'word-edge',
+          pointerId: e.pointerId,
+          variant,
+          flatIdx,
+          edge,
+          coupledFlatIdx,
+          minTime,
+          maxTime,
+          origSnapshot,
+          lastPatches: [],
+          currentTime: edge === 'start' ? word.start : word.end,
+          wordText: word.text,
+          syncSelection,
+        }
+        hoverWordEdge.value = null
+        scheduleDraw()
+        return
+      }
+    }
+  }
+
+  // 2) 已有选区时，拖左右边缘直接微调选区
   if (!pan) {
     const edge = hitSelectionEdge(e.clientX, rect)
     if (edge && player.timelineSelection) {
@@ -1831,8 +2157,8 @@ function onDown(e: PointerEvent) {
     }
   }
 
-  // 2) 下方歌词带：划字选区（自动吸附字边界）+ Shift 连选 + 双击选整句
-  if (!pan && inLyric) {
+  // 3) 下方歌词带：划字选区（自动吸附字边界）+ Shift 连选 + 双击选整句（仅详情级缩放时启用）
+  if (!pan && inLyric && player.pxPerSec >= WORD_DETAIL_MIN_PX) {
     const t = timeAtClientX(e.clientX, rect)
     const hitWord = wordAtTime(t, false)
     if (hitWord) {
@@ -1880,11 +2206,37 @@ function onMove(e: PointerEvent) {
   if (!gesture) {
     if (player.pointerMode === 'pan') {
       hoverCursor.value = null
+      if (hoverWordEdge.value) {
+        hoverWordEdge.value = null
+        scheduleDraw()
+      }
       return
+    }
+    const wordEdge = hitWordEdge(e.clientX, e.clientY, rect)
+    if (wordEdge) {
+      hoverCursor.value = 'ew-resize'
+      const nextHover: HoverWordEdge = {
+        flatIdx: wordEdge.flatIdx,
+        edge: wordEdge.edge,
+        time: wordEdge.edge === 'start' ? wordEdge.word.start : wordEdge.word.end,
+        text: wordEdge.word.text,
+        start: wordEdge.word.start,
+        end: wordEdge.word.end,
+      }
+      const prev = hoverWordEdge.value
+      if (!prev || prev.flatIdx !== nextHover.flatIdx || prev.edge !== nextHover.edge) {
+        hoverWordEdge.value = nextHover
+        scheduleDraw()
+      }
+      return
+    }
+    if (hoverWordEdge.value) {
+      hoverWordEdge.value = null
+      scheduleDraw()
     }
     if (hitSelectionEdge(e.clientX, rect)) {
       hoverCursor.value = 'ew-resize'
-    } else if (isInLyricLane(e.clientY, rect)) {
+    } else if (isInLyricLane(e.clientY, rect) && player.pxPerSec >= WORD_DETAIL_MIN_PX) {
       hoverCursor.value = 'lyric'
     } else {
       hoverCursor.value = null
@@ -1916,6 +2268,26 @@ function onUp(e: PointerEvent) {
   if (completed.mode !== 'pan') onMove(e)
   gesture = null
   if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId)
+
+  if (completed.mode === 'word-edge') {
+    const patches = completed.lastPatches
+    const changed = patches.some((p, i) => {
+      const orig = completed.origSnapshot[i]
+      return orig && (Math.abs(p.start - orig.start) >= 0.001 || Math.abs(p.end - orig.end) >= 0.001)
+    })
+    scheduleDraw()
+    if (changed && patches.length) {
+      void song.saveWordTimings(completed.variant, patches).catch((err) => {
+        song.applyWordTimingPatches(completed.variant, completed.origSnapshot)
+        if (completed.syncSelection && completed.origSnapshot[0]) {
+          player.selectTimeRange(completed.origSnapshot[0].start, completed.origSnapshot[0].end)
+        }
+        song.reportError(err, 'network')
+        scheduleDraw()
+      })
+    }
+    return
+  }
 
   if (completed.mode === 'lyric-range') {
     lastLyricAnchor = completed.anchorWord
@@ -1950,7 +2322,13 @@ function onUp(e: PointerEvent) {
 function onCancel(e: PointerEvent) {
   if (!gesture || gesture.pointerId !== e.pointerId) return
   stopEdgePan()
-  if (gesture.mode !== 'pan') {
+  if (gesture.mode === 'word-edge') {
+    song.applyWordTimingPatches(gesture.variant, gesture.origSnapshot)
+    if (gesture.syncSelection && gesture.origSnapshot[0]) {
+      player.selectTimeRange(gesture.origSnapshot[0].start, gesture.origSnapshot[0].end)
+    }
+    scheduleDraw()
+  } else if (gesture.mode !== 'pan') {
     const moved = gesture.mode === 'range' || gesture.mode === 'lyric-range' ? gesture.moved : true
     if (moved) {
       const previous = gesture.previous
@@ -1963,8 +2341,21 @@ function onCancel(e: PointerEvent) {
 
 function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape' && (gesture || player.timelineSelection)) {
-    const pointerId = gesture?.pointerId
+    const active = gesture
+    const pointerId = active?.pointerId
     gesture = null
+    if (active?.mode === 'word-edge') {
+      song.applyWordTimingPatches(active.variant, active.origSnapshot)
+      if (active.syncSelection && active.origSnapshot[0]) {
+        player.selectTimeRange(active.origSnapshot[0].start, active.origSnapshot[0].end)
+      }
+      scheduleDraw()
+      if (pointerId != null && canvas.value?.hasPointerCapture(pointerId)) {
+        canvas.value.releasePointerCapture(pointerId)
+      }
+      e.preventDefault()
+      return
+    }
     if (pointerId != null && canvas.value?.hasPointerCapture(pointerId)) {
       canvas.value.releasePointerCapture(pointerId)
     }
@@ -2057,6 +2448,7 @@ watch(
     song.song?.melFixed,
     song.song?.f0Fixed,
     song.song?.notes,
+    song.song?.sentences,
     song.song?.sentencesFixed,
     song.displaySentences,
   ],
@@ -2074,18 +2466,7 @@ watch(
 
 <template>
   <div class="track-editor" :style="{ '--timeline-gutter': AXIS_GUTTER + 'px' }">
-    <div class="timeline" aria-label="歌曲段落和时间尺">
-      <div class="timeline-label">段落</div>
-      <div class="section-lane">
-        <span v-if="!song.song?.sections?.length" class="section-empty">暂无段落标注</span>
-        <span
-          v-for="section in visibleSections"
-          :key="section.start + ':' + section.end + ':' + section.label"
-          class="section-band"
-          :style="{ left: section.x + 'px', width: section.width + 'px' }"
-          :title="section.label + ' · ' + clockLabel(section.start) + '–' + clockLabel(section.end)"
-        >{{ section.label }}</span>
-      </div>
+    <div class="timeline" aria-label="时间尺">
       <div class="timeline-label">时间</div>
       <div class="time-ruler" aria-label="随谱面缩放的时间刻度">
         <span v-for="tick in timelineTicks" :key="tick.time" class="ruler-tick" :style="{ left: tick.x + 'px' }">{{ tick.label }}</span>
@@ -2131,7 +2512,7 @@ watch(
         @wheel.prevent="onWheel"
         @pointerdown="onDown"
         @pointermove="onMove"
-        @pointerleave="hoverCursor = null"
+        @pointerleave="() => { hoverCursor = null; if (hoverWordEdge) { hoverWordEdge = null; scheduleDraw() } }"
         @pointerup="onUp"
         @pointercancel="onCancel"
         @lostpointercapture="onCancel"
@@ -2143,12 +2524,9 @@ watch(
 
 <style scoped>
 .track-editor { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
-.timeline { display: grid; grid-template-columns: var(--timeline-gutter) minmax(0, 1fr); grid-template-rows: 23px 23px; flex: none; border-bottom: 1px solid var(--line); background: #f5f2ff; color: var(--text-dim); }
-.timeline-label { display: grid; place-items: center; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 10px; }
-.section-lane, .time-ruler { position: relative; overflow: hidden; min-width: 0; }
-.section-lane { border-bottom: 1px solid var(--line); }
-.section-empty { display: block; padding: 3px 8px; color: var(--text-dim); font-size: 11px; }
-.section-band { position: absolute; inset-block: 1px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-top: 2px solid #7359d8; border-right: 1px solid #c7bce9; background: #ebe4fd; color: #3e3089; text-indent: 6px; font-size: 11px; }
+.timeline { display: grid; grid-template-columns: var(--timeline-gutter) minmax(0, 1fr); grid-template-rows: 23px; flex: none; border-bottom: 1px solid var(--line); background: #f5f2ff; color: var(--text-dim); }
+.timeline-label { display: grid; place-items: center; border-right: 1px solid var(--line); font-size: 10px; }
+.time-ruler { position: relative; overflow: hidden; min-width: 0; }
 .ruler-tick { position: absolute; top: 8px; height: 14px; border-left: 1px solid #9e96bc; padding-left: 4px; font: 10px/14px monospace; white-space: nowrap; }
 .ruler-playhead { position: absolute; inset-block: 0; border-left: 1px solid #a46419; pointer-events: none; }
 .timeline-guides { position: absolute; inset: 0 0 0 var(--timeline-gutter); z-index: 1; pointer-events: none; overflow: hidden; }

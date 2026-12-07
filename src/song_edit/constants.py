@@ -19,3 +19,8 @@ VAE_FRAME_RATE = 44100 / 2048
 # 取 15.0 留一点余量。超过不属于「已验证范围」，需要拆段生成。
 MIN_INTERVAL_S = 2.0
 MAX_INTERVAL_S = 15.0
+
+# SoulX-Singer 改旋律单段上限（秒）。
+# 上游 preprocess/pipeline.py 默认 max_merge_duration=60000ms，支持长乐段单次合成；
+# NSF-HiFiGAN 走滑窗分块合成，不受此上限约束（支持整首歌）。
+MAX_MELODY_SOULX_S = 60.0

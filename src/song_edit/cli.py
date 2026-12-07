@@ -253,17 +253,33 @@ def _build_melody_plan(args: argparse.Namespace) -> MelodyPlan:
 
 
 def cmd_melody(args: argparse.Namespace) -> int:
+    from . import beautify
     from .backends import soulx_svs
 
-    problems = soulx_svs.check_ready()
-    if problems:
-        print("SVS 环境未就绪：", file=sys.stderr)
-        for p in problems:
-            print(f"  ✖ {p}", file=sys.stderr)
-        return 1
-
+    backend = getattr(args, "backend", "hifigan") or "hifigan"
     try:
         plan = _build_melody_plan(args)
+    except MelodyError as exc:
+        print(f"✖ {exc}", file=sys.stderr)
+        return 1
+
+    need_soulx = backend == "soulx" or (bool(getattr(args, "dry_run", False)) and plan.kind == "identity")
+    if need_soulx:
+        problems = soulx_svs.check_ready()
+        if problems:
+            print("SVS 环境未就绪：", file=sys.stderr)
+            for p in problems:
+                print(f"  ✖ {p}", file=sys.stderr)
+            return 1
+    else:
+        problems = beautify.check_ready()
+        if problems:
+            print("HiFiGAN（envs/stars）环境未就绪：", file=sys.stderr)
+            for p in problems:
+                print(f"  ✖ {p}", file=sys.stderr)
+            return 1
+
+    try:
         result = edit_melody(
             args.vocals, args.start, args.end, plan,
             out_path=args.out, workdir=args.workdir, gpu=args.gpu,
@@ -271,6 +287,7 @@ def cmd_melody(args: argparse.Namespace) -> int:
             fp16=not args.no_fp16, max_stretch=args.max_stretch,
             max_jump=args.max_jump,
             dry_run=args.dry_run, force_reprocess=args.force_reprocess,
+            backend=backend,
         )
     except (EditError, MelodyError, IntervalError) as exc:
         print(f"✖ {exc}", file=sys.stderr)
@@ -282,7 +299,8 @@ def cmd_melody(args: argparse.Namespace) -> int:
 
     m = result.manifest
     st = m["stats"]
-    print(f"旋律操作：{m['plan']}")
+    engine_name = (m.get("model") or {}).get("name") or m.get("backend") or "NSF-HiFiGAN"
+    print(f"旋律操作：{m['plan']}  [引擎：{engine_name}]")
     if "n_slots" in m:
         print(f"音节 {m['n_syllables']} 个 | 音符槽 {m['n_slots']} 个"
               f"（{m['melisma_syllables']} 个音节带转音）")
@@ -555,10 +573,11 @@ def build_parser() -> argparse.ArgumentParser:
     # ---- melody ----
     p = sub.add_parser(
         "melody",
-        help="改旋律（保歌词，SoulX-SVS）",
+        help="改旋律（保歌词，默认 NSF-HiFiGAN，可选 --backend soulx）",
         description=(
             "把一段人声里指定区间的旋律换掉，歌词与节奏不动。\n"
-            "旋律以「音符槽」为单位修改，可用 --dry-run 查看每段的槽位数。"
+            "默认 NSF-HiFiGAN（快速、44.1kHz 保原唱、不限时长），"
+            "可选 --backend soulx 重唱（支持 2–60s）。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -594,7 +613,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt-wav", metavar="WAV",
                    help="音色参考。默认自动从同一人声里挑一段不与区间重叠的（约 20s 外）")
     p.add_argument("--control", choices=["score", "melody"], default="score",
-                   help="score 按 MIDI 音符控制（默认），melody 按 F0 轮廓控制")
+                   help="SoulX 控制模式：score 按 MIDI 音符（默认），melody 按 F0 轮廓")
+    p.add_argument("--backend", choices=["hifigan", "soulx"], default="hifigan",
+                   help="合成引擎：hifigan（默认 NSF-HiFiGAN，快速且不限时长）/ soulx（可选重唱，2–60s）")
     p.add_argument("--gpu", type=int, metavar="N", help="绑定物理 GPU 编号")
     p.add_argument("--out", metavar="PATH", help="输出路径（默认写到工作区）")
     p.add_argument("--workdir", metavar="DIR", help="中间产物目录")

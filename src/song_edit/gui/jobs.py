@@ -99,6 +99,8 @@ def build_argv(kind: str, p: dict[str, Any]) -> list[str]:
         argv.append("--json")
         if p.get("max_jump") is not None:
             argv += ["--max-jump", str(int(p["max_jump"]))]
+        if p.get("backend"):
+            argv += ["--backend", str(p["backend"])]
         if p.get("no_fp16"):
             argv += ["--no-fp16"]
         # 界面上「分析这段」用的就是 dry-run：只抽出谱面算新音高，不合成。

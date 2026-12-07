@@ -382,6 +382,51 @@ export async function startStretch(
   return data.job_id
 }
 
+export type MelodyMode = 'transpose' | 'invert' | 'retrograde' | 'notes'
+export type MelodyBackend = 'hifigan' | 'soulx'
+
+export interface MelodyRequest {
+  start: number
+  end: number
+  mode: MelodyMode
+  transpose?: number
+  notes?: number[]
+  backend?: MelodyBackend
+}
+
+export async function startMelody(
+  songId: string,
+  body: MelodyRequest,
+  signal?: AbortSignal,
+): Promise<string> {
+  const data = await request<{ job_id: string }>(songUrl(songId, '/melody'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(body),
+    signal,
+  })
+  return data.job_id
+}
+
+export interface WordTimingPatch {
+  sentence_index: number
+  word_index: number
+  start: number
+  end: number
+}
+
+export async function patchWordTimings(
+  songId: string,
+  variant: 'orig' | 'fixed',
+  updates: WordTimingPatch[],
+): Promise<Sentence[]> {
+  return request<Sentence[]>(songUrl(songId, '/segments'), {
+    method: 'PATCH',
+    headers: jsonHeaders,
+    body: JSON.stringify({ variant, updates }),
+  })
+}
+
 export function getJob(jobId: string, signal?: AbortSignal) {
   return request<Job>(`/api/jobs/${jobId}`, { signal })
 }

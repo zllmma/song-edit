@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -362,6 +362,8 @@ def _default_edit_melody(
         plan = melody_mod.MelodyPlan.notes([int(x) for x in melody_cfg["notes"]])
     else:
         raise ValueError(f"不支持的旋律模式：{mode}")
+    backend = str(melody_cfg.get("backend") or "hifigan").strip().lower()
+    f0_path = melody_cfg.get("_f0_path")
     res = pipeline.edit_melody(
         vocals_path=vocals_wav,
         start=start,
@@ -370,7 +372,22 @@ def _default_edit_melody(
         out_path=out_wav,
         workdir=out_dir / "work",
         gpu=gpu,
+        backend=backend,
+        f0_path=Path(f0_path) if f0_path else None,
     )
+    manifest = getattr(res, "manifest", None) or {}
+    meta = {
+        "backend": str(manifest.get("backend") or backend),
+        "model_name": str((manifest.get("model") or {}).get("name") or ""),
+        "f0_fixed": (manifest.get("artifacts") or {}).get("f0_fixed"),
+        "warnings": list(getattr(res, "warnings", None) or []),
+    }
+    try:
+        (out_dir / "melody_meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError:
+        pass
     return Path(res.output_path or out_wav)
 
 
@@ -1029,6 +1046,33 @@ class StudioManager:
         job["_task"] = asyncio.create_task(self._run_locked(job, self._do_stretch))
         return job["id"]
 
+    def start_melody(
+        self,
+        song_id: str,
+        *,
+        start: float,
+        end: float,
+        mode: str,
+        transpose: Optional[int] = None,
+        notes: Optional[Sequence[int]] = None,
+        backend: str = "hifigan",
+    ) -> str:
+        mel_cfg: Dict[str, Any] = {
+            "mode": str(mode).strip().lower(),
+            "transpose": int(transpose) if transpose is not None else None,
+            "notes": [int(x) for x in notes] if notes is not None else None,
+            "backend": str(backend or "hifigan").strip().lower(),
+        }
+        return self.start_agent_action(
+            song_id,
+            {
+                "action": "melody",
+                "interval": [float(start), float(end)],
+                "melody": mel_cfg,
+                "execute": True,
+            },
+        )
+
     def start_agent_action(self, song_id: str, plan: Dict[str, Any]) -> str:
         action = str(plan.get("action") or "edit")
         job = self._new_job(action, song_id, stage="fix")
@@ -1669,36 +1713,64 @@ class StudioManager:
                     sentences_fixed = _rewrite_sentences_for_lyric_edit(base_sents, start, end, gen_lines)
                     extra_meta = {"interval": [start, end], "ref": ref_lines, "gen": gen_lines}
                 else:
-                    mel_cfg = plan["melody"]
+                    mel_cfg = dict(plan["melody"] or {})
                     mode = str(mel_cfg["mode"])
+                    req_backend = str(mel_cfg.get("backend") or "hifigan").strip().lower()
+                    f0_cand = work_dir / "f0_fixed.npy"
+                    if not f0_cand.is_file():
+                        f0_cand = work_dir / "f0_orig.npy"
+                    mel_call_cfg = dict(mel_cfg)
+                    if f0_cand.is_file():
+                        mel_call_cfg["_f0_path"] = str(f0_cand)
                     job["message"] = f"改旋律合成（{mode} · {start:.2f}–{end:.2f}s）…"
                     edited_vocals = self.ops.edit_melody(
-                        active_vocals, start, end, mel_cfg, tmp_dir, self.default_gpu
+                        active_vocals, start, end, mel_call_cfg, tmp_dir, self.default_gpu
                     )
+                    mel_meta: Dict[str, Any] = {}
+                    meta_file = tmp_dir / "melody_meta.json"
+                    if meta_file.is_file():
+                        try:
+                            mel_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                        except Exception:
+                            mel_meta = {}
+                    used_backend = str(mel_meta.get("backend") or req_backend)
+                    engine_tag = "HiFiGAN" if used_backend == "hifigan" else ("SoulX" if used_backend == "soulx" else "")
+                    tag_suffix = f" · {engine_tag}" if engine_tag else ""
                     if mode == "transpose":
-                        summary = f"改旋律：移调 {int(mel_cfg['transpose']):+d} 半音"
+                        summary = f"改旋律：移调 {int(mel_cfg['transpose']):+d} 半音{tag_suffix}"
                     elif mode == "invert":
-                        summary = "改旋律：轮廓反转"
+                        summary = f"改旋律：轮廓反转{tag_suffix}"
                     elif mode == "retrograde":
-                        summary = "改旋律：音高倒序"
+                        summary = f"改旋律：音高倒序{tag_suffix}"
                     else:
-                        summary = f"改旋律：指定 {len(mel_cfg.get('notes') or [])} 个音符"
+                        summary = f"改旋律：指定 {len(mel_cfg.get('notes') or [])} 个音符{tag_suffix}"
                     sentences_fixed = song.get("sentencesFixed")
-                    extra_meta = {"interval": [start, end], "melody": mel_cfg}
+                    extra_meta = {
+                        "interval": [start, end],
+                        "melody": mel_cfg,
+                        "backend": used_backend,
+                    }
 
-                # 重提修改后人声的 F0（失败时保留原 F0，避免阻断发布）
+                # 若 HiFiGAN 已经产出了精确的 f0_fixed.npy 直接复用，省去整曲 RMVPE 重提
                 job["progress"] = 72
                 job["message"] = "更新修改后 F0 与频谱…"
                 f0_fixed_path = work_dir / "f0_fixed.npy"
-                try:
-                    f0_tmp_dir = tmp_dir / "f0_re"
-                    f0_res = self.ops.extract_f0_notes(edited_vocals, f0_tmp_dir, self.default_gpu)
-                    if f0_res.get("f0"):
-                        np.save(f0_fixed_path, np.asarray(f0_res["f0"], dtype=np.float32))
-                except Exception as exc:
-                    print(f"[studio] f0 refresh fallback: {exc}", flush=True)
-                    if not f0_fixed_path.is_file() and (work_dir / "f0_orig.npy").is_file():
-                        shutil.copy2(work_dir / "f0_orig.npy", f0_fixed_path)
+                reused_f0 = False
+                if action == "melody":
+                    cand_f0 = mel_meta.get("f0_fixed")
+                    if cand_f0 and Path(cand_f0).is_file():
+                        shutil.copy2(Path(cand_f0), f0_fixed_path)
+                        reused_f0 = True
+                if not reused_f0:
+                    try:
+                        f0_tmp_dir = tmp_dir / "f0_re"
+                        f0_res = self.ops.extract_f0_notes(edited_vocals, f0_tmp_dir, self.default_gpu)
+                        if f0_res.get("f0"):
+                            np.save(f0_fixed_path, np.asarray(f0_res["f0"], dtype=np.float32))
+                    except Exception as exc:
+                        print(f"[studio] f0 refresh fallback: {exc}", flush=True)
+                        if not f0_fixed_path.is_file() and (work_dir / "f0_orig.npy").is_file():
+                            shutil.copy2(work_dir / "f0_orig.npy", f0_fixed_path)
 
                 job["progress"] = 88
                 job["message"] = "混音并保存新版本…"
@@ -1768,3 +1840,89 @@ class StudioManager:
             except Exception:
                 pass
         self._save_song(song)
+
+    def update_word_timings(
+        self,
+        song_id: str,
+        *,
+        variant: str,
+        updates: Sequence[Mapping[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """微调指定版本（orig 或 fixed）的逐字起止时间并持久化到磁盘与当前版本快照。"""
+        song = self.get_song(song_id)
+        if song is None:
+            raise FileNotFoundError("song not found")
+
+        v = str(variant or "orig").strip().lower()
+        if v not in ("orig", "fixed"):
+            raise ValueError(f"不支持的 variant：{variant!r}（仅支持 orig / fixed）")
+
+        use_fixed = v == "fixed" and bool(song.get("sentencesFixed"))
+        raw_sents = song.get("sentencesFixed") if use_fixed else (song.get("sentencesOrig") or song.get("sentences"))
+        if not raw_sents:
+            raise ValueError("歌曲尚未提取歌词时间轴")
+
+        sents: List[Dict[str, Any]] = copy.deepcopy(list(raw_sents))
+        by_idx: Dict[int, int] = {}
+        for pos, s in enumerate(sents):
+            idx_val = s.get("index")
+            if idx_val is not None:
+                by_idx[int(idx_val)] = pos
+
+        duration = float(song.get("duration") or 0.0)
+        touched_positions: set[int] = set()
+
+        for upd in updates:
+            s_idx = int(upd["sentence_index"])
+            w_idx = int(upd["word_index"])
+            pos = by_idx.get(s_idx, s_idx)
+            if not (0 <= pos < len(sents)):
+                raise ValueError(f"句子下标越界：{s_idx}")
+            words = sents[pos].get("words") or []
+            if not (0 <= w_idx < len(words)):
+                raise ValueError(f"字下标越界：sentence={s_idx}, word={w_idx}")
+
+            ns = float(upd["start"])
+            ne = float(upd["end"])
+            if ns < 0:
+                raise ValueError("字起点不能为负")
+            if duration > 0:
+                ns = min(ns, max(0.0, duration - 0.02))
+                ne = min(ne, duration)
+            if ne < ns + 0.02 - 1e-6:
+                raise ValueError(f"字时长至少 0.02s：{ns:.3f}–{ne:.3f}s")
+
+            words[w_idx]["start"] = round(ns, 4)
+            words[w_idx]["end"] = round(ne, 4)
+            touched_positions.add(pos)
+
+        for pos in touched_positions:
+            words = sents[pos].get("words") or []
+            valid = [w for w in words if float(w.get("end", 0.0)) > float(w.get("start", 0.0))]
+            if valid:
+                sents[pos]["start"] = round(min(float(w["start"]) for w in valid), 4)
+                sents[pos]["end"] = round(max(float(w["end"]) for w in valid), 4)
+
+        if use_fixed:
+            song["sentencesFixed"] = sents
+            work = Path(song["work_dir"])
+            try:
+                cur = versions.load_current(work)
+            except (OSError, json.JSONDecodeError):
+                cur = None
+            if cur and cur.get("run_id"):
+                try:
+                    ed_path = versions.artifact_path(work, str(cur["run_id"]), "result/editor.json")
+                    ed = json.loads(ed_path.read_text(encoding="utf-8"))
+                    ed["sentencesFixed"] = sents
+                    tmp = ed_path.with_name(f".{ed_path.name}.{os.getpid()}.tmp")
+                    tmp.write_text(json.dumps(ed, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp, ed_path)
+                except (FileNotFoundError, OSError, json.JSONDecodeError):
+                    pass
+        else:
+            song["sentencesOrig"] = sents
+            song["sentences"] = copy.deepcopy(sents)
+
+        self._save_song(song)
+        return sents

@@ -399,6 +399,7 @@ class SegmentTools:
                             "vocals": self.path,
                             "start": self.start,
                             "end": self.end,
+                            "backend": "soulx",
                             "dry_run": True,
                             "gpu": self.gpu,
                         },

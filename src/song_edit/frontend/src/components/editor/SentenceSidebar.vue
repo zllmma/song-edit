@@ -198,8 +198,13 @@ function statusClass(sourceIndices: number[]) {
 
 function selectSentence(g: DisplaySentence) {
   if (Date.now() < suppressRowClickUntil) return
-  player.clearTimeRange()
+  player.selectedIssueId = null
   player.selectedSentence = g.sourceIndices[0] ?? 0
+  if (g.end > g.start) {
+    player.selectTimeRange(g.start, g.end)
+  } else {
+    player.clearTimeRange()
+  }
   player.jumpTo(g.start, g.end, g.sourceIndices[0])
 }
 
@@ -226,7 +231,7 @@ function isActive(sourceIndices: number[]) {
       class="row"
       :data-lyric-index="s.index"
       :class="{ active: !player.timelineSelection && isActive(s.sourceIndices), 'range-hit': hitRows.has(s.index) }"
-      title="拖选歌词字块 · Shift 连选 · 双击选整句"
+      title="单击行选整句 · 拖选歌词字块 · Shift 连选"
       @click="selectSentence(s)"
       @dblclick.stop="selectSentenceRange(s)"
       @keydown.enter="selectSentence(s)"

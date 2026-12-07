@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import audio, workspace
 from .audio import DEFAULT_CROSSFADE_S, DEFAULT_SR, Clip
+from .constants import MAX_MELODY_SOULX_S, MIN_INTERVAL_S
 from .melody import MelodyPlan
 from .validate import validate_interval
 from .yingmusic import (
@@ -265,6 +266,7 @@ def edit_vocals(
     manifest = {
         "version": 1,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "backend": "soulx",
         "input": {
             "path": str(vocals_path.resolve()),
             "sha256": _sha256(vocals_path),
@@ -322,8 +324,236 @@ def edit_vocals(
 
 
 # ==========================================================================
-# 改旋律（SoulX-SVS）
+# 改旋律（默认 NSF-HiFiGAN，可选 SoulX-SVS 重唱）
 # ==========================================================================
+MELODY_BACKENDS = ("hifigan", "soulx")
+HIFIGAN_MAX_SHIFT_SEMITONES = 4.0
+
+
+def choose_melody_backend(
+    plan: MelodyPlan,
+    *,
+    backend: str = "hifigan",
+    span_s: float | None = None,
+    max_abs_shift: float | None = None,
+    hifigan_ready: bool = True,
+    soulx_ready: bool = True,
+    hifigan_max_shift: float = HIFIGAN_MAX_SHIFT_SEMITONES,
+) -> tuple[str, list[str]]:
+    """校验改旋律引擎（默认 hifigan，可选 soulx；不做自动路由）。
+
+    返回 (resolved_backend, warnings)。
+    """
+    del span_s  # 保留参数签名兼容调用方
+    req = str(backend or "hifigan").strip().lower()
+    if req not in MELODY_BACKENDS:
+        raise EditError(f"不支持的改旋律引擎：{backend!r}（可选：{MELODY_BACKENDS}）")
+
+    warnings_out: list[str] = []
+    shift = max_abs_shift
+    if shift is None and plan.kind == "transpose":
+        shift = abs(float(plan.value))
+
+    if req == "soulx":
+        if not soulx_ready:
+            raise EditError("指定了 SoulX 引擎，但 envs/soulx 环境或权重未就绪。")
+        return "soulx", warnings_out
+
+    if not hifigan_ready:
+        raise EditError("改旋律默认使用 NSF-HiFiGAN，但 envs/stars 环境或权重未就绪。")
+    if shift is not None and shift > hifigan_max_shift:
+        warnings_out.append(
+            f"当前音高改幅达 {shift:.1f} 半音（超过推荐值 ±{hifigan_max_shift:g}），"
+            "NSF-HiFiGAN 可能出现轻度电音感；大幅改调可按需手动切换 SoulX 引擎"
+        )
+    return "hifigan", warnings_out
+
+
+def _score_note_targets(score, token_pitches: dict[int, int], offset_sec: float) -> list[dict]:
+    """把 SoulX 谱面里的音符槽及其目标音高转为时间对齐对象列表，供 HiFiGAN 使用。"""
+    pitches = score.token_pitches
+    raw_durs = str(score.segment.get("duration", "")).split()
+    if len(raw_durs) == len(pitches):
+        durs = [max(0.0, float(x)) for x in raw_durs]
+    else:
+        total_s = max(0.2, len(score.f0) * 0.01) if score.f0 else float(len(pitches)) * 0.25
+        step = total_s / max(1, len(pitches))
+        durs = [step] * len(pitches)
+
+    targets: list[dict] = []
+    cur = float(offset_sec)
+    for tok_i, (orig_p, dur) in enumerate(zip(pitches, durs)):
+        nxt = cur + dur
+        if orig_p > 0 and dur > 1e-4:
+            new_p = int(token_pitches.get(tok_i, orig_p))
+            targets.append({
+                "start": round(cur, 4),
+                "end": round(nxt, 4),
+                "orig": int(orig_p),
+                "new": new_p,
+            })
+        cur = nxt
+    return targets
+
+
+def _run_hifigan_melody(
+    *,
+    vocals_path: Path,
+    base: Clip,
+    start: float,
+    end: float,
+    plan: MelodyPlan,
+    workdir: Path,
+    run_id: str | None,
+    title: str | None,
+    params: dict,
+    out_path: str | Path | None,
+    gpu: int | None,
+    f0_path: Path | None,
+    note_targets: list[Any] | None,
+    dry_run: bool,
+    save_intermediates: bool,
+    t_all: float,
+    timings: dict[str, float],
+    warn: list[str],
+    score_meta: dict[str, Any] | None = None,
+) -> MelodyEditResult:
+    """使用美化项目的 NSF-HiFiGAN 执行快速局部改旋律，保持与 SoulX 相同的返回值结构。"""
+    from . import beautify
+
+    _progress("synthesize", 0.35, "NSF-HiFiGAN 快速改旋律合成中")
+    t0 = time.time()
+    hf_dir = workdir / "hifigan"
+    hf_wav = hf_dir / "melody_mono.wav"
+    try:
+        res = beautify.apply_region_melody(
+            vocals_path,
+            hf_dir,
+            start=start,
+            end=end,
+            mode=plan.kind,
+            transpose=float(plan.value) if plan.kind == "transpose" else 0.0,
+            note_targets=note_targets if note_targets is not None else (
+                list(plan.value) if plan.kind == "notes" else None
+            ),
+            f0_path=f0_path,
+            out_wav=hf_wav,
+            dry_run=dry_run,
+            gpu=gpu,
+        )
+    except beautify.BeautifyError as exc:
+        raise EditError(f"NSF-HiFiGAN 改旋律失败：{exc}") from exc
+    timings["synthesize"] = round(time.time() - t0, 3)
+
+    stats = dict(res.get("stats") or {})
+    max_shift = float(stats.get("max_abs_shift_semitones") or 0.0)
+    if max_shift > HIFIGAN_MAX_SHIFT_SEMITONES:
+        note_msg = (
+            f"实际最大音高改幅 {max_shift:.1f} 半音（超过 ±{HIFIGAN_MAX_SHIFT_SEMITONES:g} 推荐值），"
+            "若听感偏电音可切换 SoulX 重唱引擎"
+        )
+        if note_msg not in warn:
+            warn.append(note_msg)
+
+    if dry_run:
+        manifest = {
+            "version": 1,
+            "dry_run": True,
+            "backend": "hifigan",
+            "input": {"path": str(vocals_path.resolve()), "duration_s": round(base.duration, 4)},
+            "interval": [round(start, 4), round(end, 4)],
+            "plan": plan.describe(),
+            "stats": stats,
+            "warnings": warn,
+            "timings_s": timings,
+        }
+        return MelodyEditResult(output=None, manifest=manifest, workdir=workdir, warnings=warn, dry_run=True)
+
+    _progress("splice", 0.85, "对齐声道与防削波")
+    t0 = time.time()
+    gen_clip = audio.load(Path(res["audio_fixed"]), sr=base.sr)
+    if len(gen_clip) != len(base):
+        gen_clip = audio.pad_or_trim_to(gen_clip, len(base))
+    if gen_clip.channels != base.channels:
+        gen_clip = audio.to_channels(gen_clip, base.channels)
+
+    # 严格保证区间外与原音频逐样本一致（区间内采用 HiFiGAN 已做余弦平滑拼回的波形）
+    s0 = max(0, int(round(start * base.sr)))
+    s1 = min(len(base), int(round(end * base.sr)))
+    merged = base.samples.copy()
+    merged[s0:s1] = gen_clip.samples[s0:s1]
+    edited = Clip(merged, base.sr)
+    timings["splice"] = round(time.time() - t0, 3)
+
+    before = audio.peak_linear(edited)
+    edited = audio.prevent_clipping(edited)
+    if audio.peak_linear(edited) != before:
+        warn.append(f"输出峰值 {20 * math.log10(before):+.2f} dBFS，已整体降增益")
+
+    if out_path is None:
+        out_path = workdir / "edited_vocals.wav"
+    out_path = Path(out_path)
+    _progress("save", 0.96, "写文件")
+    audio.save(out_path, edited)
+
+    f0_fixed_path = Path(res["f0_fixed"]) if res.get("f0_fixed") else None
+    timings["total"] = round(time.time() - t_all, 3)
+    manifest: dict[str, Any] = {
+        "version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "backend": "hifigan",
+        "input": {
+            "path": str(vocals_path.resolve()),
+            "sha256": _sha256(vocals_path),
+            "duration_s": round(base.duration, 4),
+            "sr": base.sr,
+            "channels": base.channels,
+        },
+        "interval": [round(start, 4), round(end, 4)],
+        "plan": plan.describe(),
+        "model": {
+            "name": "NSF-HiFiGAN",
+            "env": str(beautify.resolve_env_python("stars") or ""),
+        },
+        "stats": stats,
+        "splice": {"stretch_ratio": 1.0, "mode": "hifigan_local"},
+        "output": {
+            "path": str(out_path.resolve()),
+            "sha256": _sha256(out_path),
+            "duration_s": round(edited.duration, 4),
+            "samples": len(edited),
+        },
+        "timings_s": timings,
+        "warnings": warn,
+        "artifacts": {
+            "run_dir": str(workdir),
+            "synthesis": str(res["audio_fixed"]),
+            "f0_fixed": str(f0_fixed_path) if (f0_fixed_path and f0_fixed_path.is_file()) else None,
+        },
+    }
+    if score_meta:
+        manifest.update(score_meta)
+
+    if run_id and title:
+        entry = _make_index_entry(
+            manifest, run_id=run_id, title=title, kind="melody",
+            out_path=out_path, params=params, warnings=warn,
+        )
+        manifest["index"] = entry
+        workspace.append_index(entry)
+
+    if save_intermediates:
+        (workdir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+    _progress("done", 1.0, "完成")
+    return MelodyEditResult(
+        output=edited, manifest=manifest, output_path=out_path,
+        workdir=workdir, warnings=warn,
+    )
+
+
 def _slot_rows(score, token_pitches: dict[int, int]) -> list[dict]:
     """音符槽明细，给界面的钢琴卷帘用。
 
@@ -372,19 +602,32 @@ def _voiced_ratio(clip: Clip) -> float:
     return float((peaks > 10 ** (-40 / 20)).mean())
 
 
-def pick_prompt_window(base: Clip, span: tuple[float, float], *, min_gap_s: float = 20.0):
-    """挑一段与编辑区间不重叠、且唱得较满的参考段。
+def pick_prompt_window(
+    base: Clip,
+    span: tuple[float, float],
+    *,
+    min_gap_s: float = 20.0,
+    max_prompt_s: float = 10.0,
+):
+    """挑一段与编辑区间不重叠、且唱得较满的参考段（上限 10s，避免长选区时 prompt 过大）。
 
     自引用 prompt 会把局部旋律细节复制回来（实测：写 59→59 也抹不平转音），
     所以默认必须用独立段。
     """
     start, end = span
-    length = end - start
+    length = min(max(3.0, end - start), max_prompt_s)
     cands = []
     if start - min_gap_s - length >= 0:
         cands.append((start - min_gap_s - length, start - min_gap_s))
     if end + min_gap_s + length <= base.duration:
         cands.append((end + min_gap_s, end + min_gap_s + length))
+    # 长选区（如 30~60s）时如果 20s 间隔放不下，退一步允许 5s 间隔，仍然保持不重叠
+    if not cands and min_gap_s > 5.0:
+        gap = 5.0
+        if start - gap - length >= 0:
+            cands.append((start - gap - length, start - gap))
+        if end + gap + length <= base.duration:
+            cands.append((end + gap, end + gap + length))
     if not cands:
         return None
     return max(cands, key=lambda w: _voiced_ratio(audio.slice_clip(base, *w)))
@@ -407,15 +650,21 @@ def edit_melody(
     dry_run: bool = False,
     force_reprocess: bool = False,
     save_intermediates: bool = True,
+    backend: str = "hifigan",
+    f0_path: str | Path | None = None,
+    hifigan_max_shift: float = HIFIGAN_MAX_SHIFT_SEMITONES,
 ) -> MelodyEditResult:
     """把 [start, end) 的旋律换成 plan 描述的样子，歌词不动。
 
     Args:
         plan: MelodyPlan（transpose / invert / retrograde / notes）
-        prompt_wav: 音色参考。默认用被编辑的片段自己——实验表明不会复制内容，
-                    而且音色天然连续；需要换音色时再指定。
+        backend: "hifigan"（默认，NSF-HiFiGAN 快速高保真，支持任意时长）
+                 | "soulx"（可选，SoulX-SVS 重唱，支持 2–60s）
+        f0_path: 可选已有 RMVPE f0.npy 路径，HiFiGAN 路径可直接复用省去 F0 提取。
+        prompt_wav: SoulX 音色参考。
         dry_run: 只算不合成，返回音高变化表。
     """
+    from . import beautify
     from .backends import soulx_svs
     from .melody import (
         MelodyError,
@@ -432,6 +681,10 @@ def edit_melody(
     if not vocals_path.exists():
         raise EditError(f"输入音频不存在：{vocals_path}")
 
+    req_backend = str(backend or "hifigan").strip().lower()
+    if req_backend not in MELODY_BACKENDS:
+        raise EditError(f"不支持的改旋律引擎：{backend!r}（可选：{MELODY_BACKENDS}）")
+
     timings: dict[str, float] = {}
     t_all = time.time()
 
@@ -439,15 +692,80 @@ def edit_melody(
     t0 = time.time()
     base = audio.load(vocals_path, sr=DEFAULT_SR)
     timings["load"] = round(time.time() - t0, 3)
-    start, end = validate_interval(start, end, audio_duration=base.duration)
+
+    start_f, end_f = float(start), float(end)
+    if start_f < 0 or end_f <= start_f or end_f > base.duration + 0.05:
+        raise EditError(f"区间不合法：[{start_f:.2f}, {end_f:.2f}]s（总时长 {base.duration:.2f}s）")
+    end_f = min(end_f, float(base.duration))
+    span_s = end_f - start_f
+
+    hifigan_ready = len(beautify.check_ready()) == 0
+    soulx_ready = len(soulx_svs.check_ready()) == 0
+    f0_cand = Path(f0_path) if f0_path is not None and Path(f0_path).is_file() else None
 
     params = {
         "plan": {"kind": plan.kind, "value": plan.value},
         "control": control,
         "fp16": fp16,
+        "backend": req_backend,
     }
     workdir, run_id, title = _prepare_run(
-        vocals_path, "melody", (start, end), params, workdir=workdir,
+        vocals_path, "melody", (start_f, end_f), params, workdir=workdir,
+    )
+
+    # ------------------------------------------------------------------
+    # 默认 NSF-HiFiGAN 直通：省掉 SoulX 预处理（10~60s）与扩散推理，44.1k 滑窗分块合成
+    # ------------------------------------------------------------------
+    if req_backend == "hifigan":
+        if not hifigan_ready:
+            raise EditError("改旋律默认使用 NSF-HiFiGAN，但 envs/stars 环境或权重未就绪。")
+        # 仅 identity --dry-run（只抽谱面看音符槽）与 2-60s 且 SoulX 就绪时的 notes 模式才需读 SoulX 谱面
+        need_score_for_notes = (
+            plan.kind == "notes"
+            and not dry_run
+            and soulx_ready
+            and (MIN_INTERVAL_S <= span_s <= MAX_MELODY_SOULX_S)
+        )
+        need_score_only = dry_run and plan.kind == "identity"
+        if not need_score_for_notes and not need_score_only:
+            if span_s < 0.08:
+                raise EditError(f"选区过短（{span_s:.3f}s），至少需要 0.08 秒。")
+            _, route_warn = choose_melody_backend(
+                plan,
+                backend="hifigan",
+                span_s=span_s,
+                hifigan_ready=hifigan_ready,
+                soulx_ready=soulx_ready,
+                hifigan_max_shift=hifigan_max_shift,
+            )
+            return _run_hifigan_melody(
+                vocals_path=vocals_path,
+                base=base,
+                start=start_f,
+                end=end_f,
+                plan=plan,
+                workdir=workdir,
+                run_id=run_id,
+                title=title,
+                params=params,
+                out_path=out_path,
+                gpu=gpu,
+                f0_path=f0_cand,
+                note_targets=None,
+                dry_run=dry_run,
+                save_intermediates=save_intermediates,
+                t_all=t_all,
+                timings=timings,
+                warn=list(route_warn),
+            )
+    else:
+        if not soulx_ready:
+            raise EditError("指定了 SoulX 引擎，但 envs/soulx 环境或权重未就绪。")
+
+    # 需要 SoulX 谱面（soulx 引擎 / identity dry_run / notes 获取槽位边界），支持 2–60s
+    start, end = validate_interval(
+        start_f, end_f, audio_duration=base.duration,
+        min_s=MIN_INTERVAL_S, max_s=MAX_MELODY_SOULX_S,
     )
 
     # 1) 切出要改的片段。segment.wav 同时是缓存键，所以总是落盘
@@ -529,6 +847,53 @@ def edit_melody(
             )
         return MelodyEditResult(output=None, manifest=manifest, workdir=workdir, dry_run=True)
 
+    # 若 notes / 谱面模式下实际最大偏移在 HiFiGAN 推荐范围内（或用户强制 hifigan），
+    # 直接利用谱面音符槽的精确时间边界走 NSF-HiFiGAN，跳过 SoulX prompt 预处理与扩散推理！
+    slot_rows = _slot_rows(score, token_pitches)
+    actual_max_shift = max((abs(int(r["new"]) - int(r["orig"])) for r in slot_rows), default=0)
+    chosen_after_score, post_warn = choose_melody_backend(
+        plan,
+        backend=req_backend,
+        span_s=end - start,
+        max_abs_shift=float(actual_max_shift),
+        hifigan_ready=hifigan_ready,
+        soulx_ready=soulx_ready,
+        hifigan_max_shift=hifigan_max_shift,
+    )
+    if chosen_after_score == "hifigan":
+        note_targets = _score_note_targets(score, token_pitches, offset_sec=start)
+        return _run_hifigan_melody(
+            vocals_path=vocals_path,
+            base=base,
+            start=start,
+            end=end,
+            plan=MelodyPlan.notes([r["new"] for r in slot_rows]) if plan.kind == "notes" else plan,
+            workdir=workdir,
+            run_id=run_id,
+            title=title,
+            params=params,
+            out_path=out_path,
+            gpu=gpu,
+            f0_path=f0_cand,
+            note_targets=note_targets,
+            dry_run=False,
+            save_intermediates=save_intermediates,
+            t_all=t_all,
+            timings=timings,
+            warn=[*warn, *post_warn],
+            score_meta={
+                "n_syllables": n_syl,
+                "n_slots": n_slot,
+                "melisma_syllables": melisma,
+                "syllables": [
+                    {"i": i, "text": s.text, "orig": p, "new": n}
+                    for i, (s, p, n) in enumerate(zip(score.syllables, orig_pitches, new_pitches))
+                ],
+                "slots": slot_rows,
+                "pitch_range": {"lo": round(lo, 2), "hi": round(hi, 2)},
+            },
+        )
+
     # 4) 写回谱
     target_seg = score.with_token_pitches(token_pitches)
     target_path = write_metadata([target_seg], workdir / "target.json")
@@ -608,6 +973,7 @@ def edit_melody(
     manifest = {
         "version": 1,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "backend": "soulx",
         "input": {
             "path": str(vocals_path.resolve()),
             "sha256": _sha256(vocals_path),

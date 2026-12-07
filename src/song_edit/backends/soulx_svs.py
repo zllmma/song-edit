@@ -111,7 +111,7 @@ def preprocess(
         "--language", language,
         "--device", "cuda:0",
         "--vocal_sep", "False",          # 输入已经是纯人声
-        "--max_merge_duration", "60000",
+        "--max_merge_duration", "65000",
         "--midi_transcribe", "True",
     ]
     _run(cmd, gpu, timeout_s, "preprocess")

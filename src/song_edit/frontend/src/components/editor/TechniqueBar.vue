@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { StretchRequest, TechniqueKind, TechniqueRequest } from '@/api/client'
+import type {
+  MelodyBackend,
+  MelodyMode,
+  MelodyRequest,
+  StretchRequest,
+  TechniqueKind,
+  TechniqueRequest,
+} from '@/api/client'
 
 export interface SelectionWord {
   text: string
@@ -21,11 +28,12 @@ const props = defineProps<{
 const emit = defineEmits<{
   apply: [payload: TechniqueRequest]
   stretch: [payload: StretchRequest]
+  melody: [payload: MelodyRequest]
   stop: []
   close: []
 }>()
 
-type PanelTab = TechniqueKind | 'stretch'
+type PanelTab = TechniqueKind | 'stretch' | 'melody'
 
 interface ModeOption {
   value: string
@@ -99,6 +107,7 @@ const SPECS: TechniqueSpec[] = [
 ]
 
 const BEAT_PRESETS = [-1, -0.5, 0.5, 1, 2]
+const TRANSPOSE_PRESETS = [-3, -2, -1, 1, 2, 3]
 
 const selectedTab = ref<PanelTab>('vibrato')
 const selectedMode = ref<string>('add')
@@ -112,12 +121,17 @@ const deltaBeats = ref<number>(1.0)
 const syncAccomp = ref<boolean>(true)
 const protectConsonant = ref<boolean>(true)
 
+// 改旋律状态（默认 NSF-HiFiGAN，可选 SoulX 重唱）
+const melodyMode = ref<Exclude<MelodyMode, 'notes'>>('transpose')
+const melodyTranspose = ref<number>(2)
+const melodyBackend = ref<MelodyBackend>('hifigan')
+
 const currentSpec = computed(
   () => SPECS.find((s) => s.id === selectedTab.value) ?? SPECS[0],
 )
 
 watch(selectedTab, (tab) => {
-  if (tab === 'stretch') return
+  if (tab === 'stretch' || tab === 'melody') return
   const spec = SPECS.find((s) => s.id === tab) ?? SPECS[0]
   selectedMode.value = spec.modes[0].value
   strength.value = spec.defaultStrength
@@ -161,6 +175,28 @@ const stretchError = computed(() => {
   return ''
 })
 
+const melodyError = computed(() => {
+  if (selectedTab.value !== 'melody') return ''
+  const span = Math.max(0, props.end - props.start)
+  if (span < 0.08) return '选区过短（至少 0.08s）'
+  if (melodyMode.value === 'transpose' && melodyTranspose.value === 0) return '请选择非 0 移调半音数'
+  if (melodyBackend.value === 'soulx' && (span < 2.0 || span > 60.0)) {
+    return `SoulX 引擎支持 2–60s 选区（当前 ${span.toFixed(1)}s）`
+  }
+  return ''
+})
+
+const melodyHint = computed(() => {
+  if (melodyBackend.value === 'soulx') {
+    return 'SoulX-SVS 重唱引擎（适合大幅改旋律，支持 2–60s）'
+  }
+  return Math.abs(melodyTranspose.value) > 4 && melodyMode.value === 'transpose'
+    ? 'NSF-HiFiGAN 快速合成（>±4 半音可按需切 SoulX 重唱）'
+    : 'NSF-HiFiGAN 快速合成（不限时长，44.1kHz 保原唱）'
+})
+
+const activeError = computed(() => stretchError.value || melodyError.value)
+
 const showRate = computed(() => selectedTab.value === 'vibrato' && selectedMode.value === 'add')
 const showSemitones = computed(
   () => selectedTab.value === 'glissando' && (selectedMode.value === 'up' || selectedMode.value === 'down'),
@@ -179,6 +215,17 @@ function submit() {
       sync_accompaniment: Boolean(props.hasAccompaniment && syncAccomp.value),
       protect_consonant: protectConsonant.value,
       word_text: stretchTarget.value.wordText,
+    })
+    return
+  }
+  if (selectedTab.value === 'melody') {
+    if (melodyError.value) return
+    emit('melody', {
+      start: props.start,
+      end: props.end,
+      mode: melodyMode.value,
+      transpose: melodyMode.value === 'transpose' ? melodyTranspose.value : undefined,
+      backend: melodyBackend.value,
     })
     return
   }
@@ -220,9 +267,19 @@ function submit() {
         >
           节拍伸缩
         </button>
+        <button
+          type="button"
+          class="pill stretch-pill"
+          :class="{ active: selectedTab === 'melody' }"
+          title="改旋律（默认快速 NSF-HiFiGAN，可选 SoulX 重唱）"
+          :disabled="busy"
+          @click="selectedTab = 'melody'"
+        >
+          改旋律
+        </button>
       </div>
 
-      <template v-if="selectedTab !== 'stretch'">
+      <template v-if="selectedTab !== 'stretch' && selectedTab !== 'melody'">
         <div v-if="currentSpec.modes.length > 1" class="mode-group">
           <button
             v-for="m in currentSpec.modes"
@@ -259,14 +316,49 @@ function submit() {
           v-else
           type="button"
           class="apply"
-          :disabled="disabled || Boolean(stretchError)"
-          :title="stretchError || '应用到当前选区'"
+          :disabled="disabled || Boolean(activeError)"
+          :title="activeError || '应用到当前选区'"
           @click="submit"
         >
-          {{ selectedTab === 'stretch' ? '应用伸缩' : '应用到选区' }}
+          {{ selectedTab === 'stretch' ? '应用伸缩' : selectedTab === 'melody' ? '应用改旋律' : '应用到选区' }}
         </button>
         <button type="button" class="close" aria-label="关闭技巧面板" title="关闭" @click="emit('close')">×</button>
       </div>
+    </div>
+
+    <div v-if="selectedTab === 'melody'" class="stretch-row">
+      <div class="mode-group" aria-label="改旋律方式">
+        <button type="button" class="mode-btn" :class="{ active: melodyMode === 'transpose' }" :disabled="busy" @click="melodyMode = 'transpose'">整体移调</button>
+        <button type="button" class="mode-btn" :class="{ active: melodyMode === 'invert' }" :disabled="busy" @click="melodyMode = 'invert'">轮廓反转</button>
+        <button type="button" class="mode-btn" :class="{ active: melodyMode === 'retrograde' }" :disabled="busy" @click="melodyMode = 'retrograde'">音高倒序</button>
+      </div>
+
+      <template v-if="melodyMode === 'transpose'">
+        <div class="preset-group" aria-label="移调快捷值">
+          <button
+            v-for="st in TRANSPOSE_PRESETS"
+            :key="st"
+            type="button"
+            class="preset-btn"
+            :class="{ active: melodyTranspose === st }"
+            :disabled="busy"
+            @click="melodyTranspose = st"
+          >
+            {{ st > 0 ? `+${st}` : st }}
+          </button>
+        </div>
+        <label class="slider">
+          <span>移调 {{ melodyTranspose > 0 ? `+${melodyTranspose}` : melodyTranspose }} 半音</span>
+          <input v-model.number="melodyTranspose" type="range" min="-12" max="12" step="1" :disabled="busy" />
+        </label>
+      </template>
+
+      <div class="mode-group" aria-label="合成引擎">
+        <button type="button" class="mode-btn" :class="{ active: melodyBackend === 'hifigan' }" :disabled="busy" @click="melodyBackend = 'hifigan'">NSF-HiFiGAN</button>
+        <button type="button" class="mode-btn" :class="{ active: melodyBackend === 'soulx' }" :disabled="busy" @click="melodyBackend = 'soulx'">SoulX 重唱</button>
+      </div>
+      <span v-if="melodyError" class="stretch-err">{{ melodyError }}</span>
+      <span v-else class="sub-label">{{ melodyHint }}</span>
     </div>
 
     <div v-if="selectedTab === 'stretch'" class="stretch-row">

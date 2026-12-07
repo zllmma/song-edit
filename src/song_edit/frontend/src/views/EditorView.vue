@@ -18,9 +18,11 @@ import {
   resetToOriginal,
   saveMixParams,
   sendChat,
+  startMelody,
   startStretch,
   startTechnique,
   toAppError,
+  type MelodyRequest,
   type RepairRunSummary,
   type StretchRequest,
   type TechniqueRequest,
@@ -183,7 +185,7 @@ async function applyRegionTechnique(payload: TechniqueRequest) {
     }
     await nextTick()
     player.seek(Math.min(position, song.song?.duration ?? position))
-    reply('assistant', `已完成：${completed.message || '技巧处理完成'}（已保存到右侧版本历史）。`)
+    reply('assistant', `已完成：${completed.message || '技巧处理完成'}（已记录到右侧操作历史）。`)
   } catch (e) {
     if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
     song.stage = 'ready'
@@ -249,12 +251,75 @@ async function applyRegionStretch(payload: StretchRequest) {
     player.selectTimeRange(payload.start, newEnd)
     await nextTick()
     player.seek(Math.min(position, song.song?.duration ?? position))
-    reply('assistant', `已完成：${completed.message || '节拍伸缩完成'}（已保存到右侧版本历史）。`)
+    reply('assistant', `已完成：${completed.message || '节拍伸缩完成'}（已记录到右侧操作历史）。`)
   } catch (e) {
     if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
     song.stage = 'ready'
     song.waitingGpu = false
     reply('assistant', `节拍伸缩失败：${toAppError(e).message}`)
+  } finally {
+    if (activeAbort === controller) activeAbort = null
+    activeChatJobId.value = null
+    restoring.value = false
+  }
+}
+
+async function applyRegionMelody(payload: MelodyRequest) {
+  const id = song.songId
+  if (!id || !song.usingBackend || restoring.value || running.value) return
+  restoring.value = true
+  const controller = new AbortController()
+  activeAbort = controller
+  activeChatJobId.value = null
+  const position = player.currentTime
+  const layer = player.viewLayer
+  try {
+    song.stage = 'fix'
+    song.progress = 12
+    song.message = '正在执行改旋律合成…'
+    const jobId = await startMelody(id, payload, controller.signal)
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return
+    activeChatJobId.value = jobId
+    const completed = await pollJob(
+      jobId,
+      (job) => {
+        if (controller.signal.aborted || !editorActive || song.songId !== id) return
+        song.stage = (job.stage === 'ready' ? 'ready' : job.stage) as typeof song.stage
+        song.progress = job.progress
+        song.message = job.message
+        song.waitingGpu = Boolean(job.waiting)
+      },
+      300,
+      10 * 60 * 1000,
+      controller.signal,
+    )
+    activeChatJobId.value = null
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return
+    if (completed.status === 'cancelled') {
+      song.stage = 'ready'
+      song.waitingGpu = false
+      return
+    }
+    await song.openExisting(id)
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return
+    await refreshVersions(id)
+    player.bindAudio(
+      song.audioOrigUrl,
+      hasFixedAudio.value ? song.audioFixedUrl : null,
+      hasFixedAudio.value ? song.audioFixedAccompUrl : null,
+    )
+    player.viewLayer = layer
+    if (completed.repair_run_id && hasFixedAudio.value) {
+      player.selectMix('fixed')
+    }
+    await nextTick()
+    player.seek(Math.min(position, song.song?.duration ?? position))
+    reply('assistant', `已完成：${completed.message || '改旋律完成'}（已记录到右侧操作历史）。`)
+  } catch (e) {
+    if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+    song.stage = 'ready'
+    song.waitingGpu = false
+    reply('assistant', `改旋律失败：${toAppError(e).message}`)
   } finally {
     if (activeAbort === controller) activeAbort = null
     activeChatJobId.value = null
@@ -370,6 +435,11 @@ watch(() => song.stage, (stage) => {
   if (stage === 'ready' && song.songId) void refreshVersions(song.songId)
 })
 
+function operationTitle(run: RepairRunSummary & { number: number }) {
+  const summary = (run.summary || '').trim() || `${run.issue_ids.length} 处修复`
+  return `#${run.number} ${summary}`
+}
+
 function versionDate(run: RepairRunSummary) {
   const date = new Date(run.finished_at || run.started_at)
   if (!Number.isFinite(date.getTime())) return ''
@@ -390,8 +460,8 @@ const switchingRunId = ref<string | null>(null)
 
 async function switchToVersion(runId: string | null, label: string): Promise<string> {
   const id = song.songId
-  if (!id || versionState.value !== 'ready') return '版本列表暂时不可用，请稍后再试。'
-  if ((runId ?? '') === currentRun.value) return '这已经是当前版本。'
+  if (!id || versionState.value !== 'ready') return '操作历史暂时不可用，请稍后再试。'
+  if ((runId ?? '') === currentRun.value) return '当前已处于这一步。'
   if (running.value || restoring.value) return '歌曲正在处理，完成后可以回退。'
   restoring.value = true
   switchingRunId.value = runId ?? '__orig__'
@@ -421,10 +491,10 @@ async function switchToVersion(runId: string | null, label: string): Promise<str
     player.selectMix(fixedActive ? 'fixed' : 'orig')
     await nextTick()
     player.seek(Math.min(position, song.song?.duration ?? position))
-    return `已回退到${label}。`
+    return `已回到${label}。`
   } catch {
     if (editorActive && song.songId === id) void refreshVersions(id)
-    return '这次未能确认回退结果，请查看右侧当前版本。'
+    return '这次未能确认回退结果，请查看右侧操作历史。'
   } finally {
     switchingRunId.value = null
     restoring.value = false
@@ -437,20 +507,20 @@ async function onClickRollback(runId: string | null, label: string) {
 }
 
 async function handleCommand(text: string) {
-  if (/^(?:回退|恢复)(?:到|至)?\s*(?:原始|原版|初始|版本\s*0)。?$/i.test(text)) {
-    return switchToVersion(null, '原始版本')
+  if (/^(?:回退|恢复|回到)(?:到|至)?\s*(?:原始|原版|初始|原始状态|操作\s*0|版本\s*0|第?\s*0\s*步)。?$/i.test(text)) {
+    return switchToVersion(null, '原始状态')
   }
-  const restore = text.match(/^(?:回退|恢复)(?:到|至)?\s*(?:版本|v)\s*(\d+)。?$/i)
+  const restore = text.match(/^(?:回退|恢复|回到)(?:到|至)?\s*(?:操作|步骤|第|版本|v|#)\s*(\d+)\s*步?。?$/i)
   if (restore) {
     const target = versions.value.find((version) => version.number === Number(restore[1]))
-    if (!target) return '右侧列表中没有这个版本。'
-    return switchToVersion(target.run_id, '版本 ' + target.number)
+    if (!target) return '右侧操作历史中没有这一步。'
+    return switchToVersion(target.run_id, '操作 #' + target.number)
   }
-  if (/版本|历史|回退/.test(text)) {
-    if (versionState.value !== 'ready') return '版本列表暂时不可用，请稍后再试。'
+  if (/操作|步骤|版本|历史|回退/.test(text)) {
+    if (versionState.value !== 'ready') return '操作历史暂时不可用，请稍后再试。'
     return versions.value.length
-      ? '可查看的版本：' + versions.value.map((version) => '版本 ' + version.number).join('、') + '。输入「回退到版本 1」这类明确指令即可切换。'
-      : '这首歌还没有已保存的修复版本。'
+      ? '已记录的操作：' + versions.value.map((version) => operationTitle(version)).join('、') + '。输入「回到第 1 步」或「回退到操作 1」即可切换。'
+      : '这首歌还没有已记录的编辑操作。'
   }
   if (/原唱|原声|原音/.test(text) && /听|播放|切换/.test(text)) {
     player.selectMix('orig')
@@ -552,7 +622,7 @@ async function handleCommand(text: string) {
       await nextTick()
       player.seek(Math.min(position, song.song?.duration ?? position))
       const doneMsg = completed.message || '处理完成'
-      return completed.repair_run_id ? `已完成：${doneMsg}（已保存到右侧版本历史）。` : `已完成：${doneMsg}。`
+      return completed.repair_run_id ? `已完成：${doneMsg}（已记录到右侧操作历史）。` : `已完成：${doneMsg}。`
     }
     return ''
   } catch (e) {
@@ -679,9 +749,9 @@ onUnmounted(() => {
                   class="tech-trigger"
                   :class="{ active: showTechniqueBar }"
                   :disabled="!song.usingBackend || onNonVocalStem"
-                  :title="onNonVocalStem ? '请切换回人声或原曲轨进行歌唱技巧处理' : '对当前选区添加或调整歌唱技巧'"
+                  :title="onNonVocalStem ? '请切换回人声或原曲轨进行选区处理' : '对当前选区施加歌唱技巧、节拍伸缩或快速改旋律'"
                   @click="showTechniqueBar = !showTechniqueBar"
-                >✦ 技巧处理</button>
+                >✦ 选区处理</button>
                 <button type="button" aria-label="试听选区" title="试听选区" @click="player.playTimeRange()">▶</button>
                 <button type="button" aria-label="清除选区" title="清除选区" @click="player.clearTimeRange()">×</button>
               </div>
@@ -703,6 +773,7 @@ onUnmounted(() => {
             :disabled="!song.usingBackend || running"
             @apply="applyRegionTechnique"
             @stretch="applyRegionStretch"
+            @melody="applyRegionMelody"
             @stop="stopRequest"
             @close="showTechniqueBar = false"
           />
@@ -713,7 +784,7 @@ onUnmounted(() => {
           <div class="assistant-inner">
             <header class="assistant-header">
               <span class="assistant-icon" aria-hidden="true">✦</span>
-              <div><h2>编辑助手</h2><p>支持改词、改旋律、修音美化、混音、切换视图与版本回退。</p></div>
+              <div><h2>编辑助手</h2><p>支持改词、改旋律、修音美化、混音、切换视图与操作回退。</p></div>
             </header>
             <div v-if="conversation.length" ref="conversationBox" class="conversation" role="log" aria-label="对话记录">
               <p v-for="entry in conversation" :key="entry.id" :class="entry.role">{{ entry.text }}</p>
@@ -727,33 +798,33 @@ onUnmounted(() => {
         </section>
       </main>
 
-      <aside class="panel versions" aria-label="版本历史">
-        <header class="panel-heading"><h2>版本历史</h2><span v-if="versions.length">{{ versions.length }} 个</span></header>
-        <p v-if="versionState === 'loading'" class="versions-info" role="status">读取历史版本…</p>
-        <p v-else-if="versionState === 'error'" class="versions-info" role="status">暂时无法读取版本。</p>
-        <p v-else-if="!versions.length" class="versions-info">保存修复版本后，可在这里下载 WAV。</p>
+      <aside class="panel versions" aria-label="操作历史">
+        <header class="panel-heading"><h2>操作历史</h2><span v-if="versions.length">{{ versions.length }} 步</span></header>
+        <p v-if="versionState === 'loading'" class="versions-info" role="status">读取操作历史…</p>
+        <p v-else-if="versionState === 'error'" class="versions-info" role="status">暂时无法读取操作历史。</p>
+        <p v-else-if="!versions.length" class="versions-info">执行编辑操作后，会在这里自动记录并支持回退或导出 WAV。</p>
         <ol v-if="versions.length && versionState === 'ready'" class="version-list">
           <li v-for="version in [...versions].reverse()" :key="version.run_id">
             <i class="version-dot" :class="{ current: version.run_id === currentRun }" aria-hidden="true"></i>
             <div class="version-body">
               <div class="version-top">
-                <strong>版本 {{ version.number }}</strong>
+                <strong :title="operationTitle(version)">{{ operationTitle(version) }}</strong>
                 <span v-if="version.run_id === currentRun" class="current-label">当前</span>
               </div>
-              <small>{{ versionDate(version) }} · {{ version.summary || (version.issue_ids.length + ' 处修复') }}</small>
+              <small>{{ versionDate(version) }}</small>
               <div class="version-actions">
                 <button
                   v-if="version.run_id !== currentRun"
                   type="button"
                   class="version-rollback"
                   :disabled="restoring || running"
-                  @click="onClickRollback(version.run_id, '版本 ' + version.number)"
-                >{{ switchingRunId === version.run_id ? '切换中…' : '↺ 回退' }}</button>
+                  @click="onClickRollback(version.run_id, '操作 #' + version.number)"
+                >{{ switchingRunId === version.run_id ? '切换中…' : '↺ 回到此步' }}</button>
                 <a
                   v-if="song.songId"
                   class="version-download"
                   :href="exportUrl(song.songId, { runId: version.run_id, vocalGain: player.vocalGainDb, accompGain: player.accompGainDb })"
-                  :aria-label="'导出版本 ' + version.number + ' 的 WAV'"
+                  :aria-label="'导出操作 #' + version.number + ' 的 WAV'"
                   download
                 >↓ 导出</a>
               </div>
@@ -763,7 +834,7 @@ onUnmounted(() => {
             <i class="version-dot" :class="{ current: !currentRun }" aria-hidden="true"></i>
             <div class="version-body">
               <div class="version-top">
-                <strong>原始版本</strong>
+                <strong>原始状态</strong>
                 <span v-if="!currentRun" class="current-label">当前</span>
               </div>
               <small>未编辑的原始人声与伴奏</small>
@@ -772,8 +843,8 @@ onUnmounted(() => {
                   type="button"
                   class="version-rollback"
                   :disabled="restoring || running"
-                  @click="onClickRollback(null, '原始版本')"
-                >{{ switchingRunId === '__orig__' ? '切换中…' : '↺ 回退' }}</button>
+                  @click="onClickRollback(null, '原始状态')"
+                >{{ switchingRunId === '__orig__' ? '切换中…' : '↺ 回到此步' }}</button>
               </div>
             </div>
           </li>
@@ -870,7 +941,8 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .version-list { list-style: none; padding: 5px 12px 10px; }
 .version-list li { display: flex; gap: 9px; align-items: flex-start; padding: 10px 0; font-size: 12px; border-bottom: 1px solid var(--line); }
 .version-body { flex: 1; min-width: 0; }
-.version-top { display: flex; align-items: center; gap: 4px; }
+.version-top { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px; }
+.version-top strong { overflow-wrap: anywhere; line-height: 1.35; }
 .version-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .version-rollback, .version-download { padding: 2px 7px; min-height: 22px; display: inline-flex; align-items: center; border: 1px solid #d6cff3; border-radius: 5px; color: #4736b0; background: #fff; text-decoration: none; font-size: 11px; white-space: nowrap; }
 .version-rollback:hover:not(:disabled), .version-download:hover { background: #f1ebff; border-color: var(--accent); }
@@ -878,7 +950,7 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .version-rollback:focus-visible, .version-download:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .version-dot { flex: 0 0 6px; height: 6px; border-radius: 50%; background: #758398; margin-top: 6px; }
 .version-dot.current { background: var(--accent); }
-.current-label { color: var(--accent); font-size: 11px; margin-left: 3px; }
+.current-label { flex: none; color: var(--accent); font-size: 11px; margin-left: 3px; }
 .version-list small { display: block; margin-top: 3px; color: var(--text-dim); }
 .boot { display: grid; height: 100%; place-items: center; color: var(--text-dim); }
 @media (max-width: 880px) {

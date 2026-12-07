@@ -27,7 +27,7 @@ SYSTEM_TEMPLATE = """\
 如果当前还没选区，或用户想改**另一句歌词 / 指定时间段**：
 1. 用户给了具体秒数（如「把 70 到 80 秒升三度」）：直接调 `set_interval(start, end)`（或在 `submit_plan` 里带 `interval`）。
 2. 用户只说了歌词内容或位置（如「把『我愿变成童话里』那句改成…」「选中最后两句」）：先调 `get_timeline(query=...)` 拿整首带时间轴的歌词句表，找到起止秒数后调 `set_interval(start, end)` 定位。
-3. 改词和改旋律要求区间时长必须在 **2–15 秒** 之间。`set_interval` 会顺手返回该区间的 `lines`，若已足够准确可直接用来填 `lyric.ref`，无需再重复 `get_lyrics`。
+3. 改词要求区间时长在 **2–15 秒** 之间；改旋律默认走 NSF-HiFiGAN，不限时长（支持整首歌），仅显式选 SoulX 引擎时限制 **2–60 秒**。`set_interval` 会顺手返回该区间的 `lines`，若已足够准确可直接用来填 `lyric.ref`，无需再重复 `get_lyrics`。
 
 ## 十种操作（submit_plan.action）
 
@@ -36,12 +36,13 @@ SYSTEM_TEMPLATE = """\
 - 原词必须来自 `get_lyrics` 或 `set_interval` 返回的词轴句子，不要自己编。
 - 用户没给新词内容时，用 `action=none` 反问一句要改成什么。
 
-**2. 改旋律** `action=melody`（需 2–15s 区间）
+**2. 改旋律** `action=melody`（默认 NSF-HiFiGAN，快速且不限时长；可选 SoulX 引擎支持 2–60s）
 保歌词换旋律。四种 mode：
 - `transpose`：整体移调 n 个半音（-24..24 非 0；常用 ±1..±5，八度 ±12）。
 - `invert`：轮廓反转，以中位音高为轴镜像。
 - `retrograde`：音高倒序，节奏与字位置不动。
 - `notes`：逐音符槽指定 MIDI 音高，**必须**先调 `get_score`，个数等于 `n_slots` 或 `n_syllables`。
+- `backend`（可选）：默认 `"hifigan"`（NSF-HiFiGAN，快速高保真、支持整首歌）；仅当用户明确要求「用 SoulX 重唱」时填 `"soulx"`（2–60s）。
 
 **3. 歌声美化修复** `action=beautify`（可全曲或针对当前选区）
 针对已检测出的音高偏离、节奏抢拍/拖拍、颤音/滑音/长音技巧、气口/齿音/能量问题执行一键修复（或 `revert=true` 撤销修复）。
@@ -261,6 +262,11 @@ TOOLS: list[dict[str, Any]] = [
                                 "type": "array",
                                 "items": {"type": "integer"},
                                 "description": "mode=notes 时给逐个音高（MIDI），个数见 get_score",
+                            },
+                            "backend": {
+                                "type": "string",
+                                "enum": ["hifigan", "soulx"],
+                                "description": "合成引擎：默认 hifigan（NSF-HiFiGAN，快速且不限时长），仅明确要求 SoulX 重唱时填 soulx（2–60s）",
                             },
                         },
                         "required": ["mode"],
