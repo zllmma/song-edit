@@ -937,6 +937,230 @@ def test_plan_melody_backend_and_fast_interval() -> None:
             raise AssertionError(f"非法 melody.backend={bad!r} 应该被拒")
 
 
+def test_music_profile_key_chords_and_prompt() -> None:
+    from song_edit.agent import profile as profile_mod
+
+    c_major_midis = [60, 62, 64, 65, 67, 69, 71, 72] * 4
+    f0_hz = [440.0 * (2.0 ** ((m - 69) / 12.0)) for m in c_major_midis]
+    stem_midis = {
+        "piano": {
+            "stem_id": "piano",
+            "kind": "piano",
+            "is_drum": False,
+            "notes": [
+                {"start": 0.0, "end": 1.9, "midi": 48, "velocity": 90},
+                {"start": 0.0, "end": 1.9, "midi": 64, "velocity": 85},
+                {"start": 0.0, "end": 1.9, "midi": 67, "velocity": 85},
+                {"start": 2.0, "end": 3.9, "midi": 41, "velocity": 90},
+                {"start": 2.0, "end": 3.9, "midi": 53, "velocity": 85},
+                {"start": 2.0, "end": 3.9, "midi": 57, "velocity": 85},
+                {"start": 4.0, "end": 5.9, "midi": 43, "velocity": 90},
+                {"start": 4.0, "end": 5.9, "midi": 59, "velocity": 85},
+                {"start": 4.0, "end": 5.9, "midi": 62, "velocity": 85},
+                {"start": 6.0, "end": 7.9, "midi": 48, "velocity": 90},
+                {"start": 6.0, "end": 7.9, "midi": 64, "velocity": 85},
+                {"start": 6.0, "end": 7.9, "midi": 67, "velocity": 85},
+            ],
+        },
+        "drums": {"stem_id": "drums", "kind": "drums", "is_drum": True, "notes": [{"start": 0.0, "end": 0.2, "midi": 36}]},
+    }
+    prof = profile_mod.build_music_profile(
+        f0_hz=f0_hz,
+        hop_sec=0.02,
+        bpm=120.0,
+        time_signature="4/4",
+        duration_s=8.0,
+        stem_midis=stem_midis,
+        has_accompaniment=True,
+    )
+    assert prof["key"]["tonic"] == "C" and prof["key"]["mode"] == "major", prof
+    assert [c["chord"] for c in prof["chords"]] == ["C", "F", "G", "C"], prof["chords"]
+    assert prof["vocal_range"]["low"] <= 62 and prof["vocal_range"]["high"] >= 71
+    prompt_txt = "\n".join(profile_mod.profile_prompt_lines(prof, 0.0, 1.5))
+    assert "C 大调" in prompt_txt and "C(0.0s)" in prompt_txt
+    assert profile_mod.out_of_scale([60, 61, 64], prof["key"]) == [61]
+
+
+def test_recipe_expansion_and_plan_validation() -> None:
+    p = normalize(
+        {
+            "action": "recipe",
+            "say": "把这段唱得更抒情温柔",
+            "interval": [1.0, 5.0],
+            "recipe": {"name": "lyrical_soft", "intensity": 1.2},
+        },
+        duration_s=12.0,
+    )
+    assert p["recipe"]["name"] == "lyrical_soft"
+    assert len(p["steps"]) == 3
+    assert all(s["action"] == "technique" and s["from_recipe"] == "lyrical_soft" for s in p["steps"])
+    assert abs(p["steps"][0]["technique"]["strength"] - 0.66) < 1e-3
+
+    for bad_rec in (
+        {"name": "not_exist"},
+        {"name": "lyrical_soft", "intensity": 2.5},
+    ):
+        try:
+            normalize({"action": "recipe", "say": "x", "interval": [1.0, 5.0], "recipe": bad_rec}, duration_s=12.0)
+        except PlanError:
+            pass
+        else:
+            raise AssertionError(f"非法配方应被拒：{bad_rec}")
+
+
+def test_plan_multi_steps_and_stretch_reordering() -> None:
+    c_profile = {"key": {"name": "C 大调", "scale_pcs": [0, 2, 4, 5, 7, 9, 11]}}
+    plan = normalize(
+        {
+            "action": "multi",
+            "say": "净化后移调并两处延音混音",
+            "steps": [
+                {"action": "stretch", "interval": [2.0, 2.5], "stretch": {"delta_beats": 0.5}},
+                {"action": "stretch", "interval": [8.0, 8.6], "stretch": {"delta_beats": -0.5}},
+                {"action": "mix", "mix": {"vocal_gain": 1.5}},
+                {"action": "recipe", "interval": [1.0, 5.0], "recipe": {"name": "clean_dry"}},
+                {"action": "melody", "interval": [1.0, 5.0], "melody": {"mode": "transpose", "transpose": 1}},
+            ],
+        },
+        score=SCORE,
+        can_mix=True,
+        duration_s=20.0,
+        profile=c_profile,
+    )
+    steps = plan["steps"]
+    assert [s["action"] for s in steps] == ["technique", "technique", "melody", "stretch", "stretch", "mix"]
+    assert steps[3]["interval"][0] == 8.0 and steps[4]["interval"][0] == 2.0
+    assert any("不在 C 大调" in w for w in plan["warnings"]), plan["warnings"]
+
+    # 重叠 stretch 必须拒绝
+    try:
+        normalize(
+            {
+                "action": "multi",
+                "say": "x",
+                "steps": [
+                    {"action": "stretch", "interval": [2.0, 3.0], "stretch": {"delta_beats": 0.5}},
+                    {"action": "stretch", "interval": [2.8, 3.5], "stretch": {"delta_beats": 0.5}},
+                ],
+            },
+            duration_s=10.0,
+        )
+    except PlanError as exc:
+        assert "重叠" in str(exc)
+    else:
+        raise AssertionError("重叠 stretch 必须被拒绝")
+
+    # 超过步数上限必须拒绝
+    try:
+        normalize(
+            {
+                "action": "multi",
+                "say": "x",
+                "steps": [
+                    {"action": "technique", "interval": [1.0, 2.0], "technique": {"technique": "onset"}}
+                    for _ in range(7)
+                ],
+            },
+            duration_s=10.0,
+        )
+    except PlanError as exc:
+        assert "最多支持" in str(exc)
+    else:
+        raise AssertionError("超过 MAX_STEPS 必须被拒绝")
+
+
+def test_loop_music_profile_and_multi_plan() -> None:
+    prof = {
+        "key": {"name": "C 大调", "scale": ["C", "D", "E", "F", "G", "A", "B"], "scale_pcs": [0, 2, 4, 5, 7, 9, 11], "confidence": 0.9},
+        "bpm": 120.0,
+        "time_signature": "4/4",
+        "vocal_range": {"low": 60, "median": 65, "high": 72, "low_name": "C4", "median_name": "F4", "high_name": "C5"},
+        "has_accompaniment": True,
+        "chords": [{"start": 0.0, "end": 2.0, "chord": "C", "bars": 1}],
+    }
+    tools = StubTools(path="a.wav", start=1.0, end=5.0, duration_s=10.0, results={}, preloaded_profile=prof)
+    llm = FakeLLM([
+        Reply(content="", tool_calls=[_call("get_music_profile", {})]),
+        Reply(content="", tool_calls=[_call("submit_plan", {
+            "action": "multi",
+            "say": "干声净化并升两半音",
+            "steps": [
+                {"action": "recipe", "interval": [1.0, 5.0], "recipe": {"name": "clean_dry"}},
+                {"action": "melody", "interval": [1.0, 5.0], "melody": {"mode": "transpose", "transpose": 2}},
+            ],
+        })]),
+    ])
+    events: list[dict] = []
+    plan = run_chat(path="a.wav", start=1.0, end=5.0, duration_s=10.0, message="唱干净再升全音", llm=llm, tools=tools, emit=events.append)
+    assert "歌曲乐理画像" in llm.seen[0][0]["content"] and "lyrical_soft" in llm.seen[0][0]["content"]
+    assert plan["action"] == "multi" and len(plan["steps"]) == 3
+    assert any(e["type"] == "tool" and e["name"] == "get_music_profile" for e in events)
+    assert any(e["type"] == "tool_done" and "C 大调" in e["text"] for e in events)
+
+
+def test_plan_midi_and_multi_with_vocal() -> None:
+    # 1. 自动编配织体 + 自动推断乐器，未传区间时回退全曲
+    p_pat = normalize(
+        {
+            "action": "midi",
+            "say": "给伴奏加一层弦乐铺底",
+            "midi": {"pattern": "strings_pad", "gain_db": -2.5, "reverb": 0.3},
+        },
+        can_mix=True,
+        duration_s=24.0,
+    )
+    assert p_pat["interval"] == [0.0, 24.0]
+    assert p_pat["midi"]["instrument"] == "strings"
+    assert p_pat["midi"]["blend_mode"] == "layer"
+
+    # 2. 自定义音符 + 局部替换
+    p_notes = normalize(
+        {
+            "action": "midi",
+            "say": "重写钢琴这一段音符",
+            "interval": [1.0, 4.0],
+            "midi": {
+                "instrument": "piano",
+                "stem_id": "piano",
+                "blend_mode": "replace_region",
+                "notes": [{"start": 1.0, "end": 2.0, "midi": 60, "velocity": 90}],
+            },
+        },
+        can_mix=True,
+        duration_s=24.0,
+    )
+    assert len(p_notes["midi"]["notes"]) == 1
+    assert p_notes["midi"]["stem_id"] == "piano"
+
+    # 3. 与人声操作放入 multi 多步计划
+    p_multi = normalize(
+        {
+            "action": "multi",
+            "say": "人声升两半音并加钢琴分解伴奏",
+            "steps": [
+                {"action": "melody", "interval": [2.0, 6.0], "melody": {"mode": "transpose", "transpose": 2}},
+                {"action": "midi", "interval": [2.0, 6.0], "midi": {"pattern": "piano_arp"}},
+            ],
+        },
+        can_mix=True,
+        duration_s=24.0,
+    )
+    assert [s["action"] for s in p_multi["steps"]] == ["melody", "midi"]
+
+    # 4. 无伴奏分轨时 / 缺 pattern 且缺 notes / 非法乐器 应被拒绝
+    for raw, kw in (
+        ({"action": "midi", "say": "x", "midi": {"pattern": "strings_pad"}}, {"can_mix": False, "duration_s": 10.0}),
+        ({"action": "midi", "say": "x", "interval": [0.0, 4.0], "midi": {"instrument": "piano"}}, {"can_mix": True, "duration_s": 10.0}),
+        ({"action": "midi", "say": "x", "interval": [0.0, 4.0], "midi": {"instrument": "bagpipe", "pattern": "strings_pad"}}, {"can_mix": True, "duration_s": 10.0}),
+    ):
+        try:
+            normalize(raw, **kw)
+        except PlanError:
+            pass
+        else:
+            raise AssertionError(f"非法 midi 计划应被拒：{raw}")
+
+
 # --------------------------------------------------------------------------
 TESTS = [(name, fn) for name, fn in sorted(globals().items())
          if name.startswith("test_") and callable(fn)]

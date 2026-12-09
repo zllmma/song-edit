@@ -3,6 +3,8 @@ import type {
   F0Track,
   Issue,
   MelSpec,
+  MidiNote,
+  MusicProfileSummary,
   NoteBlock,
   Sentence,
   SongData,
@@ -137,6 +139,7 @@ export interface RepairRunSummary {
   type_counts: Record<string, number>
   operation?: string
   summary?: string
+  regions?: Array<[number, number]>
 }
 
 export interface ChatUiAction {
@@ -145,11 +148,33 @@ export interface ChatUiAction {
   end: number
 }
 
+export interface ChatPlanStep {
+  action: string
+  interval?: [number, number] | null
+  label?: string
+  from_recipe?: string
+  [key: string]: unknown
+}
+
+export interface ChatStreamEvent {
+  type: 'status' | 'tool' | 'tool_done' | 'plan' | 'done' | 'error' | string
+  text?: string
+  name?: string
+  ok?: boolean
+  plan?: Record<string, unknown>
+  message?: string
+  [key: string]: unknown
+}
+
 export interface ChatResponse {
   say: string
-  plan?: Record<string, unknown> | null
+  plan?: (Record<string, unknown> & {
+    steps?: ChatPlanStep[]
+    warnings?: string[]
+  }) | null
   job_id?: string | null
   ui_action?: ChatUiAction | null
+  events?: ChatStreamEvent[]
 }
 
 export interface RepairArtifact {
@@ -437,7 +462,13 @@ export function cancelJob(jobId: string) {
 
 export function fetchRepairRuns(songId: string) {
   return request<{
-    current: { run_id: string; selection_hash: string; issue_ids: string[] } | null
+    current: {
+      run_id: string
+      selection_hash: string
+      issue_ids: string[]
+      operation?: string
+      regions?: Array<[number, number]>
+    } | null
     runs: RepairRunSummary[]
   }>(songUrl(songId, '/repair-runs'))
 }
@@ -459,6 +490,13 @@ export function resetToOriginal(songId: string) {
   return request<{ repair_run_id: null; status: string }>(
     songUrl(songId, '/repair-runs/reset'),
     { method: 'POST' },
+  )
+}
+
+export function clearRepairRuns(songId: string) {
+  return request<{ cleared: number; repair_run_id: null; status: string }>(
+    songUrl(songId, '/repair-runs'),
+    { method: 'DELETE' },
   )
 }
 
@@ -616,6 +654,7 @@ export async function loadSongBundle(songId: string, runId?: string): Promise<So
       stems?: unknown
       accomp_version?: string
       mix_params?: { vocal_gain?: number; accomp_gain?: number }
+      musicProfile?: MusicProfileSummary | null
     }>(songUrl(songId)),
     request<Sentence[]>(songUrl(songId, '/segments')),
     request<Sentence[]>(songUrl(songId, `/segments?${fixedQuery}`)),
@@ -664,6 +703,7 @@ export async function loadSongBundle(songId: string, runId?: string): Promise<So
           accompGain: Number(meta.mix_params.accomp_gain ?? 0),
         }
       : { vocalGain: 0, accompGain: 0 },
+    musicProfile: meta.musicProfile ?? null,
     waveform: Float32Array.from(waveform),
   }
 }
@@ -768,6 +808,88 @@ export async function fetchStemMidi(songId: string, stemId: string): Promise<Ste
   }
 }
 
+export type MidiInstrument = 'piano' | 'epiano' | 'strings' | 'bass' | 'guitar' | 'eguitar_clean' | 'eguitar_dist' | 'drums'
+export type MidiBlendMode = 'layer' | 'replace_region' | 'replace_stem'
+export type MidiPattern = 'piano_chords' | 'piano_arp' | 'strings_pad' | 'bass_root' | 'guitar_strum' | 'eguitar_arp' | 'eguitar_power' | 'drums_pop'
+
+export interface RenderMidiRequest {
+  instrument: MidiInstrument
+  pattern?: MidiPattern
+  notes?: MidiNote[]
+  start?: number
+  end?: number
+  stem_id?: string
+  blend_mode?: MidiBlendMode
+  gain_db?: number
+  reverb?: number
+}
+
+export interface PreviewMidiRequest {
+  instrument: MidiInstrument
+  notes: MidiNote[]
+  start: number
+  end: number
+  reverb?: number
+}
+
+export async function fetchMidiPreviewAudio(
+  payload: PreviewMidiRequest,
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; engine: string; fxEngine: string }> {
+  const res = await fetch('/api/midi/preview', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+    signal,
+  })
+  if (!res.ok) {
+    const { message, info } = await readError(res)
+    throw new ApiError(res.status, message, info)
+  }
+  return {
+    blob: await res.blob(),
+    engine: res.headers.get('X-Midi-Engine') || 'unknown',
+    fxEngine: res.headers.get('X-Midi-Fx-Engine') || 'unknown',
+  }
+}
+
+export async function fetchMidiInstruments() {
+  return request<{
+    instruments: Array<{ id: MidiInstrument; label: string; program: number; is_drum: boolean }>
+    patterns: Array<{ id: MidiPattern; label: string; instrument: MidiInstrument }>
+    blend_modes: Array<{ id: MidiBlendMode; label: string }>
+    has_pysfizz: boolean
+    has_pedalboard: boolean
+  }>('/api/midi/instruments')
+}
+
+export async function saveStemMidi(
+  songId: string,
+  stemId: string,
+  notes: MidiNote[],
+  instrument?: MidiInstrument,
+): Promise<StemMidiData> {
+  return request<StemMidiData>(songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi`), {
+    method: 'PUT',
+    headers: jsonHeaders,
+    body: JSON.stringify({ notes, instrument }),
+  })
+}
+
+export async function renderMidiAccompaniment(
+  songId: string,
+  payload: RenderMidiRequest,
+  signal?: AbortSignal,
+): Promise<string> {
+  const data = await request<{ job_id: string }>(songUrl(songId, '/midi/render'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return data.job_id
+}
+
 export function stemMidiDownloadUrl(songId: string, stemId: string): string {
   return songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi/download`)
 }
@@ -787,6 +909,111 @@ export function sendChat(
     body: JSON.stringify(payload),
     signal,
   })
+}
+
+function parseSseBlock(block: string): { event: string; data: unknown } | null {
+  let eventName = 'message'
+  const dataLines: string[] = []
+  for (const rawLine of block.split(/\r?\n/)) {
+    if (!rawLine || rawLine.startsWith(':')) continue
+    if (rawLine.startsWith('event:')) {
+      eventName = rawLine.slice(6).trim()
+    } else if (rawLine.startsWith('data:')) {
+      dataLines.push(rawLine.slice(5).trimStart())
+    }
+  }
+  if (!dataLines.length) return null
+  const joined = dataLines.join('\n')
+  try {
+    return { event: eventName, data: JSON.parse(joined) as unknown }
+  } catch {
+    return { event: eventName, data: { text: joined } }
+  }
+}
+
+export async function sendChatStream(
+  songId: string,
+  payload: {
+    message: string
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>
+    selection?: [number, number] | null
+  },
+  onEvent: (ev: ChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<ChatResponse> {
+  const res = await fetch(songUrl(songId, '/chat/stream'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+    signal,
+  })
+  if (res.status === 404 || !res.body) {
+    return sendChat(songId, payload, signal)
+  }
+  if (!res.ok) {
+    const rawText = await res.text().catch(() => '')
+    let info: AppErrorInfo = {
+      kind: res.status === 429 ? 'gpu_busy' : 'task',
+      message: rawText || `请求失败 (${res.status})`,
+    }
+    try {
+      const parsed = JSON.parse(rawText) as { detail?: unknown }
+      info = fromBackendError(parsed.detail ?? parsed, info.message, res.status)
+    } catch {
+      /* keep raw */
+    }
+    throw new ApiError(res.status, info.message, info)
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let finalResp: ChatResponse | null = null
+
+  const handleParsed = (parsed: { event: string; data: unknown } | null) => {
+    if (!parsed) return
+    const rec =
+      parsed.data && typeof parsed.data === 'object'
+        ? (parsed.data as Record<string, unknown>)
+        : {}
+    if (parsed.event === 'error') {
+      const msg = String(rec.message || '智能体执行失败')
+      throw new ApiError(500, msg, { kind: 'task', message: msg })
+    }
+    if (parsed.event === 'done') {
+      finalResp = parsed.data as ChatResponse
+      return
+    }
+    onEvent({
+      type: String(rec.type || parsed.event),
+      ...rec,
+    })
+  }
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (value) {
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop() ?? ''
+      for (const blk of blocks) {
+        if (blk.trim()) handleParsed(parseSseBlock(blk))
+      }
+    }
+    if (done) break
+  }
+
+  buffer += decoder.decode()
+  if (buffer.trim()) {
+    for (const blk of buffer.split(/\r?\n\r?\n/)) {
+      if (blk.trim()) handleParsed(parseSseBlock(blk))
+    }
+  }
+
+  if (!finalResp) {
+    throw new ApiError(500, '对话流提前结束，未收到结果')
+  }
+  return finalResp
 }
 
 export async function backendUp(): Promise<boolean> {

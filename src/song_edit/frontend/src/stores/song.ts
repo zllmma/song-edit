@@ -1,6 +1,7 @@
 import { computed, markRaw, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { issueBucket, type Issue, type IssueCategory, type MelSpec, type SongData, type StemMidiData } from '@/api/types'
+import { issueBucket, type Issue, type IssueCategory, type MelSpec, type MidiNote, type SongData, type StemMidiData } from '@/api/types'
+import { mergeTimeRanges } from '@/utils/f0Compare'
 import { mergeSentencesForDisplay } from '@/utils/lyrics'
 import { buildMockSong } from '@/api/mock'
 import {
@@ -50,6 +51,8 @@ export const useSongStore = defineStore('song', () => {
   const stemMidiMap = ref<Record<string, StemMidiData>>({})
   const stemMidiLoading = ref<Record<string, boolean>>({})
   const stemMidiError = ref<Record<string, string>>({})
+  const editedRegions = ref<Array<[number, number]>>([])
+  const hasVocalEdits = ref(false)
   let loadGen = 0
 
   const openCount = computed(() => issues.value.filter((i) => !i.fixed).length)
@@ -168,6 +171,8 @@ export const useSongStore = defineStore('song', () => {
     stemMidiMap.value = {}
     stemMidiLoading.value = {}
     stemMidiError.value = {}
+    editedRegions.value = []
+    hasVocalEdits.value = false
   }
 
   function stale(token: number) {
@@ -190,6 +195,8 @@ export const useSongStore = defineStore('song', () => {
       stemMidiMap.value = {}
       stemMidiLoading.value = {}
       stemMidiError.value = {}
+      editedRegions.value = []
+      hasVocalEdits.value = false
     }
     songId.value = id
     lastError.value = null
@@ -245,6 +252,29 @@ export const useSongStore = defineStore('song', () => {
         if (stale(token) || !song.value) return
         freezeMel(nextMel)
         song.value.melFixed = nextMel
+        const orderedRuns = [...repairState.runs].sort(
+          (a, b) => a.started_at.localeCompare(b.started_at) || a.run_id.localeCompare(b.run_id),
+        )
+        const curIdx = orderedRuns.findIndex((r) => r.run_id === currentRunId)
+        const activeRuns = curIdx >= 0 ? orderedRuns.slice(0, curIdx + 1) : orderedRuns
+        const collected: Array<[number, number]> = []
+        let vocalEdited = false
+        for (const r of activeRuns) {
+          const op = (r.operation || '').toLowerCase()
+          if (op === 'midi' || op === 'mix') continue
+          vocalEdited = true
+          if (op === 'fix' || op === 'unfix') continue
+          if (r.regions?.length) collected.push(...r.regions)
+        }
+        const curOp = (repairState.current?.operation || '').toLowerCase()
+        if (curOp !== 'midi' && curOp !== 'mix' && nextMel?.regions?.length) {
+          collected.push(...nextMel.regions)
+        }
+        editedRegions.value = mergeTimeRanges(collected)
+        hasVocalEdits.value = vocalEdited || list.some((i) => i.fixed)
+      } else {
+        editedRegions.value = []
+        hasVocalEdits.value = list.some((i) => i.fixed)
       }
       const hasAcc = (data.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
       const accVer = data.accompVersion || 'orig'
@@ -293,6 +323,8 @@ export const useSongStore = defineStore('song', () => {
       stemMidiMap.value = {}
       stemMidiLoading.value = {}
       stemMidiError.value = {}
+      editedRegions.value = []
+      hasVocalEdits.value = false
     }
     stage.value = 'ready'
     progress.value = 100
@@ -427,6 +459,10 @@ export const useSongStore = defineStore('song', () => {
         if (!stillThis(token, id) || !song.value) return
         attachIssues(nextIssues)
         applyFixedView(nextF0, nextMel, fixedSent)
+        if (nextMel?.regions?.length) {
+          editedRegions.value = mergeTimeRanges([...editedRegions.value, ...nextMel.regions])
+        }
+        hasVocalEdits.value = hasVocalEdits.value || nextIssues.some((i) => i.fixed)
         const hasAcc = (song.value?.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
         const accVer = song.value?.accompVersion || 'orig'
         audioFixedUrl.value = audioUrl(id, 'vocals_fixed', completedRunId)
@@ -483,6 +519,7 @@ export const useSongStore = defineStore('song', () => {
         if (!stillThis(token, id) || !song.value) return
         attachIssues(nextIssues)
         applyFixedView(nextF0, nextMel, fixedSent)
+        hasVocalEdits.value = nextIssues.some((i) => i.fixed) || editedRegions.value.length > 0
         const hasAcc = (song.value?.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
         const accVer = song.value?.accompVersion || 'orig'
         audioFixedUrl.value = audioUrl(id, 'vocals_fixed', completedRunId)
@@ -536,6 +573,24 @@ export const useSongStore = defineStore('song', () => {
       if (stillThis(token, id)) {
         stemMidiLoading.value = { ...stemMidiLoading.value, [stemId]: false }
       }
+    }
+  }
+
+  function setStemMidiNotes(stemId: string, notes: MidiNote[], sort = true) {
+    const existing = stemMidiMap.value[stemId]
+    if (!existing) return
+    const nextNotes = sort
+      ? [...notes].sort((a, b) => a.start - b.start || a.midi - b.midi)
+      : [...notes]
+    const mids = nextNotes.map((n) => n.midi)
+    stemMidiMap.value = {
+      ...stemMidiMap.value,
+      [stemId]: {
+        ...existing,
+        notes: nextNotes,
+        note_count: nextNotes.length,
+        midi_range: mids.length ? [Math.min(...mids), Math.max(...mids)] : existing.midi_range,
+      },
     }
   }
 
@@ -607,7 +662,10 @@ export const useSongStore = defineStore('song', () => {
     stemMidiMap,
     stemMidiLoading,
     stemMidiError,
+    editedRegions,
+    hasVocalEdits,
     ensureStemMidi,
+    setStemMidiNotes,
     applyWordTimingPatches,
     saveWordTimings,
     openCount,

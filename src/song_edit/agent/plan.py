@@ -12,9 +12,33 @@ message 一律面向模型，要求「照着改就能过」，不说废话。
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Callable
 
-ACTIONS = ("lyric", "melody", "beautify", "technique", "stretch", "select", "trim", "separate", "mix", "none")
+from .. import midi_synth
+from . import profile as profile_mod
+from .recipes import RecipeError, expand_recipe, recipe_label
+
+ACTIONS = (
+    "lyric", "melody", "beautify", "technique", "stretch", "midi", "recipe", "multi",
+    "select", "trim", "separate", "mix", "none",
+)
+# 多步计划里允许出现的动作；recipe 会在校验时展开成若干 technique
+STEP_ACTIONS = ("lyric", "melody", "technique", "stretch", "midi", "beautify", "recipe", "mix")
+MAX_STEPS = 6            # 模型最多写几步
+MAX_EXPANDED_STEPS = 10  # 配方展开后的总步数上限
+TECH_LABELS: dict[tuple[str, str], str] = {
+    ("vibrato", "add"): "添加颤音",
+    ("vibrato", "reduce"): "减弱颤音",
+    ("glissando", "up"): "上滑起音",
+    ("glissando", "down"): "下滑收尾",
+    ("glissando", "smooth"): "柔化滑音",
+    ("pitch_stabilize", "stabilize"): "音准稳定",
+    ("onset", "soft"): "柔和起音",
+    ("onset", "punch"): "强化起音",
+    ("breath", "reduce"): "压低气口",
+    ("breath", "boost"): "增强气声",
+    ("sibilance", "deess"): "齿音柔化",
+}
 MELODY_MODES = ("transpose", "invert", "retrograde", "notes")
 MELODY_BACKENDS = ("hifigan", "soulx")
 BEAUTIFY_CATEGORIES = ("all", "pitch", "rhythm", "technique", "timbre")
@@ -332,6 +356,289 @@ def _check_range(pitches: list[int]) -> None:
         )
 
 
+def _normalize_midi(raw: dict, can_mix: bool) -> dict[str, Any]:
+    if not can_mix:
+        raise PlanError("当前歌曲还没有伴奏分轨，请先分离人声和伴奏，或改用 action=none 告知用户。")
+    m = raw.get("midi")
+    if not isinstance(m, dict):
+        raise PlanError(
+            "midi 要给对象：{instrument?: 'piano'|'epiano'|'strings'|'bass'|'guitar'|'eguitar_clean'|'eguitar_dist'|'drums', "
+            "pattern?: ..., notes?: [...], blend_mode?: 'layer'|'replace_region'|'replace_stem', gain_db?: -3, reverb?: 0.2}"
+        )
+
+    pat_raw = m.get("pattern")
+    pattern: str | None = None
+    if pat_raw is not None and str(pat_raw).strip():
+        pattern = str(pat_raw).strip().lower()
+        if pattern not in midi_synth.PATTERNS:
+            raise PlanError(f"midi.pattern 必须是 {tuple(midi_synth.PATTERNS)} 之一，收到 {pat_raw!r}")
+
+    inst_raw = m.get("instrument")
+    if inst_raw is not None and str(inst_raw).strip():
+        inst = str(inst_raw).strip().lower()
+        if inst not in midi_synth.INSTRUMENTS:
+            raise PlanError(f"midi.instrument 必须是 {tuple(midi_synth.INSTRUMENTS)} 之一，收到 {inst_raw!r}")
+    else:
+        inst = midi_synth.resolve_instrument(None, pattern=pattern)
+
+    blend_mode = str(m.get("blend_mode") or "layer").strip().lower()
+    if blend_mode not in midi_synth.BLEND_MODES:
+        raise PlanError(f"midi.blend_mode 必须是 {midi_synth.BLEND_MODES} 之一，收到 {blend_mode!r}")
+
+    gain_db = _as_float(m.get("gain_db", -3.0), "midi.gain_db")
+    if gain_db < -24.0 or gain_db > 12.0:
+        raise PlanError(f"midi.gain_db 必须在 -24..12 dB 之间，收到 {gain_db}")
+
+    reverb = _as_float(m.get("reverb", 0.2), "midi.reverb")
+    if reverb < 0.0 or reverb > 1.0:
+        raise PlanError(f"midi.reverb 必须在 0.0..1.0 之间，收到 {reverb}")
+
+    stem_id = str(m.get("stem_id") or "").strip() or None
+
+    raw_notes = m.get("notes")
+    norm_notes: list[dict[str, Any]] | None = None
+    if raw_notes is not None:
+        if not isinstance(raw_notes, (list, tuple)):
+            raise PlanError("midi.notes 必须是音符数组 [{start, end, midi, velocity?}, ...]")
+        norm_notes = []
+        for idx, row in enumerate(raw_notes):
+            if not isinstance(row, dict):
+                raise PlanError(f"midi.notes[{idx}] 必须是对象")
+            ns = _as_float(row.get("start"), f"midi.notes[{idx}].start")
+            ne = _as_float(row.get("end"), f"midi.notes[{idx}].end")
+            if ns < 0 or ne <= ns:
+                raise PlanError(f"midi.notes[{idx}] 时间不合法：start={ns}, end={ne}")
+            pitch = _as_int(row.get("midi"), f"midi.notes[{idx}].midi")
+            if pitch < 0 or pitch > 127:
+                raise PlanError(f"midi.notes[{idx}].midi 必须在 0..127 之间，收到 {pitch}")
+            vel = _as_int(row.get("velocity", 84), f"midi.notes[{idx}].velocity")
+            if vel < 1 or vel > 127:
+                raise PlanError(f"midi.notes[{idx}].velocity 必须在 1..127 之间，收到 {vel}")
+            norm_notes.append({
+                "start": round(ns, 4),
+                "end": round(ne, 4),
+                "midi": pitch,
+                "velocity": vel,
+            })
+
+    if not pattern and not norm_notes:
+        raise PlanError("midi 必须至少提供 pattern（按和弦自动编配织体）或 notes（音符数组）之一")
+
+    return {
+        "instrument": inst,
+        "pattern": pattern,
+        "notes": norm_notes,
+        "stem_id": stem_id,
+        "blend_mode": blend_mode,
+        "gain_db": round(gain_db, 2),
+        "reverb": round(reverb, 2),
+    }
+
+
+def _normalize_recipe(raw: dict) -> dict[str, Any]:
+    rec = raw.get("recipe")
+    if isinstance(rec, str):
+        rec = {"name": rec}
+    if not isinstance(rec, dict):
+        raise PlanError("recipe 要给对象：{name: '配方名', intensity?: 0.3..1.5}")
+    name = str(rec.get("name") or rec.get("kind") or "").strip().lower()
+    intensity = rec.get("intensity", 1.0)
+    try:
+        expanded = expand_recipe(name, intensity)
+    except RecipeError as exc:
+        raise PlanError(str(exc)) from exc
+    norm_techs = [_normalize_technique({"technique": t}) for t in expanded]
+    return {
+        "name": name,
+        "label": recipe_label(name),
+        "intensity": round(float(intensity), 2),
+        "steps": norm_techs,
+    }
+
+
+def _step_label(step: dict[str, Any]) -> str:
+    act = str(step.get("action") or "")
+    iv = step.get("interval")
+    span = f"（{float(iv[0]):.1f}–{float(iv[1]):.1f}s）" if iv and len(iv) == 2 else ""
+    if act == "technique":
+        t = step.get("technique") or {}
+        name = TECH_LABELS.get((str(t.get("technique") or ""), str(t.get("mode") or "")), str(t.get("technique") or "技巧"))
+        return f"技巧：{name}{span}"
+    if act == "melody":
+        m = step.get("melody") or {}
+        mode = str(m.get("mode") or "")
+        if mode == "transpose":
+            return f"改旋律：移调 {int(m['transpose']):+d} 半音{span}"
+        if mode == "invert":
+            return f"改旋律：轮廓反转{span}"
+        if mode == "retrograde":
+            return f"改旋律：音高倒序{span}"
+        return f"改旋律：指定音高{span}"
+    if act == "lyric":
+        gen = (step.get("lyric") or {}).get("gen") or []
+        preview = " / ".join(gen)
+        short = f"{preview[:14]}{'…' if len(preview) > 14 else ''}"
+        return f"改词：{short}{span}"
+    if act == "stretch":
+        s = step.get("stretch") or {}
+        if s.get("delta_beats") is not None:
+            amt = f"{float(s['delta_beats']):+.2g}拍"
+        else:
+            amt = f"{float(s.get('delta_sec') or 0.0):+.2f}s"
+        return f"节拍伸缩：{amt}{span}"
+    if act == "beautify":
+        b = step.get("beautify") or {}
+        return f"美化修复（{b.get('category') or 'all'}）"
+    if act == "midi":
+        m = step.get("midi") or {}
+        inst_label = midi_synth.INSTRUMENTS.get(str(m.get("instrument") or "piano"), {}).get("label", "钢琴")
+        pat = m.get("pattern")
+        pat_label = midi_synth.PATTERNS.get(str(pat or ""), {}).get("label") if pat else None
+        desc = f"{inst_label}·{pat_label}" if pat_label else f"{inst_label} ({len(m.get('notes') or [])} 音符)"
+        return f"伴奏 MIDI：{desc}{span}"
+    if act == "mix":
+        mx = step.get("mix") or {}
+        return f"混音（人声 {float(mx.get('vocal_gain') or 0):+.1f}dB / 伴奏 {float(mx.get('accomp_gain') or 0):+.1f}dB）"
+    return act
+
+
+def _reorder_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按安全依赖顺序重排多步计划：常规操作 -> stretch（按起点降序）-> mix。"""
+    stretches = [s for s in steps if s.get("action") == "stretch"]
+    if len(stretches) > 1:
+        sorted_st = sorted(stretches, key=lambda x: (float(x["interval"][0]), float(x["interval"][1])))
+        for prev, curr in zip(sorted_st, sorted_st[1:]):
+            if float(curr["interval"][0]) < float(prev["interval"][1]) - 1e-6:
+                raise PlanError("多个节拍伸缩步骤的区间不能重叠，请合并或分开执行")
+        stretches_desc = sorted(stretches, key=lambda x: float(x["interval"][0]), reverse=True)
+    else:
+        stretches_desc = stretches
+
+    normal = [s for s in steps if s.get("action") not in ("stretch", "mix")]
+    mixes = [s for s in steps if s.get("action") == "mix"]
+    return normal + stretches_desc + mixes
+
+
+def _normalize_step(
+    step_raw: dict[str, Any],
+    *,
+    idx: int,
+    default_interval: list[float] | None,
+    duration_s: float | None,
+    can_mix: bool,
+    score: dict | None,
+    transcript: list[str] | None,
+    profile: dict | None,
+    lines_for: Callable[[float, float], list[str] | None] | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    if not isinstance(step_raw, dict):
+        raise PlanError(f"steps[{idx}] 必须是对象")
+    act = str(step_raw.get("action") or "").strip()
+    if act not in STEP_ACTIONS:
+        raise PlanError(f"steps[{idx}].action 必须是 {STEP_ACTIONS} 之一，收到 {act!r}")
+
+    iv = _parse_interval(step_raw["interval"], duration_s) if step_raw.get("interval") is not None else default_interval
+    warnings: list[str] = []
+
+    if act == "recipe":
+        if iv is None or (iv[1] - iv[0]) < 0.05:
+            raise PlanError(f"steps[{idx}] (recipe) 需要先有选中区间或传入 interval")
+        if (iv[1] - iv[0]) > 60.0:
+            raise PlanError(f"steps[{idx}] (recipe) 单次处理选区不能超过 60 秒")
+        rec = _normalize_recipe(step_raw)
+        atoms: list[dict[str, Any]] = []
+        for t_cfg in rec["steps"]:
+            atom: dict[str, Any] = {
+                "action": "technique",
+                "interval": list(iv),
+                "technique": t_cfg,
+                "from_recipe": rec["name"],
+            }
+            atom["label"] = _step_label(atom)
+            atoms.append(atom)
+        return atoms, warnings
+
+    if act == "technique":
+        if iv is None or (iv[1] - iv[0]) < 0.05:
+            raise PlanError(f"steps[{idx}] (technique) 需要选中区间")
+        if (iv[1] - iv[0]) > 60.0:
+            raise PlanError(f"steps[{idx}] (technique) 单次技巧处理选区不能超过 60 秒")
+        atom = {"action": "technique", "interval": list(iv), "technique": _normalize_technique(step_raw)}
+        atom["label"] = _step_label(atom)
+        return [atom], warnings
+
+    if act == "stretch":
+        if iv is None or (iv[1] - iv[0]) < 0.05:
+            raise PlanError(f"steps[{idx}] (stretch) 需要选中区间")
+        if (iv[1] - iv[0]) > 30.0:
+            raise PlanError(f"steps[{idx}] (stretch) 单次节拍伸缩选区不能超过 30 秒")
+        atom = {"action": "stretch", "interval": list(iv), "stretch": _normalize_stretch(step_raw)}
+        atom["label"] = _step_label(atom)
+        return [atom], warnings
+
+    if act == "melody":
+        if iv is None:
+            raise PlanError(f"steps[{idx}] (melody) 需要指定 interval")
+        mel = _normalize_melody(step_raw, score)
+        req_backend = str(mel.get("backend") or "hifigan")
+        span = iv[1] - iv[0]
+        if req_backend == "soulx":
+            if span < 2.0 or span > 60.0:
+                raise PlanError(f"steps[{idx}] SoulX 改旋律区间必须在 2–60 秒内，当前 {span:.2f}s")
+        elif span < 0.08:
+            raise PlanError(f"steps[{idx}] 改旋律区间至少需要 0.08 秒，当前 {span:.2f}s")
+        new_pitches = _result_pitches(mel, score)
+        if new_pitches:
+            lo, hi = min(new_pitches), max(new_pitches)
+            if lo < HARD_LO or hi > HARD_HI:
+                warnings.append(f"步骤 {idx + 1} 新音高 {lo}–{hi} 接近 MIDI 边界")
+            if profile:
+                bad = profile_mod.out_of_scale(new_pitches, profile.get("key"))
+                if bad:
+                    key_name = (profile.get("key") or {}).get("name") or "当前调性"
+                    warnings.append(f"步骤 {idx + 1} 有 {len(bad)} 个音不在 {key_name} 调内")
+        atom = {"action": "melody", "interval": list(iv), "melody": mel}
+        atom["label"] = _step_label(atom)
+        return [atom], warnings
+
+    if act == "lyric":
+        if iv is None:
+            raise PlanError(f"steps[{idx}] (lyric) 需要指定 2–15 秒的 interval")
+        span = iv[1] - iv[0]
+        if span < 2.0 or span > 15.0:
+            raise PlanError(f"steps[{idx}] 改词区间必须在 2–15 秒内，当前 {span:.2f}s")
+        step_lines = lines_for(iv[0], iv[1]) if lines_for is not None else None
+        lyr = _normalize_lyric(step_raw, step_lines or transcript)
+        atom = {"action": "lyric", "interval": list(iv), "lyric": lyr}
+        atom["label"] = _step_label(atom)
+        return [atom], warnings
+
+    if act == "beautify":
+        b = _normalize_beautify(step_raw)
+        atom = {"action": "beautify", "interval": list(iv) if iv is not None else None, "beautify": b}
+        atom["label"] = _step_label(atom)
+        return [atom], warnings
+
+    if act == "midi":
+        m = _normalize_midi(step_raw, can_mix)
+        use_iv = iv
+        if use_iv is None and duration_s is not None and duration_s > 0.1 and m.get("pattern"):
+            use_iv = [0.0, round(float(duration_s), 3)]
+        if use_iv is not None and (use_iv[1] - use_iv[0]) < 0.05:
+            raise PlanError(f"steps[{idx}] (midi) 区间至少需要 0.05 秒")
+        if use_iv is None and m.get("pattern"):
+            raise PlanError(f"steps[{idx}] (midi) 按 pattern 生成时需指定 interval")
+        atom = {"action": "midi", "interval": list(use_iv) if use_iv is not None else None, "midi": m}
+        atom["label"] = _step_label(atom)
+        return [atom], warnings
+
+    # mix
+    mx = _normalize_mix(step_raw, can_mix)
+    atom = {"action": "mix", "interval": None, "mix": mx}
+    atom["label"] = _step_label(atom)
+    return [atom], warnings
+
+
 def normalize(
     raw: dict,
     *,
@@ -341,6 +648,8 @@ def normalize(
     duration_s: float | None = None,
     can_mix: bool = True,
     require_interval: bool = False,
+    profile: dict | None = None,
+    lines_for: Callable[[float, float], list[str] | None] | None = None,
 ) -> dict:
     """校验并规整模型给的 submit_plan 参数。
 
@@ -352,6 +661,8 @@ def normalize(
         duration_s: 当前音频总时长（用于区间越界校验）。
         can_mix: 界面当前是否有可混音的编辑产物。
         require_interval: 为 True 时，lyric/melody 必须有明确区间。
+        profile: 乐理画像（调性 / 和弦），只用来生成提醒，不挡参数。
+        lines_for: 按区间取原词的回调；多步计划里每步区间不同，靠它补 lyric.ref。
 
     Returns:
         可以直接 JSON 给前端的计划。
@@ -396,6 +707,9 @@ def normalize(
         "beautify": None,
         "technique": None,
         "stretch": None,
+        "midi": None,
+        "recipe": None,
+        "steps": [],
         "trim": None,
         "separate": None,
         "mix": None,
@@ -449,6 +763,13 @@ def normalize(
                 plan["warnings"].append(
                     f"新音高 {lo}–{hi} 接近 MIDI 边界，生成可能失败"
                 )
+            if profile:
+                bad = profile_mod.out_of_scale(new_pitches, profile.get("key"))
+                if bad:
+                    key_name = (profile.get("key") or {}).get("name") or "当前调性"
+                    plan["warnings"].append(
+                        f"改动后有 {len(bad)} 个音不在 {key_name} 调内，建议确认是否符合伴奏和声"
+                    )
 
     elif action == "beautify":
         plan["beautify"] = _normalize_beautify(raw)
@@ -466,6 +787,70 @@ def normalize(
         if (resolved_interval[1] - resolved_interval[0]) > 30.0:
             raise PlanError("单次节拍伸缩选区不能超过 30 秒，请定位到具体字或短句")
         plan["stretch"] = _normalize_stretch(raw)
+
+    elif action == "midi":
+        m = _normalize_midi(raw, can_mix)
+        if resolved_interval is None:
+            if m.get("pattern"):
+                if duration_s is not None and duration_s > 0.1:
+                    resolved_interval = [0.0, round(float(duration_s), 3)]
+                    plan["interval"] = resolved_interval
+                elif require_interval:
+                    raise PlanError("action=midi 使用 pattern 时请先选中区间或传入 interval")
+        elif (resolved_interval[1] - resolved_interval[0]) < 0.05:
+            raise PlanError("action=midi 区间至少需要 0.05 秒")
+        plan["midi"] = m
+
+    elif action == "recipe":
+        if resolved_interval is None or (resolved_interval[1] - resolved_interval[0]) < 0.05:
+            raise PlanError("action=recipe 需要先有选中区间（先调 get_timeline/set_interval 或传入 interval）")
+        if (resolved_interval[1] - resolved_interval[0]) > 60.0:
+            raise PlanError("单次配方处理选区不能超过 60 秒，请缩小区间")
+        rec = _normalize_recipe(raw)
+        plan["recipe"] = rec
+        atoms: list[dict[str, Any]] = []
+        for t_cfg in rec["steps"]:
+            atom: dict[str, Any] = {
+                "action": "technique",
+                "interval": list(resolved_interval),
+                "technique": t_cfg,
+                "from_recipe": rec["name"],
+            }
+            atom["label"] = _step_label(atom)
+            atoms.append(atom)
+        plan["steps"] = atoms
+
+    elif action == "multi":
+        raw_steps = raw.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise PlanError("action=multi 必须提供非空的 steps 数组")
+        if len(raw_steps) > MAX_STEPS:
+            raise PlanError(f"单次复合计划最多支持 {MAX_STEPS} 步，当前有 {len(raw_steps)} 步，请拆分成两次执行")
+        expanded: list[dict[str, Any]] = []
+        all_warnings: list[str] = []
+        for idx, step_raw in enumerate(raw_steps):
+            sub, sub_w = _normalize_step(
+                step_raw,
+                idx=idx,
+                default_interval=resolved_interval,
+                duration_s=duration_s,
+                can_mix=can_mix,
+                score=score,
+                transcript=transcript,
+                profile=profile,
+                lines_for=lines_for,
+            )
+            expanded.extend(sub)
+            all_warnings.extend(sub_w)
+        if len(expanded) > MAX_EXPANDED_STEPS:
+            raise PlanError(f"配方展开后总计 {len(expanded)} 步，超过单次上限 {MAX_EXPANDED_STEPS} 步，请精简")
+        ordered = _reorder_steps(expanded)
+        plan["steps"] = ordered
+        if plan["interval"] is None:
+            first_iv = next((s.get("interval") for s in ordered if s.get("interval")), None)
+            if first_iv:
+                plan["interval"] = list(first_iv)
+        plan["warnings"].extend(all_warnings)
 
     elif action == "select":
         if resolved_interval is None or (resolved_interval[1] - resolved_interval[0]) < 0.05:

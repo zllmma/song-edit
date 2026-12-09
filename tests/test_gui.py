@@ -581,6 +581,12 @@ def test_studio_full_lifecycle_and_agent_versions() -> None:
             assert runs_after_rst["current"] is None and len(runs_after_rst["runs"]) >= 5
             assert client.post(f"/api/songs/{song_id}/repair-runs/{run1}/activate").status_code == 200
 
+            # 9e. 一键清空全部操作历史并回到原始状态
+            clr = client.delete(f"/api/songs/{song_id}/repair-runs")
+            assert clr.status_code == 200 and clr.json()["cleared"] >= 5 and clr.json()["repair_run_id"] is None
+            runs_after_clr = client.get(f"/api/songs/{song_id}/repair-runs").json()
+            assert runs_after_clr["current"] is None and runs_after_clr["runs"] == []
+
             # 10. 删除歌曲
             assert client.delete(f"/api/songs/{song_id}").status_code == 204
             assert client.get(f"/api/songs/{song_id}").status_code == 404
@@ -733,6 +739,232 @@ def test_default_ops_match_real_signatures() -> None:
         pipeline.edit_vocals = orig_edit_vocals
         pipeline.edit_melody = orig_edit_melody
         mix_mod.mix_back = orig_mix_back
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_studio_profile_sse_and_atomic_multi_plan() -> None:
+    try:
+        from fastapi.testclient import TestClient
+    except Exception:
+        print("    （跳过：缺 TestClient 依赖）")
+        return
+
+    from song_edit.gui.app import create_app
+
+    tmp = Path("/data/local/tmp/song_edit_studio_multi_test")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+
+    ops = _mock_ops()
+    orig_edit_melody = ops.edit_melody
+    fail_melody = False
+
+    def guarded_edit_melody(*args: Any, **kwargs: Any) -> Path:
+        if fail_melody:
+            raise RuntimeError("boom on step 2")
+        return orig_edit_melody(*args, **kwargs)
+
+    ops.edit_melody = guarded_edit_melody  # type: ignore[method-assign]
+
+    def fake_agent(req: Dict[str, Any], emit: Any) -> Dict[str, Any]:
+        emit({"type": "status", "text": "分析请求中…"})
+        emit({"type": "tool", "name": "get_music_profile", "text": "查看歌曲调性与和弦…"})
+        emit({"type": "tool_done", "name": "get_music_profile", "ok": True, "text": "C 大调 · 116 BPM"})
+        msg = req["message"]
+        if "配方" in msg:
+            return {
+                "action": "recipe",
+                "say": "套用抒情柔化配方",
+                "execute": True,
+                "interval": [0.2, 1.6],
+                "recipe": {"name": "lyrical_soft", "label": "抒情柔化", "intensity": 1.0},
+                "steps": [
+                    {"action": "technique", "interval": [0.2, 1.6], "technique": {"technique": "onset", "mode": "soft", "strength": 0.55}, "label": "技巧：柔和起音（0.2–1.6s）"},
+                    {"action": "technique", "interval": [0.2, 1.6], "technique": {"technique": "vibrato", "mode": "add", "strength": 0.35, "rate_hz": 5.2}, "label": "技巧：添加颤音（0.2–1.6s）"},
+                ],
+            }
+        return {
+            "action": "multi",
+            "say": "先柔和起音再升高两个半音",
+            "execute": True,
+            "interval": [0.2, 1.6],
+            "steps": [
+                {"action": "technique", "interval": [0.2, 1.6], "technique": {"technique": "onset", "mode": "soft", "strength": 0.55}, "label": "技巧：柔和起音（0.2–1.6s）"},
+                {"action": "melody", "interval": [0.2, 1.6], "melody": {"mode": "transpose", "transpose": 2, "notes": None}, "label": "改旋律：移调 +2 半音（0.2–1.6s）"},
+            ],
+            "warnings": ["测试提示"],
+        }
+
+    try:
+        app = create_app(data_dir=tmp, studio_ops=ops, agent_runner=fake_agent)
+        with TestClient(app) as client:
+            body, ct = _multipart_upload("多步测试.wav", _make_wav_bytes(duration_s=4.0), {"bpm": "120", "time_signature": "4/4"})
+            song_id = client.post("/api/songs", content=body, headers={"Content-Type": ct}).json()["song_id"]
+            pj = client.post(f"/api/songs/{song_id}/process").json()["job_id"]
+            assert _poll_until_done(client, pj)["status"] == "done"
+
+            # 1. 乐理画像接口与详情摘要
+            meta = client.get(f"/api/songs/{song_id}").json()
+            assert meta.get("musicProfile") and meta["musicProfile"]["key"]
+            prof = client.get(f"/api/songs/{song_id}/profile").json()
+            assert prof["key"] and prof["vocal_range"] and len(prof["chords"]) >= 1
+
+            # 2. SSE 流式对话触发多步计划 -> 生成 1 条原子操作快照
+            with client.stream("POST", f"/api/songs/{song_id}/chat/stream", json={"message": "柔和后升全音", "selection": [0.2, 1.6]}) as resp:
+                assert resp.status_code == 200
+                assert "text/event-stream" in resp.headers.get("content-type", "")
+                raw_sse = "".join(resp.iter_text())
+            assert "event: tool\n" in raw_sse and "event: tool_done\n" in raw_sse and "event: done\n" in raw_sse
+            done_line = [ln for ln in raw_sse.splitlines() if ln.startswith("data:")][-1]
+            done_payload = json.loads(done_line[5:].strip())
+            assert done_payload["job_id"] and len(done_payload["plan"]["steps"]) == 2
+            j1 = _poll_until_done(client, done_payload["job_id"])
+            assert j1["status"] == "done" and j1.get("repair_run_id")
+
+            runs1 = client.get(f"/api/songs/{song_id}/repair-runs").json()
+            assert len(runs1["runs"]) == 1
+            assert runs1["runs"][0]["operation"] == "multi"
+            assert runs1["runs"][0].get("regions") and len(runs1["runs"][0]["regions"]) >= 1
+            assert runs1["current"].get("regions") and len(runs1["current"]["regions"]) >= 1
+
+            # 3. 语义配方执行 -> 第 2 条原子快照
+            r_rec = client.post(f"/api/songs/{song_id}/chat", json={"message": "使用配方", "selection": [0.2, 1.6]}).json()
+            j2 = _poll_until_done(client, r_rec["job_id"])
+            assert j2["status"] == "done"
+            run2 = j2["repair_run_id"]
+            runs2 = client.get(f"/api/songs/{song_id}/repair-runs").json()
+            assert len(runs2["runs"]) == 2 and runs2["runs"][1]["operation"] == "recipe"
+
+            # 4. 第 2 步失败 -> 原子回滚，历史版本与当前激活版本均不变
+            fail_melody = True
+            r_fail = client.post(f"/api/songs/{song_id}/chat", json={"message": "先技巧后旋律", "selection": [0.2, 1.6]}).json()
+            j_fail = _poll_until_done(client, r_fail["job_id"])
+            assert j_fail["status"] == "error" and "boom on step 2" in j_fail["error"]["message"]
+            runs_after_fail = client.get(f"/api/songs/{song_id}/repair-runs").json()
+            assert len(runs_after_fail["runs"]) == 2
+            assert runs_after_fail["current"]["run_id"] == run2
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_studio_midi_edit_endpoints_and_agent() -> None:
+    try:
+        from fastapi.testclient import TestClient
+    except Exception:
+        print("    （跳过：缺 TestClient 依赖）")
+        return
+
+    from song_edit.gui.app import create_app
+
+    tmp = Path("/data/local/tmp/song_edit_studio_phase3_midi_test")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+
+    def fake_agent(req: Dict[str, Any], emit: Any) -> Dict[str, Any]:
+        msg = req["message"]
+        if "多步" in msg:
+            return {
+                "action": "multi",
+                "say": "同时柔化人声并叠加弦乐铺底",
+                "execute": True,
+                "interval": [0.2, 2.0],
+                "steps": [
+                    {"action": "technique", "interval": [0.2, 2.0], "technique": {"technique": "onset", "mode": "soft", "strength": 0.55}, "label": "技巧：柔和起音"},
+                    {"action": "midi", "interval": [0.2, 2.0], "midi": {"instrument": "strings", "pattern": "strings_pad", "blend_mode": "layer", "gain_db": -3.0, "reverb": 0.2}, "label": "伴奏 MIDI：弦乐铺底"},
+                ],
+            }
+        return {
+            "action": "midi",
+            "say": "加入钢琴分解伴奏",
+            "execute": True,
+            "interval": [0.2, 2.0],
+            "midi": {"instrument": "piano", "pattern": "piano_arp", "blend_mode": "layer", "gain_db": -2.0, "reverb": 0.2},
+        }
+
+    try:
+        app = create_app(data_dir=tmp, studio_ops=_mock_ops(), agent_runner=fake_agent)
+        with TestClient(app) as client:
+            # 1. 乐器能力探测接口
+            caps = client.get("/api/midi/instruments")
+            assert caps.status_code == 200
+            cap_json = caps.json()
+            assert len(cap_json["instruments"]) == 8 and len(cap_json["patterns"]) == 8
+            inst_ids = {x["id"] for x in cap_json["instruments"]}
+            assert {"eguitar_clean", "eguitar_dist"} <= inst_ids
+
+            # 1b. 伴奏 MIDI SFZ 预听接口
+            import io
+            import numpy as np
+            import soundfile as sf
+
+            prev_notes = [
+                {"start": 1.0, "end": 1.6, "midi": 60, "velocity": 90},
+                {"start": 1.6, "end": 2.2, "midi": 64, "velocity": 88},
+            ]
+            prev_res = client.post(
+                "/api/midi/preview",
+                json={"instrument": "piano", "notes": prev_notes, "start": 0.8, "end": 2.4, "reverb": 0.2},
+            )
+            assert prev_res.status_code == 200, prev_res.text
+            assert "audio/wav" in prev_res.headers.get("content-type", "")
+            assert prev_res.headers.get("X-Midi-Engine") == "pysfizz"
+            pv_y, pv_sr = sf.read(io.BytesIO(prev_res.content), dtype="float32", always_2d=True)
+            assert pv_sr == 44100 and 0.005 < float(np.max(np.abs(pv_y))) <= 0.99
+
+            assert client.post("/api/midi/preview", json={"instrument": "piano", "notes": [], "start": 0.0, "end": 1.0}).status_code == 400
+            assert client.post("/api/midi/preview", json={"instrument": "kazoo", "notes": prev_notes, "start": 0.8, "end": 2.4}).status_code == 400
+            assert client.post("/api/midi/preview", json={"instrument": "piano", "notes": prev_notes, "start": 5.0, "end": 7.0}).status_code == 400
+
+            body, ct = _multipart_upload("伴奏编辑.wav", _make_wav_bytes(duration_s=3.0), {"bpm": "120", "time_signature": "4/4"})
+            song_id = client.post("/api/songs", content=body, headers={"Content-Type": ct}).json()["song_id"]
+            pj = client.post(f"/api/songs/{song_id}/process").json()["job_id"]
+            assert _poll_until_done(client, pj)["status"] == "done"
+
+            # 2. 保存手改钢琴分轨 MIDI 草稿并回读 / 下载
+            edited_notes = [
+                {"start": 0.2, "end": 0.8, "midi": 64, "velocity": 92},
+                {"start": 0.9, "end": 1.6, "midi": 67, "velocity": 88},
+            ]
+            put_res = client.put(
+                f"/api/songs/{song_id}/stems/piano/midi",
+                json={"notes": edited_notes, "instrument": "piano"},
+            )
+            assert put_res.status_code == 200 and put_res.json()["note_count"] == 2
+            got_midi = client.get(f"/api/songs/{song_id}/stems/piano/midi").json()
+            assert got_midi["note_count"] == 2 and got_midi["notes"][1]["midi"] == 67
+            assert client.get(f"/api/songs/{song_id}/stems/piano/midi/download").content.startswith(b"MThd")
+
+            # 3. 触发渲染并融合到伴奏 -> 产生 operation="midi" 快照与可访问的伴奏 WAV
+            rend = client.post(
+                f"/api/songs/{song_id}/midi/render",
+                json={
+                    "instrument": "piano",
+                    "stem_id": "piano",
+                    "blend_mode": "replace_stem",
+                    "gain_db": -2.0,
+                    "reverb": 0.25,
+                    "notes": edited_notes,
+                },
+            )
+            assert rend.status_code == 200, rend.text
+            j1 = _poll_until_done(client, rend.json()["job_id"])
+            assert j1["status"] == "done" and j1.get("repair_run_id")
+            run1 = j1["repair_run_id"]
+            assert client.get(f"/api/songs/{song_id}/audio?variant=accomp_fixed&run_id={run1}").status_code == 200
+
+            # 4. 通过 Agent /chat 触发 action="midi" 与 action="multi"（人声+伴奏联合）
+            c1 = client.post(f"/api/songs/{song_id}/chat", json={"message": "加钢琴琶音", "selection": [0.2, 2.0]}).json()
+            assert _poll_until_done(client, c1["job_id"])["status"] == "done"
+
+            c2 = client.post(f"/api/songs/{song_id}/chat", json={"message": "多步联合调整", "selection": [0.2, 2.0]}).json()
+            j3 = _poll_until_done(client, c2["job_id"])
+            assert j3["status"] == "done" and j3.get("repair_run_id")
+
+            runs = client.get(f"/api/songs/{song_id}/repair-runs").json()["runs"]
+            assert [r["operation"] for r in runs] == ["midi", "midi", "multi"]
+    finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Callable
+from . import profile as profile_mod
 
 CACHE_LIMIT = 16
 DEFAULT_TIMEOUT_S = 600.0
@@ -91,6 +91,7 @@ class SegmentTools:
         emit: Callable[[dict[str, Any]], None] | None = None,
         preloaded_timeline: dict[str, Any] | None = None,
         preloaded_issues: list[dict[str, Any]] | None = None,
+        preloaded_profile: dict[str, Any] | None = None,
     ) -> None:
         self.manager = manager
         self.path = str(path)
@@ -112,6 +113,7 @@ class SegmentTools:
         self._timeline: dict | None = preloaded_timeline
         self._timeline_loaded = preloaded_timeline is not None
         self._issues: list[dict[str, Any]] | None = list(preloaded_issues) if preloaded_issues is not None else None
+        self._profile: dict[str, Any] | None = dict(preloaded_profile) if preloaded_profile is not None else None
         # 失败也记住：谱面分析炸了，模型重试三次会白等三个一分钟
         self._score_error: str | None = None
         self._lines_error: str | None = None
@@ -154,7 +156,44 @@ class SegmentTools:
                 start=params.get("start"),
                 end=params.get("end"),
             )
+        if name == "get_music_profile":
+            return self.music_profile(
+                start=params.get("start"),
+                end=params.get("end"),
+            )
         raise ToolError(f"没有这个工具：{name}")
+
+    def profile_data(self) -> dict[str, Any] | None:
+        return self._profile
+
+    def lines_for_interval(self, start: float, end: float) -> list[str] | None:
+        from .. import asr
+
+        tl = self._timeline or asr.load_cached_timeline(self.path)
+        if tl is None:
+            return None
+        self._timeline = tl
+        self._timeline_loaded = True
+        lines = _extract_lines_from_timeline(tl, float(start), float(end))
+        return lines or None
+
+    def music_profile(self, start: Any = None, end: Any = None) -> dict[str, Any]:
+        if not self._profile:
+            return {"available": False, "hint": "当前歌曲尚未提取乐理画像"}
+        lo = float(start) if start is not None else self.start
+        hi = float(end) if end is not None else self.end
+        chords = profile_mod.chords_in(self._profile, lo, hi)
+        if lo is None or hi is None:
+            chords = chords[:40]
+        return {
+            "available": True,
+            "key": self._profile.get("key"),
+            "bpm": self._profile.get("bpm"),
+            "time_signature": self._profile.get("time_signature"),
+            "vocal_range": self._profile.get("vocal_range"),
+            "has_accompaniment": bool(self._profile.get("has_accompaniment")),
+            "chords": chords,
+        }
 
     def issues_summary(
         self,

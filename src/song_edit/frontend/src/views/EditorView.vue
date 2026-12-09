@@ -8,21 +8,30 @@ import OverviewMinimap from '@/components/editor/OverviewMinimap.vue'
 import SentenceSidebar from '@/components/editor/SentenceSidebar.vue'
 import TrackCanvas from '@/components/editor/TrackCanvas.vue'
 import TechniqueBar, { type SelectionWord } from '@/components/editor/TechniqueBar.vue'
-import type { AudioStem } from '@/api/types'
+import MidiToolbar from '@/components/editor/MidiToolbar.vue'
+import type { AudioStem, MidiNote } from '@/api/types'
+import { playMidiSequence, stopMidiPreview } from '@/utils/midiAudioPreview'
 import {
   activateRepairRun,
   cancelJob,
+  clearRepairRuns,
   exportUrl,
+  fetchMidiPreviewAudio,
   fetchRepairRuns,
   pollJob,
+  renderMidiAccompaniment,
   resetToOriginal,
   saveMixParams,
-  sendChat,
+  saveStemMidi,
+  sendChatStream,
   startMelody,
   startStretch,
   startTechnique,
   toAppError,
+  type ChatStreamEvent,
   type MelodyRequest,
+  type MidiInstrument,
+  type RenderMidiRequest,
   type RepairRunSummary,
   type StretchRequest,
   type TechniqueRequest,
@@ -91,12 +100,38 @@ onUnmounted(() => {
 const runs = ref<RepairRunSummary[]>([])
 const currentRun = ref('')
 const versionState = ref<'loading' | 'ready' | 'error'>('loading')
+type ChatTraceItem = {
+  name?: string
+  text: string
+  state: 'running' | 'done' | 'error'
+}
+
+type ChatEntry = {
+  id: number
+  role: 'user' | 'assistant'
+  text: string
+  statusText?: string
+  trace?: ChatTraceItem[]
+  steps?: { label: string }[]
+  warnings?: string[]
+}
+
 const prompt = ref('')
-const conversation = ref<{ id: number; role: 'user' | 'assistant'; text: string }[]>([])
+const promptInput = ref<HTMLInputElement | null>(null)
+const conversation = ref<ChatEntry[]>([])
 const conversationBox = ref<HTMLDivElement | null>(null)
 const restoring = ref(false)
 const showTechniqueBar = ref(false)
+const midiEditMode = ref(false)
+const midiInstrument = ref<MidiInstrument>('piano')
+const midiPreviewPlaying = ref(false)
+const midiPreviewLoading = ref(false)
+const midiUndoMap = ref<Record<string, MidiNote[][]>>({})
+const midiOrigMap = ref<Record<string, MidiNote[]>>({})
 const activeChatJobId = ref<string | null>(null)
+let midiPreviewAbort: AbortController | null = null
+let midiPreviewAudio: HTMLAudioElement | null = null
+let midiPreviewUrl: string | null = null
 let activeAbort: AbortController | null = null
 let versionRequest = 0
 let messageId = 0
@@ -109,8 +144,144 @@ const onNonVocalStem = computed(() => {
   return k !== '' && k !== 'vocals' && k !== 'vocal'
 })
 
-const hasAccompaniment = computed(() =>
-  stems.value.some((s) => (s.kind || '').toLowerCase() === 'accompaniment'),
+const hasAccompaniment = computed(() => stems.value.some((s) => (s.kind || '').toLowerCase() === 'accompaniment'))
+
+const activeStemObj = computed(() => {
+  if (!onNonVocalStem.value || !player.selectedStemId) return null
+  return stems.value.find((s) => s.id === player.selectedStemId) ?? null
+})
+
+const activeStemMidiNotes = computed<MidiNote[]>(() => {
+  const sid = activeStemObj.value?.id
+  if (!sid) return []
+  return song.stemMidiMap[sid]?.notes ?? []
+})
+
+const activeMidiDirty = computed(() => {
+  const sid = activeStemObj.value?.id
+  return Boolean(sid && (midiUndoMap.value[sid]?.length ?? 0) > 0)
+})
+
+const activeMidiCanUndo = computed(() => activeMidiDirty.value)
+
+function stopMidiPreviewPlay() {
+  if (midiPreviewAbort) {
+    midiPreviewAbort.abort()
+    midiPreviewAbort = null
+  }
+  if (midiPreviewAudio) {
+    midiPreviewAudio.onended = null
+    midiPreviewAudio.onerror = null
+    midiPreviewAudio.pause()
+    midiPreviewAudio.src = ''
+    midiPreviewAudio = null
+  }
+  if (midiPreviewUrl) {
+    URL.revokeObjectURL(midiPreviewUrl)
+    midiPreviewUrl = null
+  }
+  stopMidiPreview()
+  midiPreviewLoading.value = false
+  midiPreviewPlaying.value = false
+}
+
+function onMidiNotesCommit(stemId: string, prevNotes: MidiNote[], nextNotes: MidiNote[]) {
+  if (!midiOrigMap.value[stemId]) {
+    midiOrigMap.value = { ...midiOrigMap.value, [stemId]: prevNotes.map((n) => ({ ...n })) }
+  }
+  const stack = [...(midiUndoMap.value[stemId] ?? []), prevNotes.map((n) => ({ ...n }))].slice(-40)
+  midiUndoMap.value = { ...midiUndoMap.value, [stemId]: stack }
+  if (song.songId && song.usingBackend) {
+    void saveStemMidi(song.songId, stemId, nextNotes, midiInstrument.value).catch(() => {})
+  }
+}
+
+function undoMidiNotes() {
+  const sid = activeStemObj.value?.id
+  if (!sid) return
+  const stack = [...(midiUndoMap.value[sid] ?? [])]
+  const prev = stack.pop()
+  if (!prev) return
+  midiUndoMap.value = { ...midiUndoMap.value, [sid]: stack }
+  song.setStemMidiNotes(sid, prev, true)
+  if (song.songId && song.usingBackend) {
+    void saveStemMidi(song.songId, sid, prev, midiInstrument.value).catch(() => {})
+  }
+}
+
+function resetMidiNotes() {
+  const sid = activeStemObj.value?.id
+  if (!sid) return
+  const orig = midiOrigMap.value[sid]
+  if (!orig) return
+  midiUndoMap.value = { ...midiUndoMap.value, [sid]: [] }
+  song.setStemMidiNotes(sid, orig.map((n) => ({ ...n })), true)
+  if (song.songId && song.usingBackend) {
+    void saveStemMidi(song.songId, sid, orig, midiInstrument.value).catch(() => {})
+  }
+}
+
+async function previewMidiNotes(payload: { instrument: MidiInstrument; reverb: number }) {
+  stopMidiPreviewPlay()
+  const notes = activeStemMidiNotes.value
+  if (!notes.length) return
+  const sel = player.timelineSelection
+  const from = Math.max(0, sel ? sel.start : player.viewStart)
+  const rawTo = sel ? sel.end : Math.min(player.viewEnd, player.viewStart + 16)
+  const to = Math.min(from + 30, Math.max(from + 0.1, rawTo))
+  const visible = notes.filter((n) => n.end > from && n.start < to)
+  if (!visible.length) return
+  player.pause()
+
+  if (!song.usingBackend) {
+    midiPreviewPlaying.value = true
+    playMidiSequence(notes, from, to, payload.instrument, () => {
+      midiPreviewPlaying.value = false
+    })
+    return
+  }
+
+  const controller = new AbortController()
+  midiPreviewAbort = controller
+  midiPreviewLoading.value = true
+  try {
+    const { blob } = await fetchMidiPreviewAudio(
+      {
+        instrument: payload.instrument,
+        notes: visible,
+        start: from,
+        end: to,
+        reverb: payload.reverb,
+      },
+      controller.signal,
+    )
+    if (controller.signal.aborted || !editorActive) return
+    if (midiPreviewAbort === controller) midiPreviewAbort = null
+    const url = URL.createObjectURL(blob)
+    const audio = new Audio(url)
+    midiPreviewUrl = url
+    midiPreviewAudio = audio
+    audio.onended = () => {
+      stopMidiPreviewPlay()
+    }
+    audio.onerror = () => {
+      stopMidiPreviewPlay()
+    }
+    midiPreviewLoading.value = false
+    midiPreviewPlaying.value = true
+    await audio.play()
+  } catch (e) {
+    if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+    stopMidiPreviewPlay()
+    reply('assistant', `MIDI SFZ 预听失败：${toAppError(e).message}`)
+  }
+}
+
+watch(
+  () => [player.selectedStemId, player.variant, midiInstrument.value],
+  () => {
+    stopMidiPreviewPlay()
+  },
 )
 
 const selectionWords = computed<SelectionWord[]>(() => {
@@ -327,6 +498,82 @@ async function applyRegionMelody(payload: MelodyRequest) {
   }
 }
 
+async function applyMidiRender(payload: RenderMidiRequest) {
+  const id = song.songId
+  if (!id || !song.usingBackend || restoring.value || running.value) return
+  stopMidiPreviewPlay()
+  restoring.value = true
+  const controller = new AbortController()
+  activeAbort = controller
+  activeChatJobId.value = null
+  const position = player.currentTime
+  const layer = player.viewLayer
+  try {
+    const req: RenderMidiRequest = { ...payload }
+    if (!req.pattern) {
+      req.notes = activeStemMidiNotes.value.map((n) => ({ ...n }))
+    }
+    song.stage = 'fix'
+    song.progress = 14
+    song.message = '正在合成伴奏 MIDI 并融回伴奏…'
+    const jobId = await renderMidiAccompaniment(id, req, controller.signal)
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return
+    activeChatJobId.value = jobId
+    const completed = await pollJob(
+      jobId,
+      (job) => {
+        if (controller.signal.aborted || !editorActive || song.songId !== id) return
+        song.stage = (job.stage === 'ready' ? 'ready' : job.stage) as typeof song.stage
+        song.progress = job.progress
+        song.message = job.message
+        song.waitingGpu = Boolean(job.waiting)
+      },
+      300,
+      10 * 60 * 1000,
+      controller.signal,
+    )
+    activeChatJobId.value = null
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return
+    if (completed.status === 'cancelled') {
+      song.stage = 'ready'
+      song.waitingGpu = false
+      return
+    }
+    if (req.stem_id) {
+      const nextUndo = { ...midiUndoMap.value }
+      delete nextUndo[req.stem_id]
+      midiUndoMap.value = nextUndo
+      const nextOrig = { ...midiOrigMap.value }
+      delete nextOrig[req.stem_id]
+      midiOrigMap.value = nextOrig
+    }
+    await song.openExisting(id)
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return
+    await refreshVersions(id)
+    player.bindAudio(
+      song.audioOrigUrl,
+      hasFixedAudio.value ? song.audioFixedUrl : null,
+      hasFixedAudio.value ? song.audioFixedAccompUrl : null,
+    )
+    player.viewLayer = layer
+    if (completed.repair_run_id && hasFixedAudio.value) {
+      player.selectMix('fixed')
+    }
+    await nextTick()
+    player.seek(Math.min(position, song.song?.duration ?? position))
+    reply('assistant', `已完成：${completed.message || '伴奏 MIDI 渲染完成'}（已记录到右侧操作历史）。`)
+  } catch (e) {
+    if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+    song.stage = 'ready'
+    song.waitingGpu = false
+    reply('assistant', `伴奏 MIDI 渲染失败：${toAppError(e).message}`)
+  } finally {
+    if (activeAbort === controller) activeAbort = null
+    activeChatJobId.value = null
+    restoring.value = false
+  }
+}
+
 function stopRequest() {
   const jid = activeChatJobId.value
   activeChatJobId.value = null
@@ -424,6 +671,10 @@ watch(() => song.songId, (id) => {
   }
   activeChatJobId.value = null
   restoring.value = false
+  midiEditMode.value = false
+  midiUndoMap.value = {}
+  midiOrigMap.value = {}
+  stopMidiPreviewPlay()
   prompt.value = ''
   conversation.value = []
   runs.value = []
@@ -448,15 +699,20 @@ function versionDate(run: RepairRunSummary) {
   }).format(date)
 }
 
-function reply(role: 'user' | 'assistant', text: string) {
-  conversation.value.push({ id: ++messageId, role, text })
+function scrollConversationBottom() {
   void nextTick(() => {
     const box = conversationBox.value
     if (box) box.scrollTop = box.scrollHeight
   })
 }
 
+function reply(role: 'user' | 'assistant', text: string) {
+  conversation.value.push({ id: ++messageId, role, text })
+  scrollConversationBottom()
+}
+
 const switchingRunId = ref<string | null>(null)
+const clearingHistory = ref(false)
 
 async function switchToVersion(runId: string | null, label: string): Promise<string> {
   const id = song.songId
@@ -504,6 +760,41 @@ async function switchToVersion(runId: string | null, label: string): Promise<str
 async function onClickRollback(runId: string | null, label: string) {
   const msg = await switchToVersion(runId, label)
   if (editorActive && msg) reply('assistant', msg)
+}
+
+async function onClickClearHistory() {
+  const id = song.songId
+  if (!id || !versions.value.length || running.value || restoring.value || clearingHistory.value) return
+  if (!window.confirm('确认清空全部操作历史并回到原始状态？已保存的中间版本将被删除，无法恢复。')) {
+    return
+  }
+  clearingHistory.value = true
+  restoring.value = true
+  try {
+    const position = player.currentTime
+    const layer = player.viewLayer
+    player.pause()
+    await clearRepairRuns(id)
+    if (!editorActive || song.songId !== id) return
+    await song.openExisting(id)
+    if (!editorActive || song.songId !== id) return
+    await refreshVersions(id)
+    if (song.song?.mixParams) {
+      player.setMixGains(song.song.mixParams.vocalGain, song.song.mixParams.accompGain)
+    }
+    player.bindAudio(song.audioOrigUrl, null, null)
+    player.viewLayer = layer
+    player.selectMix('orig')
+    await nextTick()
+    player.seek(Math.min(position, song.song?.duration ?? position))
+    reply('assistant', '已清空全部操作历史并回到原始状态。')
+  } catch (e) {
+    if (editorActive && song.songId === id) void refreshVersions(id)
+    reply('assistant', `清空操作历史失败：${toAppError(e).message}`)
+  } finally {
+    clearingHistory.value = false
+    restoring.value = false
+  }
 }
 
 async function handleCommand(text: string) {
@@ -555,18 +846,55 @@ async function handleCommand(text: string) {
   const controller = new AbortController()
   activeAbort = controller
   activeChatJobId.value = null
+  const history = conversation.value
+    .slice(-8, -1)
+    .filter((entry) => entry.text.trim().length > 0)
+    .map((entry) => ({ role: entry.role, content: entry.text }))
+
+  const liveEntry: ChatEntry = {
+    id: ++messageId,
+    role: 'assistant',
+    text: '',
+    statusText: '思考中…',
+    trace: [],
+  }
+  conversation.value.push(liveEntry)
+  const live = conversation.value[conversation.value.length - 1]
+  scrollConversationBottom()
+
+  const handleStreamEvent = (ev: ChatStreamEvent) => {
+    if (!live) return
+    if (ev.type === 'status' && ev.text) {
+      live.statusText = ev.text
+    } else if (ev.type === 'tool') {
+      const label = ev.text || ev.name || '调用工具…'
+      live.statusText = label
+      if (!live.trace) live.trace = []
+      live.trace.push({ name: ev.name, text: label, state: 'running' })
+    } else if (ev.type === 'tool_done') {
+      const trace = live.trace ?? []
+      const target = [...trace].reverse().find((t) => t.name === ev.name && t.state === 'running')
+      if (target) {
+        target.state = ev.ok === false ? 'error' : 'done'
+        if (ev.text) target.text = `${target.text.replace(/…$/, '')}：${ev.text}`
+      } else if (ev.text) {
+        trace.push({ name: ev.name, text: ev.text, state: ev.ok === false ? 'error' : 'done' })
+      }
+      live.trace = trace
+    }
+    scrollConversationBottom()
+  }
+
   try {
-    const history = conversation.value
-      .slice(-8, -1)
-      .map((entry) => ({ role: entry.role, content: entry.text }))
     const sel = player.timelineSelection
-    const res = await sendChat(
+    const res = await sendChatStream(
       id,
       {
         message: text,
         history,
         selection: sel ? [sel.start, sel.end] : null,
       },
+      handleStreamEvent,
       controller.signal,
     )
     if (controller.signal.aborted || !editorActive || song.songId !== id) return ''
@@ -575,7 +903,23 @@ async function handleCommand(text: string) {
       player.selectTimeRange(res.ui_action.start, res.ui_action.end)
       player.jumpTo(res.ui_action.start, res.ui_action.end)
     }
-    if (res.say) reply('assistant', res.say)
+    if (live) {
+      live.statusText = ''
+      live.text = res.say || ''
+      const rawSteps = res.plan?.steps
+      if (Array.isArray(rawSteps) && rawSteps.length) {
+        live.steps = rawSteps.map((s) => ({
+          label: String(s?.label || s?.action || ''),
+        })).filter((s) => s.label)
+      }
+      const rawWarnings = res.plan?.warnings
+      if (Array.isArray(rawWarnings) && rawWarnings.length) {
+        live.warnings = rawWarnings.map((w) => String(w)).filter(Boolean)
+      }
+      scrollConversationBottom()
+    } else if (res.say) {
+      reply('assistant', res.say)
+    }
 
     if (res.job_id) {
       activeChatJobId.value = res.job_id
@@ -626,12 +970,24 @@ async function handleCommand(text: string) {
     }
     return ''
   } catch (e) {
+    if (live) {
+      live.statusText = ''
+      if (!live.text && (!live.trace || !live.trace.length)) {
+        const idx = conversation.value.findIndex((item) => item.id === live.id)
+        if (idx >= 0) conversation.value.splice(idx, 1)
+      }
+    }
     if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) {
       return ''
     }
     song.stage = 'ready'
     song.waitingGpu = false
-    return `执行失败：${toAppError(e).message}`
+    const errMsg = `执行失败：${toAppError(e).message}`
+    if (live && !live.text) {
+      live.text = errMsg
+      return ''
+    }
+    return errMsg
   } finally {
     if (activeAbort === controller) activeAbort = null
     activeChatJobId.value = null
@@ -648,8 +1004,48 @@ async function submit() {
   if (editorActive && answer) reply('assistant', answer)
 }
 
+const assistantQuickPrompts: ReadonlyArray<{ label: string; prompt: string }> = [
+  { label: '抒情柔化', prompt: '把这段唱得更抒情柔和一些' },
+  { label: '干声净化', prompt: '把这段呼吸声和齿音清理干净' },
+  { label: '副歌提气', prompt: '把这段唱得更有爆发力' },
+  { label: '加弦乐铺底', prompt: '给这段叠加一层温暖的弦乐长音铺底' },
+  { label: '清音电吉他', prompt: '给这段加一轨清音电吉他分解' },
+  { label: '失真电吉他', prompt: '给这段加一轨失真电吉他强力和弦' },
+]
+
+async function useQuickPrompt(text: string) {
+  if (restoring.value) return
+  prompt.value = text
+  await nextTick()
+  promptInput.value?.focus()
+}
+
+const assistantProfileTags = computed<string[]>(() => {
+  const data = song.song
+  if (!data) return []
+  const prof = data.musicProfile
+  const tags: string[] = []
+  const keyName = prof?.key?.name
+  if (keyName) tags.push(keyName)
+  const bpm = prof?.bpm ?? data.bpm
+  const ts = prof?.time_signature || data.timeSignature || '4/4'
+  if (bpm && Number.isFinite(bpm)) {
+    tags.push(`${Math.round(Number(bpm))} BPM · ${ts}`)
+  } else if (ts) {
+    tags.push(ts)
+  }
+  const lo = prof?.vocal_range?.low_name
+  const hi = prof?.vocal_range?.high_name
+  if (lo && hi) tags.push(`音域 ${lo}–${hi}`)
+  if (typeof prof?.chord_count === 'number' && prof.chord_count > 0) {
+    tags.push(`${prof.chord_count} 段和弦`)
+  }
+  return tags
+})
+
 onUnmounted(() => {
   editorActive = false
+  stopMidiPreviewPlay()
   if (mixSaveTimer != null) {
     window.clearTimeout(mixSaveTimer)
     mixSaveTimer = null
@@ -757,7 +1153,11 @@ onUnmounted(() => {
               </div>
             </div>
             <div class="legend" aria-label="谱面图例">
-              <span><i class="legend-curve"></i>{{ player.variant === 'fixed' ? '原始 / 修后 F0' : '检测音高' }}</span>
+              <template v-if="player.variant === 'fixed'">
+                <span><i class="legend-curve-before"></i>改前 F0</span>
+                <span><i class="legend-curve-after"></i>改后 F0</span>
+              </template>
+              <span v-else><i class="legend-curve"></i>检测音高</span>
               <span v-if="player.viewLayer !== 'mel' && song.song.notes.length"><i class="legend-note"></i>{{ player.variant === 'fixed' ? '原始音符' : '检测音符' }}</span>
               <span><i class="legend-mark"></i>检测标注</span>
             </div>
@@ -777,29 +1177,127 @@ onUnmounted(() => {
             @stop="stopRequest"
             @close="showTechniqueBar = false"
           />
-          <TrackCanvas />
+          <MidiToolbar
+            v-else-if="onNonVocalStem && activeStemObj"
+            v-model:edit-mode="midiEditMode"
+            :stem-id="activeStemObj.id"
+            :stem-label="stemLabel(activeStemObj)"
+            :stem-kind="activeStemObj.kind"
+            :note-count="activeStemMidiNotes.length"
+            :dirty="activeMidiDirty"
+            :can-undo="activeMidiCanUndo"
+            :preview-playing="midiPreviewPlaying"
+            :preview-loading="midiPreviewLoading"
+            :busy="restoring"
+            :disabled="!song.usingBackend || running"
+            :selection="player.timelineSelection"
+            @update:instrument="midiInstrument = $event"
+            @undo="undoMidiNotes"
+            @reset="resetMidiNotes"
+            @preview="previewMidiNotes"
+            @stop-preview="stopMidiPreviewPlay"
+            @render="applyMidiRender"
+            @generate-pattern="applyMidiRender"
+            @stop="stopRequest"
+          />
+          <TrackCanvas
+            :midi-edit-mode="midiEditMode && onNonVocalStem"
+            :midi-instrument="midiInstrument"
+            @midi-notes-commit="onMidiNotesCommit"
+          />
         </section>
 
         <section class="panel assistant" aria-label="编辑助手">
-          <div class="assistant-inner">
-            <header class="assistant-header">
+          <header class="panel-heading assistant-heading">
+            <div class="assistant-title-wrap">
               <span class="assistant-icon" aria-hidden="true">✦</span>
-              <div><h2>编辑助手</h2><p>支持改词、改旋律、修音美化、混音、切换视图与操作回退。</p></div>
-            </header>
-            <div v-if="conversation.length" ref="conversationBox" class="conversation" role="log" aria-label="对话记录">
-              <p v-for="entry in conversation" :key="entry.id" :class="entry.role">{{ entry.text }}</p>
+              <h2>编辑助手</h2>
+              <span class="assistant-sub">改词 · 改旋律 · 修音 · 伴奏加轨 · 混音</span>
             </div>
-            <form class="composer" @submit.prevent="submit">
-              <input v-model="prompt" aria-label="输入编辑指令" placeholder="试试：给选中这段加点颤音 / 把这段升高三度 / 把「…」改成…" maxlength="400" :disabled="restoring" />
-              <button v-if="restoring" type="button" class="stop-btn" @click="stopRequest">■ 停止</button>
-              <button v-else type="submit" :disabled="!prompt.trim()">发送 ↑</button>
-            </form>
+            <span class="assistant-scope">
+              {{
+                player.timelineSelection
+                  ? `选区 ${formatSelectionTime(player.timelineSelection.start)} – ${formatSelectionTime(player.timelineSelection.end)}`
+                  : '未选区 · 可按歌词或秒数定位'
+              }}
+            </span>
+          </header>
+          <div class="assistant-body">
+            <div class="assistant-main">
+              <div ref="conversationBox" class="conversation" role="log" aria-label="对话记录">
+                <p v-if="!conversation.length" class="conversation-empty">
+                  输入自然语言指令，或点击右侧快捷指令填入；支持单步微调与多步原子执行。
+                </p>
+                <div v-for="entry in conversation" :key="entry.id" class="chat-item" :class="entry.role">
+                  <div v-if="entry.trace?.length" class="chat-trace">
+                    <span v-for="(item, i) in entry.trace" :key="i" class="trace-chip" :class="item.state">
+                      {{ item.state === 'running' ? '⏳' : item.state === 'error' ? '⚠' : '✓' }} {{ item.text }}
+                    </span>
+                  </div>
+                  <p v-if="entry.text">{{ entry.text }}</p>
+                  <p v-else-if="entry.statusText" class="chat-status">{{ entry.statusText }}</p>
+                  <ol v-if="entry.steps?.length" class="chat-steps">
+                    <li v-for="(step, idx) in entry.steps" :key="idx">{{ idx + 1 }}. {{ step.label }}</li>
+                  </ol>
+                  <ul v-if="entry.warnings?.length" class="chat-warnings">
+                    <li v-for="(w, idx) in entry.warnings" :key="idx">⚠ {{ w }}</li>
+                  </ul>
+                </div>
+              </div>
+              <form class="composer" @submit.prevent="submit">
+                <input
+                  ref="promptInput"
+                  v-model="prompt"
+                  aria-label="输入编辑指令"
+                  placeholder="试试：这段唱得更抒情一些 / 先去齿音再升两个半音并拉长尾音 / 加一轨清音电吉他分解…"
+                  maxlength="400"
+                  :disabled="restoring"
+                />
+                <button v-if="restoring" type="button" class="stop-btn" @click="stopRequest">■ 停止</button>
+                <button v-else type="submit" :disabled="!prompt.trim()">发送 ↑</button>
+              </form>
+            </div>
+            <aside class="assistant-side" aria-label="歌曲画像与快捷指令">
+              <div class="side-block">
+                <span class="side-title">歌曲画像</span>
+                <div v-if="assistantProfileTags.length" class="profile-tags">
+                  <span v-for="tag in assistantProfileTags" :key="tag" class="profile-tag">{{ tag }}</span>
+                </div>
+                <span v-else class="side-muted">尚未提取乐理画像</span>
+              </div>
+              <div class="side-block">
+                <span class="side-title">快捷指令</span>
+                <div class="quick-chips">
+                  <button
+                    v-for="item in assistantQuickPrompts"
+                    :key="item.label"
+                    type="button"
+                    class="quick-chip"
+                    :disabled="restoring"
+                    title="点击填入指令框，按回车发送"
+                    @click="useQuickPrompt(item.prompt)"
+                  >{{ item.label }}</button>
+                </div>
+              </div>
+            </aside>
           </div>
         </section>
       </main>
 
       <aside class="panel versions" aria-label="操作历史">
-        <header class="panel-heading"><h2>操作历史</h2><span v-if="versions.length">{{ versions.length }} 步</span></header>
+        <header class="panel-heading">
+          <h2>操作历史</h2>
+          <div v-if="versions.length" class="versions-head-tools">
+            <span>{{ versions.length }} 步</span>
+            <button
+              type="button"
+              class="versions-clear"
+              :disabled="restoring || running || clearingHistory"
+              title="清空全部历史版本快照并恢复原始状态"
+              @click="onClickClearHistory"
+            >{{ clearingHistory ? '清空中…' : '清空' }}</button>
+          </div>
+        </header>
         <p v-if="versionState === 'loading'" class="versions-info" role="status">读取操作历史…</p>
         <p v-else-if="versionState === 'error'" class="versions-info" role="status">暂时无法读取操作历史。</p>
         <p v-else-if="!versions.length" class="versions-info">执行编辑操作后，会在这里自动记录并支持回退或导出 WAV。</p>
@@ -875,7 +1373,7 @@ onUnmounted(() => {
 }
 .left-rail, .center { display: grid; gap: 12px; min-width: 0; min-height: 0; }
 .left-rail { grid-template-rows: auto minmax(0, 1fr); }
-.center { grid-template-rows: minmax(340px, 1fr) clamp(162px, 22vh, 221px); }
+.center { grid-template-rows: minmax(330px, 1fr) clamp(176px, 24vh, 236px); }
 .panel { background: var(--bg-2); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); min-width: 0; min-height: 0; overflow: hidden; }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 42px; padding: 8px 13px; background: linear-gradient(180deg, #fff, #fcfbff); border-bottom: 1px solid var(--line); }
 h2 { font-size: 13px; font-weight: 720; color: var(--text); }
@@ -917,26 +1415,54 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .legend span { display: flex; gap: 5px; align-items: center; white-space: nowrap; }
 .legend i { display: inline-block; width: 10px; height: 2px; border-radius: 2px; }
 .legend-curve { background: #f04769; }
+.legend-curve-before { background: transparent; border-top: 2px dashed #d97706; height: 0 !important; }
+.legend-curve-after { background: #15803d; }
 .legend-note { background: #6766ca; }
 .legend-mark { background: #8050b6; }
-.assistant { display: flex; padding: 13px 16px; background: radial-gradient(ellipse at 28% 0%, #f0eaff, transparent 65%), #fff; }
-.assistant-inner { display: flex; flex-direction: column; gap: 10px; width: min(100%, 670px); margin: auto; max-height: 100%; }
-.assistant-header { display: flex; align-items: center; gap: 10px; }
-.assistant-header h2 { font-size: 15px; }
-.assistant-header p { margin-top: 1px; font-size: 11px; color: var(--text-dim); }
-.assistant-icon { display: grid; width: 32px; height: 32px; flex: 0 0 32px; place-items: center; border-radius: 9px; font-size: 16px; color: #fff; background: var(--accent-gradient); }
-.conversation { min-height: 22px; max-height: 94px; overflow: auto; color: var(--text-dim); font-size: 12px; scrollbar-width: thin; }
-.conversation p { padding: 3px 0; overflow-wrap: anywhere; }
-.conversation .user { color: var(--text); }
-.composer { display: flex; gap: 8px; padding: 5px; border: 1px solid #cbc4ec; border-radius: 12px; background: #fff; min-height: 43px; }
+.assistant { display: flex; flex-direction: column; padding: 0; background: #fff; }
+.assistant-heading { min-height: 36px; padding: 6px 13px; }
+.assistant-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.assistant-icon { display: grid; width: 20px; height: 20px; flex: 0 0 20px; place-items: center; border-radius: 6px; font-size: 11px; color: #fff; background: var(--accent-gradient); }
+.assistant-sub { font-size: 11px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.assistant-scope { font-size: 11px; color: #5b5290; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.assistant-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(240px, 1fr); gap: 12px; padding: 9px 13px 11px; background: radial-gradient(ellipse at 20% 0%, #f3eeff, transparent 60%), #fff; }
+.assistant-main { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
+.conversation { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; color: var(--text-dim); font-size: 12px; scrollbar-width: thin; padding-right: 2px; }
+.conversation-empty { margin: auto 0; font-size: 11px; color: #7a809c; }
+.chat-item { padding: 2px 0; }
+.chat-item p { padding: 1px 0; overflow-wrap: anywhere; }
+.chat-item.user { align-self: flex-end; max-width: 88%; }
+.chat-item.user p { padding: 4px 10px; border-radius: 10px 10px 3px 10px; background: #efebff; border: 1px solid #dcd3fb; color: var(--text); }
+.chat-status { color: #5b5290; font-style: italic; }
+.chat-trace { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 3px; }
+.trace-chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 5px; font-size: 10px; background: #f2efff; color: #5246a6; border: 1px solid #dfd7fb; }
+.trace-chip.error { background: #fff1f2; color: #be123c; border-color: #fecdd3; }
+.chat-steps { display: flex; flex-wrap: wrap; gap: 4px; list-style: none; margin-top: 4px; padding: 0; }
+.chat-steps li { padding: 2px 7px; border-radius: 6px; background: #f5f2ff; border: 1px solid #ddd4fb; color: #433090; font-size: 11px; }
+.chat-warnings { list-style: none; margin-top: 3px; padding: 0; color: #b45309; font-size: 11px; }
+.composer { flex: none; display: flex; gap: 8px; padding: 4px 5px; border: 1px solid #cbc4ec; border-radius: 11px; background: #fff; min-height: 39px; }
 .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px #ece8ff; }
-.composer input { min-width: 0; width: 100%; padding: 4px 7px; border: 0; background: transparent; font: inherit; color: var(--text); outline: none; }
+.composer input { min-width: 0; width: 100%; padding: 3px 7px; border: 0; background: transparent; font: inherit; font-size: 12px; color: var(--text); outline: none; }
 .composer input::placeholder { color: #626987; }
 .composer button { flex: none; border: 0; font-size: 12px; font-weight: 650; color: #fff; background: #5144cc; }
 .composer button:hover { color: #fff; background: #4331b9; }
 .composer button.stop-btn { color: #fff1f2; background: #e11d48; }
 .composer button.stop-btn:hover { color: #fff1f2; background: #f43f5e; }
+.assistant-side { display: flex; flex-direction: column; gap: 7px; min-width: 0; min-height: 0; overflow-y: auto; padding: 8px 10px; border-radius: 11px; background: #faf8ff; border: 1px solid #e6dffb; scrollbar-width: thin; }
+.side-block { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.side-title { font-size: 11px; font-weight: 660; color: #5b5290; }
+.side-muted { font-size: 11px; color: var(--text-dim); }
+.profile-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.profile-tag { padding: 2px 7px; border-radius: 6px; background: #fff; border: 1px solid #ded5fa; color: #433090; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.quick-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.quick-chip { padding: 3px 8px; min-height: 24px; border-radius: 999px; border: 1px solid #d5cbf6; background: #fff; color: #4938a8; font-size: 11px; font-weight: 560; white-space: nowrap; }
+.quick-chip:hover:not(:disabled) { background: #efebff; border-color: var(--accent); color: #362598; }
+.quick-chip:disabled { opacity: 0.45; cursor: not-allowed; }
 .versions { overflow: auto; }
+.versions-head-tools { display: inline-flex; align-items: center; gap: 7px; font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.versions-clear { padding: 2px 7px; min-height: 20px; border: 1px solid #e7d4db; border-radius: 5px; background: #fff; color: #9f2d4c; font-size: 11px; font-weight: 560; }
+.versions-clear:hover:not(:disabled) { background: #fff1f2; border-color: #e11d48; color: #be123c; }
+.versions-clear:disabled { opacity: 0.45; cursor: not-allowed; }
 .versions-info { margin: 13px; font-size: 12px; color: var(--text-dim); }
 .version-list { list-style: none; padding: 5px 12px 10px; }
 .version-list li { display: flex; gap: 9px; align-items: flex-start; padding: 10px 0; font-size: 12px; border-bottom: 1px solid var(--line); }
@@ -953,11 +1479,16 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .current-label { flex: none; color: var(--accent); font-size: 11px; margin-left: 3px; }
 .version-list small { display: block; margin-top: 3px; color: var(--text-dim); }
 .boot { display: grid; height: 100%; place-items: center; color: var(--text-dim); }
+@media (max-width: 1080px) {
+  .assistant-body { grid-template-columns: 1fr; gap: 8px; overflow-y: auto; }
+  .assistant-side { overflow-y: visible; }
+  .assistant-sub { display: none; }
+}
 @media (max-width: 880px) {
   .editor { height: auto; min-height: 100%; }
   .workspace { grid-template-columns: minmax(150px, 23vw) minmax(0, 1fr); }
   .versions { grid-column: 1 / -1; }
-  .center { grid-template-rows: minmax(370px, 52vh) minmax(150px, 24vh); }
+  .center { grid-template-rows: minmax(370px, 52vh) minmax(180px, auto); }
 }
 @media (max-width: 580px) {
   .workspace { grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 8px; }
@@ -967,6 +1498,6 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 }
 @media (max-height: 740px) and (min-width: 881px) {
   .workspace { overflow: auto; }
-  .center { grid-template-rows: minmax(295px, 1fr) minmax(140px, 23vh); }
+  .center { grid-template-rows: minmax(295px, 1fr) minmax(168px, 25vh); }
 }
 </style>

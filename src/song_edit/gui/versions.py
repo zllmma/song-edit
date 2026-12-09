@@ -140,6 +140,7 @@ def list_runs(work_dir: Path) -> List[Dict[str, Any]]:
             "type_counts": dict(sel.get("type_counts") or {}),
             "operation": str(m.get("operation") or "fix"),
             "summary": str(m.get("summary") or ""),
+            "regions": list((m.get("timeline") or {}).get("regions") or []),
         })
     out.sort(key=lambda r: (r["started_at"], r["run_id"]))
     return out
@@ -306,6 +307,7 @@ def activate_run(work_dir: Path, run_id: str) -> Dict[str, Any]:
         "issue_ids": list(sel.get("issue_ids") or []),
         "operation": str(manifest.get("operation") or "fix"),
         "summary": str(manifest.get("summary") or ""),
+        "regions": list((manifest.get("timeline") or {}).get("regions") or []),
     }
     _atomic_json(work_dir / "repairs" / "current.json", current)
     return manifest
@@ -323,3 +325,23 @@ def deactivate_current(work_dir: Path) -> None:
         "mel_fixed_u8.json",
     ):
         (work_dir / name).unlink(missing_ok=True)
+
+
+def clear_all_runs(work_dir: Path) -> int:
+    """清除所有历史版本快照并恢复未编辑的原始文件状态，返回移除的版本数。"""
+    work_dir = Path(work_dir).resolve()
+    deactivate_current(work_dir)
+    repairs_dir = work_dir / "repairs"
+    runs_dir = repairs_dir / "runs"
+    removed = 0
+    if runs_dir.is_dir():
+        for entry in list(runs_dir.iterdir()):
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+            else:
+                entry.unlink(missing_ok=True)
+    tmp_dir = repairs_dir / ".tmp"
+    if tmp_dir.is_dir():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return removed

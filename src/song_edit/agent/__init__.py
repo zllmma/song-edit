@@ -11,6 +11,8 @@ from __future__ import annotations
 from .llm import DeepSeekLLM, LlmError, describe
 from .loop import AgentError, run_chat
 from .plan import PlanError, normalize
+from .profile import build_music_profile
+from .recipes import RECIPES
 from .tools import SegmentTools, ToolError
 
 __all__ = [
@@ -18,8 +20,10 @@ __all__ = [
     "DeepSeekLLM",
     "LlmError",
     "PlanError",
+    "RECIPES",
     "SegmentTools",
     "ToolError",
+    "build_music_profile",
     "describe",
     "normalize",
     "run_chat",

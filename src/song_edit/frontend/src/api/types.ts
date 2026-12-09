@@ -96,6 +96,21 @@ export interface StemMidiData {
   drum_labels?: Record<string, string>
 }
 
+export interface MusicProfileSummary {
+  key?: { tonic?: string; mode?: string; name?: string; confidence?: number } | null
+  bpm?: number | null
+  time_signature?: string | null
+  vocal_range?: {
+    low?: number
+    median?: number
+    high?: number
+    low_name?: string
+    median_name?: string
+    high_name?: string
+  } | null
+  chord_count?: number
+}
+
 export interface SongData {
   id: string;
   name: string;
@@ -114,6 +129,7 @@ export interface SongData {
   pipeline: string;
   accompVersion?: string;
   mixParams?: { vocalGain: number; accompGain: number };
+  musicProfile?: MusicProfileSummary | null;
   /** 全曲波形包络（minimap 用） */
   waveform: Float32Array;
 }

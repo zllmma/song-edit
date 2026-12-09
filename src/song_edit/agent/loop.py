@@ -42,12 +42,17 @@ def run_chat(
     tools: SegmentTools,
     emit: Callable[[dict[str, Any]], None],
     history: list[dict[str, Any]] | None = None,
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """跑一轮指令解析。
 
     Returns:
         计划字典（action / say / execute / interval / ...）。
     """
+    resolved_profile = profile
+    if resolved_profile is None and hasattr(tools, "profile_data"):
+        resolved_profile = tools.profile_data()
+
     default_interval = (
         [round(float(start), 3), round(float(end), 3)]
         if start is not None and end is not None
@@ -62,6 +67,7 @@ def run_chat(
                 end=end,
                 duration_s=duration_s,
                 can_mix=can_mix,
+                profile=resolved_profile,
             ),
         }
     ]
@@ -110,6 +116,7 @@ def run_chat(
                         default_interval=default_interval,
                         duration_s=duration_s,
                         can_mix=can_mix,
+                        profile=resolved_profile,
                     )
                 except PlanError as exc:
                     # 把校验错误当成工具结果喂回去，模型下一轮就能照着改
@@ -163,6 +170,13 @@ def _tool_summary(name: str, result: dict[str, Any]) -> str:
         )
     if name == "get_issues":
         return f"共 {result.get('total', 0)} 处问题（待修 {result.get('open', 0)} 处）"
+    if name == "get_music_profile":
+        if not result.get("available"):
+            return "暂无乐理画像"
+        key_name = (result.get("key") or {}).get("name") or "未知调性"
+        bpm = result.get("bpm") or "?"
+        n_chords = len(result.get("chords") or [])
+        return f"{key_name} · {bpm} BPM · {n_chords} 段和弦"
     return "完成"
 
 
@@ -173,6 +187,7 @@ def _build_plan(
     default_interval: list[float] | None = None,
     duration_s: float | None = None,
     can_mix: bool = True,
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """校验参数。若有区间变动先更新工具状态；改旋律时先把谱面拿到。"""
     raw_dict = raw if isinstance(raw, dict) else {}
@@ -198,6 +213,23 @@ def _build_plan(
                 f"谱面分析失败了，没法填旋律参数：{exc}。"
                 "这种情况改用 action=none，把原因告诉用户。"
             ) from exc
+    elif action == "multi":
+        for step in (raw_dict.get("steps") or []):
+            if not isinstance(step, dict) or str(step.get("action") or "") != "melody":
+                continue
+            mel_cfg = step.get("melody") or {}
+            if isinstance(mel_cfg, dict) and str(mel_cfg.get("mode") or "") == "notes":
+                step_iv = step.get("interval")
+                if isinstance(step_iv, (list, tuple)) and len(step_iv) == 2 and hasattr(tools, "set_interval"):
+                    try:
+                        tools.set_interval(step_iv[0], step_iv[1])
+                    except ToolError as exc:
+                        raise PlanError(str(exc)) from exc
+                try:
+                    score = tools.ensure_score()
+                except ToolError as exc:
+                    raise PlanError(f"谱面分析失败了，没法逐音指定音高：{exc}") from exc
+                break
 
     plan = normalize(
         raw,
@@ -207,6 +239,8 @@ def _build_plan(
         duration_s=duration_s,
         can_mix=can_mix,
         require_interval=True,
+        profile=profile,
+        lines_for=getattr(tools, "lines_for_interval", None),
     )
     plan["score"] = score
     plan["timeline_ready"] = bool(getattr(tools, "_timeline_loaded", False))
@@ -222,6 +256,11 @@ def _empty_plan(text: str) -> dict[str, Any]:
         "lyric": None,
         "melody": None,
         "beautify": None,
+        "technique": None,
+        "stretch": None,
+        "midi": None,
+        "recipe": None,
+        "steps": [],
         "trim": None,
         "separate": None,
         "mix": None,

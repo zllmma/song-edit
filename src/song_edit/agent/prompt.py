@@ -9,6 +9,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .. import midi_synth
+from .plan import STEP_ACTIONS
+from . import profile as profile_mod
+from .recipes import RECIPES, recipes_prompt_lines
+
 SYSTEM_TEMPLATE = """\
 你是 song-edit 的编辑助手。用户在音频编辑器里打开了一首歌（或人声轨），\
 用一句话说想怎么处理。你的任务是先按需调用工具定位或分析，然后调用 submit_plan 把参数交回界面。
@@ -22,6 +27,18 @@ SYSTEM_TEMPLATE = """\
 - 时长：{duration_line}
 - 选区：{selection_line}
 - 混音条件：{mix_line}
+
+## 歌曲乐理画像
+{profile_lines}
+
+## 语义修音配方（action=recipe，秒级可回退）
+当用户表达「太直 / 更抒情 / 更有爆发力 / 干净一点 / 别抖 / 更贴耳 / 自然收尾」等主观听感意图时，优先挑一个配方（可通过 `recipe.intensity` 0.3..1.5 微调轻重，默认 1.0），或放进复合计划的一步：
+{recipe_lines}
+
+## 复合多步编辑（action=multi，最多 6 步）
+当用户一句话里包含**多个修改需求**（例如「先把某句去齿音，再把最后一个字拉长半拍并升高两个半音」「分别改第 2 句和第 5 句」）时，用 `action=multi` 提交有序 `steps` 数组，后台会在同一条操作历史中原子执行。
+- 每一项含 `action`（可选 `lyric` / `melody` / `technique` / `stretch` / `beautify` / `recipe` / `mix`）和各自参数及 `interval`。
+- 多处 `stretch` 只要区间不重叠即可并列写入（系统会自动从后往前安全处理）；但不能在同一选区叠加相互覆盖的大改。
 
 ## 怎么自动找词与选区
 如果当前还没选区，或用户想改**另一句歌词 / 指定时间段**：
@@ -65,23 +82,37 @@ SYSTEM_TEMPLATE = """\
 - `stretch.sync_accompaniment`：默认 `true`（同步伸缩伴奏）；用户明确说不动伴奏时设为 `false`。
 - `stretch.word_text`：可选，记录目标单字文本用于展示。
 
-**4. 只选中区间** `action=select`
+**6. 只选中区间** `action=select`
 用户只想在波形上定位/圈出某句或某段（如「帮我选中『童话里』那句」），不改词也不改旋律。
 
-**5. 去首尾静音** `action=trim`
+**7. 去首尾静音** `action=trim`
 裁剪当前选区两端的静音，贴紧实际发声。可选 `trim.threshold_db`：`-40`（标准，默认）/ `-32`（严格）/ `-48`（宽松）。
 
-**6. 分离人声与伴奏** `action=separate`
+**8. 分离人声与伴奏** `action=separate`
 把整首混音拆成 `vocals.wav` 和 `accompaniment.wav`（无需选区）。
 
-**8. 调整混音音量 / 导出** `action=mix`
+**9. 调整混音音量 / 导出** `action=mix`
 调整人声与伴奏音量平衡（无需选区；要求「混音条件」显示可用，否则用 `action=none` 提醒先分离伴奏）。统一采用 `stems` 分轨混音：
 - 可调 `mix.vocal_gain` 与 `mix.accomp_gain`（单位 dB，范围 -24..24）。
 
-**8. 只回答 / 反问** `action=none`
+**10. 只回答 / 反问** `action=none`
 信息不够、和当前音频无关、或只是提问建议时使用。
 
+**11. 语义配方** `action=recipe`（需 0.05–60s 选区）
+用 `recipe: {{name, intensity?}}` 套用上面列出的预设技巧组合。
+
+**12. 复合多步编辑** `action=multi`
+传入 `steps: [...]`（1–6 步），原子完成一串编辑并记为一条操作历史。
+
+**13. 伴奏 MIDI 编配 / 加轨 / 局部换音** `action=midi`（需已有伴奏分轨，即混音条件可用）
+按当前歌曲的调性/和弦或指定音符渲染真实乐器（CPU 秒级完成，支持放进 `multi`）：
+- `midi.pattern`（推荐按和弦自动编配）：`piano_chords`（钢琴柱式）、`piano_arp`（钢琴琶音）、`strings_pad`（弦乐铺底）、`bass_root`（贝斯根音）、`guitar_strum`（木吉他扫弦）、`eguitar_arp`（清音电吉他分解）、`eguitar_power`（失真电吉他强力和弦）、`drums_pop`（流行鼓组）。
+- `midi.instrument`：`"piano"` / `"epiano"` / `"strings"` / `"bass"` / `"guitar"` / `"eguitar_clean"` / `"eguitar_dist"` / `"drums"`（给 `pattern` 时可省略自动推断）。
+- `midi.notes`：可选自定义音符数组 `[{{start, end, midi, velocity?}}, ...]`。
+- `midi.blend_mode`：`"layer"`（叠加新轨，默认）/ `"replace_region"`（局部替换）/ `"replace_stem"`（整轨替换）；可选 `gain_db`（-24..12，默认 -3）、`reverb`（0..1，默认 0.2）、`stem_id`（目标分轨如 `"piano"`）。
+
 ## 规则
+- 移调或逐音改旋律时注意参考上面的调性与和弦，尽量贴合调内音或告知可能离调。
 - say 是给用户看的一句话，40 字以内，说结论不说内部字段名。
 - 定下来就调用 `submit_plan`，不要用纯文字描述参数。"""
 
@@ -93,6 +124,7 @@ def system_prompt(
     end: float | None = None,
     duration_s: float | None = None,
     can_mix: bool = False,
+    profile: dict[str, Any] | None = None,
 ) -> str:
     duration_line = f"{duration_s:.2f}s" if duration_s is not None else "未知"
     if start is not None and end is not None and end > start:
@@ -104,11 +136,15 @@ def system_prompt(
         if can_mix
         else "当前还没有编辑产物（不可执行 action=mix）"
     )
+    prof_lines = "\n".join(profile_mod.profile_prompt_lines(profile, start, end))
+    rec_lines = "\n".join(recipes_prompt_lines())
     return SYSTEM_TEMPLATE.format(
         path=str(path),
         duration_line=duration_line,
         selection_line=selection_line,
         mix_line=mix_line,
+        profile_lines=prof_lines,
+        recipe_lines=rec_lines,
     )
 
 
@@ -202,6 +238,20 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "get_music_profile",
+            "description": "获取歌曲乐理画像（调性、BPM、拍号、人声音域以及指定时间段内的伴奏和弦进行）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "number", "description": "可选起点秒数"},
+                    "end": {"type": "number", "description": "可选终点秒数"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "submit_plan",
             "description": (
                 "把参数和指令交回界面执行。参数会当场校验，"
@@ -212,7 +262,10 @@ TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["lyric", "melody", "beautify", "technique", "stretch", "select", "trim", "separate", "mix", "none"],
+                        "enum": [
+                            "lyric", "melody", "beautify", "technique", "stretch",
+                            "midi", "recipe", "multi", "select", "trim", "separate", "mix", "none",
+                        ],
                         "description": "要执行的操作；none = 不操作，只在 say 里回答/反问",
                     },
                     "say": {
@@ -380,6 +433,90 @@ TOOLS: list[dict[str, Any]] = [
                             },
                         },
                     },
+                    "midi": {
+                        "type": "object",
+                        "description": "action=midi 时必填：符号级伴奏 MIDI 编配与渲染融合",
+                        "properties": {
+                            "instrument": {
+                                "type": "string",
+                                "enum": list(midi_synth.INSTRUMENTS),
+                                "description": "乐器音色：piano/epiano/strings/bass/guitar/eguitar_clean/eguitar_dist/drums",
+                            },
+                            "pattern": {
+                                "type": "string",
+                                "enum": list(midi_synth.PATTERNS),
+                                "description": "按歌曲和弦自动编配的织体模板",
+                            },
+                            "notes": {
+                                "type": "array",
+                                "description": "自定义音符数组 [{start, end, midi, velocity?}]",
+                                "items": {"type": "object"},
+                            },
+                            "blend_mode": {
+                                "type": "string",
+                                "enum": list(midi_synth.BLEND_MODES),
+                                "description": "layer=叠加新轨(默认) / replace_region=局部替换 / replace_stem=整轨替换",
+                            },
+                            "gain_db": {
+                                "type": "number",
+                                "description": "新乐器音量增益 dB（-24..12，默认 -3）",
+                            },
+                            "reverb": {
+                                "type": "number",
+                                "description": "混响融合强度 0..1（默认 0.2）",
+                            },
+                            "stem_id": {
+                                "type": "string",
+                                "description": "可选：关联写入/替换的目标分轨名（如 piano/bass）",
+                            },
+                        },
+                    },
+                    "recipe": {
+                        "type": "object",
+                        "description": "action=recipe 时必填：套用语义修音配方",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "enum": list(RECIPES),
+                                "description": "配方名称",
+                            },
+                            "intensity": {
+                                "type": "number",
+                                "description": "整体轻重系数 0.3..1.5（默认 1.0）",
+                            },
+                        },
+                        "required": ["name"],
+                    },
+                    "steps": {
+                        "type": "array",
+                        "description": "action=multi 时必填（1–6 步）：依次原子执行的编辑步骤列表",
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": list(STEP_ACTIONS),
+                                },
+                                "interval": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "minItems": 2,
+                                    "maxItems": 2,
+                                },
+                                "lyric": {"type": "object"},
+                                "melody": {"type": "object"},
+                                "technique": {"type": "object"},
+                                "stretch": {"type": "object"},
+                                "midi": {"type": "object"},
+                                "beautify": {"type": "object"},
+                                "recipe": {"type": "object"},
+                                "mix": {"type": "object"},
+                            },
+                            "required": ["action"],
+                        },
+                    },
                 },
                 "required": ["action", "say"],
             },
@@ -393,4 +530,5 @@ TOOL_LABELS = {
     "get_lyrics": "识别这段的唱词",
     "get_score": "分析这一段的谱面",
     "get_issues": "查看检测出的歌声问题",
+    "get_music_profile": "查看歌曲调性与和弦",
 }

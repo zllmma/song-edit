@@ -14,12 +14,12 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
 
-from .. import audio as audio_mod, beautify
+from .. import audio as audio_mod, beautify, midi_synth
 from ..agent import AgentError, DeepSeekLLM, SegmentTools, describe as agent_describe, run_chat
 from . import versions
 from .jobs import REPO, JobManager
@@ -103,6 +103,38 @@ class UpdateSegmentsBody(BaseModel):
     updates: List[WordTimingPatch] = Field(default_factory=list)
 
 
+class MidiNoteItem(BaseModel):
+    start: float = Field(ge=0.0)
+    end: float
+    midi: int = Field(ge=0, le=127)
+    velocity: int = Field(default=84, ge=1, le=127)
+
+
+class SaveStemMidiBody(BaseModel):
+    notes: List[MidiNoteItem] = Field(default_factory=list)
+    instrument: Optional[str] = None
+
+
+class RenderMidiBody(BaseModel):
+    instrument: str = "piano"
+    pattern: Optional[str] = None
+    notes: Optional[List[MidiNoteItem]] = None
+    start: Optional[float] = Field(default=None, ge=0.0)
+    end: Optional[float] = None
+    stem_id: Optional[str] = None
+    blend_mode: str = "layer"
+    gain_db: float = Field(default=-3.0, ge=-24.0, le=12.0)
+    reverb: float = Field(default=0.2, ge=0.0, le=1.0)
+
+
+class PreviewMidiBody(BaseModel):
+    instrument: str = "piano"
+    notes: List[MidiNoteItem] = Field(default_factory=list)
+    start: float = Field(default=0.0, ge=0.0)
+    end: Optional[float] = None
+    reverb: float = Field(default=0.2, ge=0.0, le=1.0)
+
+
 class ChatBody(BaseModel):
     message: str
     history: List[Dict[str, Any]] = Field(default_factory=list)
@@ -163,6 +195,7 @@ def create_app(
             emit=emit,
             preloaded_timeline=request.get("timeline"),
             preloaded_issues=request.get("issues"),
+            preloaded_profile=request.get("music_profile"),
         )
         return run_chat(
             path=request["path"],
@@ -175,6 +208,7 @@ def create_app(
             llm=client,
             tools=tools,
             emit=emit,
+            profile=request.get("music_profile"),
         )
 
     app = FastAPI(
@@ -614,6 +648,87 @@ def create_app(
             raise HTTPException(404, "stem midi not available")
         return data
 
+    @app.get("/api/midi/instruments")
+    async def list_midi_instruments() -> Dict[str, Any]:
+        return midi_synth.describe_capabilities()
+
+    @app.post("/api/midi/preview")
+    async def preview_midi_endpoint(body: PreviewMidiBody) -> Response:
+        inst = str(body.instrument or "piano").strip().lower()
+        if inst not in midi_synth.INSTRUMENTS:
+            raise HTTPException(400, f"不支持的乐器：{body.instrument}")
+        if not body.notes:
+            raise HTTPException(400, "预听音符不能为空")
+        if body.end is not None and body.end <= body.start:
+            raise HTTPException(400, "预听区间无效：end 必须大于 start")
+        try:
+            wav_bytes, meta = await asyncio.to_thread(
+                midi_synth.render_midi_preview_wav,
+                [n.model_dump() for n in body.notes],
+                instrument=inst,
+                start=body.start,
+                end=body.end,
+                reverb=body.reverb,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "X-Midi-Engine": str(meta.get("engine") or "unknown"),
+                "X-Midi-Fx-Engine": str(meta.get("fx_engine") or "unknown"),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.put("/api/songs/{song_id}/stems/{stem_id}/midi")
+    async def save_stem_midi_endpoint(
+        song_id: str,
+        stem_id: str,
+        body: SaveStemMidiBody,
+    ) -> Dict[str, Any]:
+        _song_or_404(song_id)
+        try:
+            return studio.save_stem_midi(
+                song_id,
+                stem_id,
+                [n.model_dump() for n in body.notes],
+                instrument=body.instrument,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/songs/{song_id}/midi/render")
+    async def render_midi_endpoint(song_id: str, body: RenderMidiBody) -> Dict[str, str]:
+        song = _song_or_404(song_id)
+        if studio.accompaniment_path(song) is None:
+            raise HTTPException(400, "当前歌曲尚未分离伴奏分轨，无法渲染伴奏 MIDI")
+        if body.pattern and body.pattern.strip().lower() not in midi_synth.PATTERNS:
+            raise HTTPException(400, f"不支持的织体模板：{body.pattern}")
+        inst = midi_synth.resolve_instrument(body.instrument, pattern=body.pattern)
+        blend = str(body.blend_mode or "layer").strip().lower()
+        if blend not in midi_synth.BLEND_MODES:
+            raise HTTPException(400, f"不支持的融合模式：{body.blend_mode}")
+        if not body.pattern and not body.notes:
+            raise HTTPException(400, "请提供 notes 音符数组或选择自动编配 pattern")
+        notes_payload = [n.model_dump() for n in body.notes] if body.notes is not None else None
+        job_id = studio.start_midi_edit(
+            song_id,
+            instrument=inst,
+            notes=notes_payload,
+            pattern=body.pattern,
+            start=body.start,
+            end=body.end,
+            stem_id=body.stem_id,
+            blend_mode=blend,
+            gain_db=body.gain_db,
+            reverb=body.reverb,
+        )
+        return {"job_id": job_id}
+
     @app.get("/api/songs/{song_id}/stems/{stem_id}/midi/download")
     async def download_stem_midi(song_id: str, stem_id: str) -> FileResponse:
         song = _song_or_404(song_id)
@@ -655,6 +770,16 @@ def create_app(
             raise HTTPException(409, str(exc)) from exc
         return {"repair_run_id": None, "status": "original"}
 
+    @app.delete("/api/songs/{song_id}/repair-runs")
+    async def clear_repair_runs(song_id: str) -> Dict[str, Any]:
+        try:
+            cleared = studio.clear_history(song_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"cleared": cleared, "repair_run_id": None, "status": "original"}
+
     @app.post("/api/songs/{song_id}/repair-runs/{run_id}/activate")
     async def activate_repair_run(song_id: str, run_id: str) -> Dict[str, Any]:
         try:
@@ -677,11 +802,18 @@ def create_app(
         return FileResponse(path, media_type=media_type, filename=path.name)
 
     # ------------------------------------------------------------------
-    # 编辑助手（增量接入 song-edit Agent：改词 / 改旋律 / 美化 / 分轨 / 混音 / 定位）
+    # 编辑助手（增量接入 song-edit Agent：改词 / 改旋律 / 配方 / 多步 / 分轨 / 混音）
     # ------------------------------------------------------------------
-    @app.post("/api/songs/{song_id}/chat")
-    async def chat_song(song_id: str, body: ChatBody) -> Dict[str, Any]:
+    @app.get("/api/songs/{song_id}/profile")
+    async def get_song_profile(song_id: str) -> Dict[str, Any]:
         song = _song_or_404(song_id)
+        return studio.get_music_profile(song) or {}
+
+    def _prepare_chat_payload(
+        song_id: str,
+        song: Dict[str, Any],
+        body: ChatBody,
+    ) -> tuple[Dict[str, Any], Path]:
         msg = (body.message or "").strip()
         if not msg:
             raise HTTPException(400, "指令不能为空")
@@ -697,8 +829,8 @@ def create_app(
         duration_s = float(song.get("duration") or 0.0)
         sents = song.get("sentencesFixed") or song.get("sentencesOrig") or song.get("sentences") or []
         timeline = sentences_to_timeline(sents, duration_s)
+        music_profile = studio.get_music_profile(song)
 
-        events: List[Dict[str, Any]] = []
         req_payload: Dict[str, Any] = {
             "song_id": song_id,
             "path": str(vocals_path),
@@ -711,15 +843,15 @@ def create_app(
             "gpu": body.gpu if body.gpu is not None else studio.default_gpu,
             "timeline": timeline,
             "issues": song.get("issues") or [],
+            "music_profile": music_profile,
         }
+        return req_payload, vocals_path
 
-        try:
-            plan = await asyncio.to_thread(app.state.agent_runner, req_payload, events.append)
-        except AgentError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(500, f"智能体解析失败：{exc}") from exc
-
+    def _dispatch_chat_plan(
+        song_id: str,
+        vocals_path: Path,
+        plan: Dict[str, Any],
+    ) -> Dict[str, Any]:
         action = str((plan or {}).get("action") or "none")
         say = str((plan or {}).get("say") or "").strip() or "已处理。"
         ui_action: Optional[Dict[str, Any]] = None
@@ -745,9 +877,14 @@ def create_app(
                     ui_action = {"type": "select", "start": round(t0, 3), "end": round(t1, 3)}
                 except Exception as exc:
                     raise HTTPException(400, f"去首尾静音失败：{exc}") from exc
-        elif action in ("lyric", "melody", "beautify", "technique", "stretch", "separate", "mix") and plan.get("execute", True):
+        elif (
+            action in ("lyric", "melody", "beautify", "technique", "stretch", "midi", "recipe", "multi", "separate", "mix")
+            and plan.get("execute", True)
+        ):
             job_id = studio.start_agent_action(song_id, plan)
             iv = plan.get("interval")
+            if not iv and action == "multi":
+                iv = next((s.get("interval") for s in (plan.get("steps") or []) if s.get("interval")), None)
             if iv and len(iv) == 2:
                 ui_action = {"type": "select", "start": float(iv[0]), "end": float(iv[1])}
 
@@ -756,8 +893,80 @@ def create_app(
             "plan": plan,
             "job_id": job_id,
             "ui_action": ui_action,
-            "events": events,
         }
+
+    @app.post("/api/songs/{song_id}/chat")
+    async def chat_song(song_id: str, body: ChatBody) -> Dict[str, Any]:
+        song = _song_or_404(song_id)
+        req_payload, vocals_path = _prepare_chat_payload(song_id, song, body)
+        events: List[Dict[str, Any]] = []
+        try:
+            plan = await asyncio.to_thread(app.state.agent_runner, req_payload, events.append)
+        except AgentError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(500, f"智能体解析失败：{exc}") from exc
+
+        res = _dispatch_chat_plan(song_id, vocals_path, plan)
+        res["events"] = events
+        return res
+
+    @app.post("/api/songs/{song_id}/chat/stream")
+    async def chat_song_stream(song_id: str, body: ChatBody) -> StreamingResponse:
+        song = _song_or_404(song_id)
+        req_payload, vocals_path = _prepare_chat_payload(song_id, song, body)
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Optional[tuple[str, Dict[str, Any]]]] = asyncio.Queue()
+
+        def emit(ev: Dict[str, Any]) -> None:
+            etype = str((ev or {}).get("type") or "status")
+            loop.call_soon_threadsafe(queue.put_nowait, (etype, ev))
+
+        def _worker() -> None:
+            try:
+                plan = app.state.agent_runner(req_payload, emit)
+                loop.call_soon_threadsafe(queue.put_nowait, ("__plan_ready", plan))
+            except AgentError as exc:
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", {"message": str(exc)}))
+            except Exception as exc:
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", {"message": f"智能体解析失败：{exc}"}))
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        async def event_stream():
+            task = asyncio.create_task(asyncio.to_thread(_worker))
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    etype, data = item
+                    if etype == "__plan_ready":
+                        try:
+                            res = _dispatch_chat_plan(song_id, vocals_path, data)
+                            payload = json.dumps(res, ensure_ascii=False)
+                            yield f"event: done\ndata: {payload}\n\n"
+                        except HTTPException as exc:
+                            err = json.dumps({"message": str(exc.detail)}, ensure_ascii=False)
+                            yield f"event: error\ndata: {err}\n\n"
+                        except Exception as exc:
+                            err = json.dumps({"message": f"调度执行失败：{exc}"}, ensure_ascii=False)
+                            yield f"event: error\ndata: {err}\n\n"
+                        continue
+                    payload = json.dumps(data, ensure_ascii=False)
+                    yield f"event: {etype}\ndata: {payload}\n\n"
+            finally:
+                if task.done():
+                    try:
+                        await task
+                    except Exception:
+                        pass
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # ------------------------------------------------------------------
     # 静态 SPA 托管（正式部署同端口服务 frontend/dist + /api）

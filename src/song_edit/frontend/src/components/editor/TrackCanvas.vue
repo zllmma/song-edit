@@ -1,11 +1,28 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { stemMidiDownloadUrl, type WordTimingPatch } from '@/api/client'
-import { hexAlpha, issueBucket, issueColor, issueMatchesChip, type StemMidiData } from '@/api/types'
+import { hexAlpha, issueBucket, issueColor, issueMatchesChip, type MidiNote, type StemMidiData } from '@/api/types'
 import { buildNoteBlobs, type TimelineSelection } from '@/utils/lyrics'
+import { detectF0DiffRanges, mergeTimeRanges } from '@/utils/f0Compare'
+import { triggerNote } from '@/utils/midiAudioPreview'
 import { makeTimeMapper, mapIssueTimes } from '@/utils/timeMap'
 import { useSongStore } from '@/stores/song'
 import { usePlayerStore } from '@/stores/player'
+
+const props = withDefaults(
+  defineProps<{
+    midiEditMode?: boolean
+    midiInstrument?: string
+  }>(),
+  {
+    midiEditMode: false,
+    midiInstrument: 'piano',
+  },
+)
+
+const emit = defineEmits<{
+  'midi-notes-commit': [stemId: string, prevNotes: MidiNote[], nextNotes: MidiNote[]]
+}>()
 
 const song = useSongStore()
 const player = usePlayerStore()
@@ -141,6 +158,30 @@ type WordEdgeGesture = {
   wordText: string
   syncSelection: boolean
 }
+type MidiMoveGesture = {
+  mode: 'midi-move'
+  pointerId: number
+  stemId: string
+  noteIdx: number
+  isDrum: boolean
+  origNotes: MidiNote[]
+  anchorTime: number
+  origStart: number
+  origEnd: number
+  origMidi: number
+  lastPreviewMidi: number
+  moved: boolean
+}
+type MidiResizeGesture = {
+  mode: 'midi-resize'
+  pointerId: number
+  stemId: string
+  noteIdx: number
+  origNotes: MidiNote[]
+  origStart: number
+  origEnd: number
+  moved: boolean
+}
 type HoverWordEdge = {
   flatIdx: number
   edge: 'start' | 'end'
@@ -149,14 +190,15 @@ type HoverWordEdge = {
   start: number
   end: number
 }
-let gesture: PanGesture | RangeGesture | LyricRangeGesture | ResizeGesture | WordEdgeGesture | null = null
+let gesture: PanGesture | RangeGesture | LyricRangeGesture | ResizeGesture | WordEdgeGesture | MidiMoveGesture | MidiResizeGesture | null = null
 let lastLyricAnchor: TimedWordRef | null = null
 let lastLyricTap: { at: number; sentenceIndex: number } | null = null
 let edgePanRaf = 0
 let lastClientX = 0
 let lastClientY = 0
-const hoverCursor = ref<'ew-resize' | 'lyric' | null>(null)
+const hoverCursor = ref<'ew-resize' | 'lyric' | 'grab' | null>(null)
 const hoverWordEdge = ref<HoverWordEdge | null>(null)
+const selectedMidiIdx = ref<number | null>(null)
 
 const selectionRect = computed(() => {
   const selection = player.timelineSelection
@@ -235,6 +277,7 @@ const activeMidiDownloadUrl = computed(() => {
 watch(
   [() => player.selectedStemId, () => player.variant],
   async ([stemId, variant], [prevStemId]) => {
+    selectedMidiIdx.value = null
     const s = activeStem.value
     if (variant === 'orig' && stemId && s && isInstrumentalStem.value) {
       const data = await song.ensureStemMidi(s.id)
@@ -253,6 +296,18 @@ watch(
   },
 )
 const hzToMidi = (hz: number) => (hz > 0 ? 69 + 12 * Math.log2(hz / 440) : NaN)
+
+const f0DiffRanges = computed<Array<[number, number]>>(() => {
+  const d = song.song
+  if (!d || !d.f0Orig?.hz?.length || !d.f0Fixed?.hz?.length) return []
+  return detectF0DiffRanges(
+    d.f0Orig.hz,
+    d.f0Orig.hopSec,
+    d.f0Fixed.hz,
+    d.f0Fixed.hopSec,
+    viewToOriginalTime.value,
+  )
+})
 const SENTENCE_TEMPO_TYPES = new Set(['节奏偏快', '节奏偏慢'])
 const WORD_RHYTHM_TYPES = new Set(['节奏抢拍', '节奏拖拍'])
 function isSentenceTempo(iss: { type: string }) {
@@ -525,7 +580,8 @@ function drawMidiPianoRoll(
     paint.beginPath()
     paint.rect(left, 0, Math.max(0, w - left), contentH)
     paint.clip()
-    for (const n of notes) {
+    for (let ni = 0; ni < notes.length; ni++) {
+      const n = notes[ni]!
       if (n.end < t0 || n.start > t1) continue
       const lane = laneByMidi.get(n.midi) ?? laneByMidi.get(38)!
       const yMid = padY + lane.idx * laneH + laneH / 2
@@ -535,13 +591,14 @@ function drawMidiPianoRoll(
       const bh = Math.min(20, Math.max(10, laneH * 0.42))
       const velAlpha = 0.35 + (Math.max(0, Math.min(127, n.velocity)) / 127) * 0.6
       const active = now >= n.start && now <= n.end
+      const isSelected = Boolean(props.midiEditMode && selectedMidiIdx.value === ni)
       paint.beginPath()
       if (typeof paint.roundRect === 'function') paint.roundRect(x1, yMid - bh / 2, bw, bh, 4)
       else paint.rect(x1, yMid - bh / 2, bw, bh)
       paint.fillStyle = hexAlpha(lane.color, active ? 0.95 : velAlpha)
       paint.fill()
-      paint.strokeStyle = active ? '#ffffff' : hexAlpha(lane.color, 0.95)
-      paint.lineWidth = active ? 1.8 : 1
+      paint.strokeStyle = active ? '#ffffff' : isSelected ? '#231773' : hexAlpha(lane.color, 0.95)
+      paint.lineWidth = active || isSelected ? 2 : 1
       paint.stroke()
     }
     paint.restore()
@@ -604,7 +661,8 @@ function drawMidiPianoRoll(
   paint.font = '10px "PingFang SC","Microsoft YaHei",sans-serif'
 
   const barH = Math.max(5, Math.min(18, pxPerSemi * 0.84))
-  for (const n of notes) {
+  for (let ni = 0; ni < notes.length; ni++) {
+    const n = notes[ni]!
     if (n.end < t0 || n.start > t1) continue
     if (n.midi < player.midiMin - 1 || n.midi > player.midiMax + 1) continue
     const x1 = xOf(n.start, left)
@@ -613,14 +671,15 @@ function drawMidiPianoRoll(
     const yMid = yOfMidi(n.midi)
     const velAlpha = 0.30 + (Math.max(0, Math.min(127, n.velocity)) / 127) * 0.62
     const active = now >= n.start && now <= n.end
+    const isSelected = Boolean(props.midiEditMode && selectedMidiIdx.value === ni)
 
     paint.beginPath()
     if (typeof paint.roundRect === 'function') paint.roundRect(x1, yMid - barH / 2, bw, barH, 3)
     else paint.rect(x1, yMid - barH / 2, bw, barH)
     paint.fillStyle = hexAlpha(accent, active ? 0.96 : velAlpha)
     paint.fill()
-    paint.strokeStyle = active ? '#ffffff' : hexAlpha(accent, 0.92)
-    paint.lineWidth = active ? 1.6 : 1
+    paint.strokeStyle = active ? '#ffffff' : isSelected ? '#1b1163' : hexAlpha(accent, 0.92)
+    paint.lineWidth = active || isSelected ? 2 : 1
     paint.stroke()
 
     if (bw >= 26 && barH >= 9) {
@@ -1076,16 +1135,23 @@ function paintVocalScene(
     const nMels = mel.nMels
     const plotW = Math.max(1, Math.floor(w - left))
     const melFixed = songData.melFixed
-    const comparing = player.variant === 'fixed' && song.issues.some((i) => i.fixed)
-    const audioRanges = comparing
+    const melComparing =
+      player.variant === 'fixed' &&
+      (song.issues.some((i) => i.fixed) ||
+        Boolean(melFixed?.regions?.length) ||
+        song.editedRegions.length > 0 ||
+        song.hasVocalEdits)
+    const audioRanges = melComparing
       ? (melFixed?.regions?.length
           ? melFixed.regions
-          : song.issues
-              .filter((i) => i.fixed && (i.category === 'timbre' || i.category === 'rhythm'))
-              .map((i) => {
-                const r = issueTimes(i)
-                return [r.start, r.end] as [number, number]
-              }))
+          : song.editedRegions.length
+            ? song.editedRegions
+            : song.issues
+                .filter((i) => i.fixed && (i.category === 'timbre' || i.category === 'rhythm'))
+                .map((i) => {
+                  const r = issueTimes(i)
+                  return [r.start, r.end] as [number, number]
+                }))
       : []
 
     if (!melCanvas) melCanvas = document.createElement('canvas')
@@ -1159,7 +1225,7 @@ function paintVocalScene(
     paint.fillStyle = '#9aa1b5'
     paint.font = '11px sans-serif'
     paint.textAlign = 'left'
-    paint.fillText(comparing && audioRanges.length ? 'Mel  绿条=已重算修过的列' : 'Mel', 8, melTop + 14)
+    paint.fillText(melComparing && audioRanges.length ? 'Mel  绿条=已重算修过的列' : 'Mel', 8, melTop + 14)
   }
 
   if (showF0) {
@@ -1267,15 +1333,12 @@ function paintVocalScene(
   const fixedHz = songData.f0Fixed.hz
   const fixedHop = songData.f0Fixed.hopSec
   const anyFixed = song.issues.some((i) => i.fixed)
-  const comparing = anyFixed && player.variant === 'fixed'
-  const workHz = comparing ? fixedHz : origHz
-  const workHop = comparing ? fixedHop : origHop
   const stretchSents = new Set<number>()
   const stretchFixedRanges: Array<[number, number]> = []
   const sentenceTempoFixed = new Set(
     song.issues.filter((i) => i.fixed && isSentenceTempo(i)).map((i) => i.sentenceIndex),
   )
-  if (comparing && songData.sentencesFixed?.length) {
+  if (player.variant === 'fixed' && songData.sentencesFixed?.length) {
     const nSent = Math.min(songData.sentences.length, songData.sentencesFixed.length)
     for (let si = 0; si < nSent; si++) {
       const origS = songData.sentences[si]!
@@ -1289,19 +1352,25 @@ function paintVocalScene(
       }
     }
   }
-  const greenRanges: Array<[number, number]> = [...stretchFixedRanges]
-  if (comparing) {
+  const fixedIssueF0Ranges: Array<[number, number]> = []
+  if (player.variant === 'fixed') {
     for (const iss of song.issues) {
       if (!iss.fixed || isRhythmCaption(iss)) continue
       if (issueLayer(iss) !== 'f0') continue
-      let a = iss.start
-      let b = iss.end
       const mapped = issueTimes(iss)
-      a = mapped.start
-      b = mapped.end
-      greenRanges.push([a, b])
+      fixedIssueF0Ranges.push([mapped.start, mapped.end])
     }
   }
+  const editedF0Ranges = mergeTimeRanges([
+    ...song.editedRegions,
+    ...stretchFixedRanges,
+    ...fixedIssueF0Ranges,
+    ...f0DiffRanges.value,
+  ])
+  const anyEdited = anyFixed || song.hasVocalEdits || editedF0Ranges.length > 0
+  const comparing = anyEdited && player.variant === 'fixed'
+  const workHz = comparing && fixedHz.length ? fixedHz : origHz
+  const workHop = comparing && fixedHz.length ? fixedHop : origHop
   const pxPerSemi = Math.max(1, f0H - 16) / Math.max(1e-6, player.midiMax - player.midiMin)
 
   function energyAt(t: number) {
@@ -1461,28 +1530,48 @@ function paintVocalScene(
     start: number,
     end: number,
     fill: string,
+    srcOf?: (t: number) => number,
   ) {
+    if (!a.length || !b.length) return
     const i0 = Math.max(0, Math.floor(start / aHop))
     const i1 = Math.min(a.length - 1, Math.ceil(end / aHop))
-    const top: Array<{ x: number; y: number }> = []
-    const bot: Array<{ x: number; y: number }> = []
+    const srcT = srcOf ?? ((t: number) => t)
+    const maxGap = Math.max(1, Math.round(0.04 / aHop))
+    let top: Array<{ x: number; y: number }> = []
+    let bot: Array<{ x: number; y: number }> = []
+    let lastIdx = -999
+
+    const flush = () => {
+      if (top.length < 2) {
+        top = []
+        bot = []
+        return
+      }
+      paint.beginPath()
+      paint.moveTo(top[0]!.x, top[0]!.y)
+      for (const p of top) paint.lineTo(p.x, p.y)
+      for (let k = bot.length - 1; k >= 0; k--) paint.lineTo(bot[k]!.x, bot[k]!.y)
+      paint.closePath()
+      paint.fillStyle = fill
+      paint.fill()
+      top = []
+      bot = []
+    }
+
     for (let i = i0; i <= i1; i++) {
       const t = i * aHop
       const ma = hzToMidi(a[i]!)
-      const bi = Math.max(0, Math.min(b.length - 1, Math.round(t / bHop)))
+      const bi = Math.max(0, Math.min(b.length - 1, Math.round(srcT(t) / bHop)))
       const mb = hzToMidi(b[bi]!)
-      if (!Number.isFinite(ma) || !Number.isFinite(mb)) continue
+      if (!Number.isFinite(ma) || !Number.isFinite(mb) || Math.abs(ma - mb) > 24) {
+        if (top.length && i - lastIdx > maxGap) flush()
+        continue
+      }
       top.push({ x: xOf(t, left), y: yMidi(ma) })
       bot.push({ x: xOf(t, left), y: yMidi(mb) })
+      lastIdx = i
     }
-    if (top.length < 2) return
-    paint.beginPath()
-    paint.moveTo(top[0]!.x, top[0]!.y)
-    for (const p of top) paint.lineTo(p.x, p.y)
-    for (let i = bot.length - 1; i >= 0; i--) paint.lineTo(bot[i]!.x, bot[i]!.y)
-    paint.closePath()
-    paint.fillStyle = fill
-    paint.fill()
+    flush()
   }
 
   function drawVArrow(x: number, y0: number, y1: number, color: string, label: string) {
@@ -1564,25 +1653,105 @@ function paintVocalScene(
     if (comparing) {
       const view0 = t0 - 0.05
       const view1 = t1 + 0.05
-      for (const [a, b] of complementRanges(view0, view1, greenRanges)) {
-        strokeAlongF0(fixedHz, fixedHop, a, b, '#a85b2a', 1.8, 0.95)
-      }
-      for (const [a, b] of stretchFixedRanges) {
+
+      // 1) 编辑片段高亮底带与顶部绿条提示
+      paint.save()
+      paint.beginPath()
+      paint.rect(left, f0Top, Math.max(0, w - left), f0H)
+      paint.clip()
+      for (const [a, b] of editedF0Ranges) {
         const s = Math.max(a, view0)
         const e = Math.min(b, view1)
-        if (e > s) strokeAlongF0(origHz, origHop, s, e, '#a85b2a', 1.8, 0.9, undefined, toOrig)
+        if (e <= s) continue
+        const x1 = xOf(s, left)
+        const x2 = xOf(e, left)
+        paint.fillStyle = 'rgba(21, 128, 61, 0.06)'
+        paint.fillRect(x1, f0Top, Math.max(2, x2 - x1), f0H)
+        paint.fillStyle = 'rgba(21, 128, 61, 0.55)'
+        paint.fillRect(x1, f0Top, Math.max(2, x2 - x1), 3)
+        paint.strokeStyle = 'rgba(21, 128, 61, 0.30)'
+        paint.lineWidth = 1
+        paint.setLineDash([3, 3])
+        if (a >= view0 && a <= view1) {
+          const xa = xOf(a, left)
+          paint.beginPath()
+          paint.moveTo(xa, f0Top)
+          paint.lineTo(xa, f0Bottom)
+          paint.stroke()
+        }
+        if (b >= view0 && b <= view1) {
+          const xb = xOf(b, left)
+          paint.beginPath()
+          paint.moveTo(xb, f0Top)
+          paint.lineTo(xb, f0Bottom)
+          paint.stroke()
+        }
+        paint.setLineDash([])
       }
-      for (const [a, b] of mergeRanges(greenRanges)) {
+      paint.restore()
+
+      // 2) 未修改区间画原曲线（橙实线）
+      for (const [a, b] of complementRanges(view0, view1, editedF0Ranges)) {
+        if (fixedHz.length) {
+          strokeAlongF0(fixedHz, fixedHop, a, b, '#a85b2a', 1.7, 0.92)
+        } else {
+          strokeAlongF0(origHz, origHop, a, b, '#a85b2a', 1.7, 0.92, undefined, toOrig)
+        }
+      }
+
+      // 3) 编辑片段内同屏对比：差值带 + 改前橙虚线 + 改后绿实线
+      for (const [a, b] of editedF0Ranges) {
         const s = Math.max(a, view0)
         const e = Math.min(b, view1)
-        if (e > s) strokeAlongF0(fixedHz, fixedHop, s, e, '#23785f', 2.2, 0.95)
+        if (e <= s) continue
+        if (fixedHz.length) {
+          fillBetweenF0(fixedHz, fixedHop, origHz, origHop, s, e, 'rgba(21, 128, 61, 0.14)', toOrig)
+        }
+        strokeAlongF0(origHz, origHop, s, e, '#d97706', 1.7, 0.82, [5, 3], toOrig)
+        if (fixedHz.length) {
+          strokeAlongF0(fixedHz, fixedHop, s, e, '#15803d', 2.3, 0.98)
+        }
       }
-      paint.font = '11px sans-serif'
+
+      // 4) 左上角对比图例
+      const ly = f0Top + (split ? 24 : 14)
+      let lx = left + 8
+      paint.save()
+      paint.font = '11px "PingFang SC","Noto Sans CJK SC",sans-serif'
       paint.textAlign = 'left'
+      paint.textBaseline = 'middle'
+
+      paint.strokeStyle = '#d97706'
+      paint.lineWidth = 1.7
+      paint.setLineDash([4, 2])
+      paint.beginPath()
+      paint.moveTo(lx, ly)
+      paint.lineTo(lx + 16, ly)
+      paint.stroke()
+      paint.setLineDash([])
+      paint.fillStyle = '#b45309'
+      paint.fillText('改前 F0', lx + 20, ly)
+      lx += 72
+
+      paint.strokeStyle = '#15803d'
+      paint.lineWidth = 2.3
+      paint.beginPath()
+      paint.moveTo(lx, ly)
+      paint.lineTo(lx + 16, ly)
+      paint.stroke()
+      paint.fillStyle = '#15803d'
+      paint.fillText('改后 F0', lx + 20, ly)
+      lx += 72
+
+      paint.strokeStyle = '#a85b2a'
+      paint.lineWidth = 1.7
+      paint.beginPath()
+      paint.moveTo(lx, ly)
+      paint.lineTo(lx + 14, ly)
+      paint.stroke()
       paint.fillStyle = '#a85b2a'
-      paint.fillText('橙 = 原曲线（平移后仍画橙）', left + 8, f0Top + (split ? 28 : 16))
-      paint.fillStyle = '#23785f'
-      paint.fillText('绿 = 真正改过形的', left + 188, f0Top + (split ? 28 : 16))
+      paint.fillText('未改片段', lx + 18, ly)
+      paint.restore()
     } else {
       strokeAlongF0(
         workHz,
@@ -1633,12 +1802,7 @@ function paintVocalScene(
       const span = voicedMid(workHz, workHop, tStart, tEnd)
       if (!span || span.ratio < 0.35) continue
       const blobW = Math.max(2.4, 0.22 * pxPerSemi)
-      if (iss.fixed) {
-        if (comparing) {
-          strokeAlongF0(origHz, origHop, tStart, tEnd, '#a85b2a', 1.4, 0.55, [4, 3], toOrig)
-          strokeAlongF0(fixedHz, fixedHop, tStart, tEnd, '#23785f', 2.2, 0.9)
-        }
-      } else {
+      if (!iss.fixed) {
         strokeAlongF0(workHz, workHop, tStart, tEnd, color, blobW + (selected ? 1.2 : 0.4), selected ? 0.38 : 0.22)
         strokeAlongF0(workHz, workHop, tStart, tEnd, selected ? '#302956' : color, Math.max(1.6, blobW * 0.35), 0.95, techDash)
       }
@@ -1840,6 +2004,90 @@ const cachedTimedWords = computed<TimedWordRef[]>(() => {
   return out
 })
 
+function snapMidiTime(t: number, altFree = false): number {
+  if (altFree) return Math.max(0, Number(t.toFixed(4)))
+  const bpm = song.song?.bpm || 120
+  const grid = 15 / Math.max(30, bpm) // 1/4 拍（十六分音符）网格
+  if (grid * player.pxPerSec < 8) return Math.max(0, Number(t.toFixed(4)))
+  return Math.max(0, Number((Math.round(t / grid) * grid).toFixed(4)))
+}
+
+function midiPitchAtClientY(clientY: number, rect: DOMRect, isDrum: boolean): number {
+  const contentH = Math.max(40, rect.height - LYRIC_LANE_H)
+  const localY = clientY - rect.top
+  if (isDrum) {
+    const padY = 18
+    const usableH = Math.max(40, contentH - padY * 2)
+    const laneH = usableH / DRUM_LANES.length
+    const idx = Math.max(0, Math.min(DRUM_LANES.length - 1, Math.floor((localY - padY) / laneH)))
+    return DRUM_LANES[idx]!.midi
+  }
+  const span = Math.max(1e-6, player.midiMax - player.midiMin)
+  const raw = player.midiMin + ((contentH - 8 - localY) / Math.max(1, contentH - 16)) * span
+  return Math.max(0, Math.min(127, Math.round(raw)))
+}
+
+function hitMidiNote(
+  clientX: number,
+  clientY: number,
+  rect: DOMRect,
+): { idx: number; kind: 'move' | 'resize'; note: MidiNote; isDrum: boolean; stemId: string } | null {
+  if (!isInstrumentalStem.value || !props.midiEditMode || player.pointerMode === 'pan') return null
+  const stem = activeStem.value
+  const midiData = activeStemMidi.value
+  if (!stem || !midiData) return null
+  const contentH = rect.height - LYRIC_LANE_H
+  const localY = clientY - rect.top
+  const localX = clientX - rect.left
+  if (localY < 0 || localY >= contentH || localX < AXIS_GUTTER) return null
+
+  const isDrum = Boolean(midiData.is_drum || stem.kind.toLowerCase() === 'drums' || stem.kind.toLowerCase() === 'percussion')
+  const notes = midiData.notes ?? []
+  if (isDrum) {
+    const padY = 18
+    const usableH = Math.max(40, contentH - padY * 2)
+    const laneH = usableH / DRUM_LANES.length
+    const laneByMidi = new Map<number, number>()
+    DRUM_LANES.forEach((lane, i) => laneByMidi.set(lane.midi, i))
+    for (let i = notes.length - 1; i >= 0; i--) {
+      const n = notes[i]!
+      if (n.end < player.viewStart || n.start > player.viewEnd) continue
+      const laneIdx = laneByMidi.get(n.midi) ?? laneByMidi.get(38)!
+      const yMid = padY + laneIdx * laneH + laneH / 2
+      const x1 = xOf(n.start, AXIS_GUTTER)
+      const x2 = x1 + Math.max(7, xOf(n.end, AXIS_GUTTER) - x1)
+      const bh = Math.min(20, Math.max(10, laneH * 0.42))
+      if (localX >= x1 - 2 && localX <= x2 + 4 && Math.abs(localY - yMid) <= bh / 2 + 3) {
+        return { idx: i, kind: Math.abs(localX - x2) <= 5 ? 'resize' : 'move', note: n, isDrum: true, stemId: stem.id }
+      }
+    }
+    return null
+  }
+
+  const span = Math.max(1e-6, player.midiMax - player.midiMin)
+  const pxPerSemi = Math.max(1, contentH - 16) / span
+  const yOfMidi = (m: number) => contentH - 8 - ((m - player.midiMin) / span) * Math.max(1, contentH - 16)
+  const barH = Math.max(5, Math.min(18, pxPerSemi * 0.84))
+  for (let i = notes.length - 1; i >= 0; i--) {
+    const n = notes[i]!
+    if (n.end < player.viewStart || n.start > player.viewEnd) continue
+    const x1 = xOf(n.start, AXIS_GUTTER)
+    const x2 = x1 + Math.max(4, xOf(n.end, AXIS_GUTTER) - x1)
+    const yMid = yOfMidi(n.midi)
+    if (localX >= x1 - 2 && localX <= x2 + 4 && Math.abs(localY - yMid) <= Math.max(5, barH / 2 + 2)) {
+      const edgePx = Math.min(6, Math.max(3, (x2 - x1) * 0.3))
+      return {
+        idx: i,
+        kind: Math.abs(localX - x2) <= edgePx ? 'resize' : 'move',
+        note: n,
+        isDrum: false,
+        stemId: stem.id,
+      }
+    }
+  }
+  return null
+}
+
 function hitWordEdge(
   clientX: number,
   clientY: number,
@@ -1958,9 +2206,49 @@ function buildWordEdgePatches(g: WordEdgeGesture, nextTime: number): WordTimingP
   return patches
 }
 
-function applySelectionForPointer(clientX: number, clientY: number, rect: DOMRect) {
+function applySelectionForPointer(clientX: number, clientY: number, rect: DOMRect, altKey = false) {
   if (!gesture || gesture.mode === 'pan') return
   const t = timeAtClientX(clientX, rect)
+  if (gesture.mode === 'midi-move') {
+    const dt = t - gesture.anchorTime
+    const dur = Math.max(0.04, gesture.origEnd - gesture.origStart)
+    const maxDur = song.song?.duration ?? 3600
+    const rawStart = Math.max(0, Math.min(maxDur - dur, gesture.origStart + dt))
+    const nextStart = snapMidiTime(rawStart, altKey)
+    const nextEnd = Number((nextStart + dur).toFixed(4))
+    const nextMidi = midiPitchAtClientY(clientY, rect, gesture.isDrum)
+    if (
+      Math.abs(nextStart - gesture.origStart) > 1e-4 ||
+      nextMidi !== gesture.origMidi
+    ) {
+      gesture.moved = true
+    }
+    if (nextMidi !== gesture.lastPreviewMidi) {
+      gesture.lastPreviewMidi = nextMidi
+      triggerNote(nextMidi, gesture.origNotes[gesture.noteIdx]?.velocity ?? 88, 0.16, props.midiInstrument)
+    }
+    const noteIdx = gesture.noteIdx
+    const updated = gesture.origNotes.map((n, i) =>
+      i === noteIdx ? { ...n, start: nextStart, end: nextEnd, midi: nextMidi } : n,
+    )
+    song.setStemMidiNotes(gesture.stemId, updated, false)
+    sceneDirty = true
+    scheduleDraw()
+    return
+  }
+  if (gesture.mode === 'midi-resize') {
+    const snappedEnd = snapMidiTime(t, altKey)
+    const nextEnd = Math.max(Number((gesture.origStart + 0.05).toFixed(4)), snappedEnd)
+    if (Math.abs(nextEnd - gesture.origEnd) > 1e-4) gesture.moved = true
+    const noteIdx = gesture.noteIdx
+    const updated = gesture.origNotes.map((n, i) =>
+      i === noteIdx ? { ...n, end: nextEnd } : n,
+    )
+    song.setStemMidiNotes(gesture.stemId, updated, false)
+    sceneDirty = true
+    scheduleDraw()
+    return
+  }
   if (gesture.mode === 'word-edge') {
     const clamped = Number(Math.max(gesture.minTime, Math.min(gesture.maxTime, t)).toFixed(3))
     const patches = buildWordEdgePatches(gesture, clamped)
@@ -2058,6 +2346,52 @@ function onDown(e: PointerEvent) {
   el.focus({ preventScroll: true })
   lastClientX = e.clientX
   lastClientY = e.clientY
+
+  // 0) 伴奏钢琴卷帘编辑模式：单击/拖动/拉伸音符
+  if (!pan && !inLyric && isInstrumentalStem.value && props.midiEditMode) {
+    const hit = hitMidiNote(e.clientX, e.clientY, rect)
+    if (hit) {
+      selectedMidiIdx.value = hit.idx
+      triggerNote(hit.note.midi, hit.note.velocity, 0.18, props.midiInstrument)
+      const origNotes = (activeStemMidi.value?.notes ?? []).map((n) => ({ ...n }))
+      el.setPointerCapture(e.pointerId)
+      if (hit.kind === 'resize') {
+        gesture = {
+          mode: 'midi-resize',
+          pointerId: e.pointerId,
+          stemId: hit.stemId,
+          noteIdx: hit.idx,
+          origNotes,
+          origStart: hit.note.start,
+          origEnd: hit.note.end,
+          moved: false,
+        }
+      } else {
+        gesture = {
+          mode: 'midi-move',
+          pointerId: e.pointerId,
+          stemId: hit.stemId,
+          noteIdx: hit.idx,
+          isDrum: hit.isDrum,
+          origNotes,
+          anchorTime: timeAtClientX(e.clientX, rect),
+          origStart: hit.note.start,
+          origEnd: hit.note.end,
+          origMidi: hit.note.midi,
+          lastPreviewMidi: hit.note.midi,
+          moved: false,
+        }
+      }
+      sceneDirty = true
+      scheduleDraw()
+      return
+    }
+    if (selectedMidiIdx.value != null) {
+      selectedMidiIdx.value = null
+      sceneDirty = true
+      scheduleDraw()
+    }
+  }
 
   // 1) 下方歌词带单字起止线：优先命中最靠近鼠标的单字边界（拖动直接调整该字起止）
   if (!pan && inLyric) {
@@ -2234,6 +2568,13 @@ function onMove(e: PointerEvent) {
       hoverWordEdge.value = null
       scheduleDraw()
     }
+    if (isInstrumentalStem.value && props.midiEditMode) {
+      const midiHit = hitMidiNote(e.clientX, e.clientY, rect)
+      if (midiHit) {
+        hoverCursor.value = midiHit.kind === 'resize' ? 'ew-resize' : 'grab'
+        return
+      }
+    }
     if (hitSelectionEdge(e.clientX, rect)) {
       hoverCursor.value = 'ew-resize'
     } else if (isInLyricLane(e.clientY, rect) && player.pxPerSec >= WORD_DETAIL_MIN_PX) {
@@ -2255,7 +2596,7 @@ function onMove(e: PointerEvent) {
     if (!gesture.moved && Math.abs(e.clientX - gesture.startX) < DRAG_THRESHOLD_PX) return
     gesture.moved = true
   }
-  applySelectionForPointer(e.clientX, e.clientY, rect)
+  applySelectionForPointer(e.clientX, e.clientY, rect, e.altKey)
   ensureEdgePan()
 }
 
@@ -2268,6 +2609,22 @@ function onUp(e: PointerEvent) {
   if (completed.mode !== 'pan') onMove(e)
   gesture = null
   if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId)
+
+  if (completed.mode === 'midi-move' || completed.mode === 'midi-resize') {
+    const editedNote = activeStemMidi.value?.notes?.[completed.noteIdx]
+    const sorted = [...(activeStemMidi.value?.notes ?? [])].sort((a, b) => a.start - b.start || a.midi - b.midi)
+    song.setStemMidiNotes(completed.stemId, sorted, true)
+    if (editedNote) {
+      const nextIdx = sorted.indexOf(editedNote)
+      selectedMidiIdx.value = nextIdx >= 0 ? nextIdx : null
+    }
+    sceneDirty = true
+    scheduleDraw()
+    if (completed.moved) {
+      emit('midi-notes-commit', completed.stemId, completed.origNotes, sorted.map((n) => ({ ...n })))
+    }
+    return
+  }
 
   if (completed.mode === 'word-edge') {
     const patches = completed.lastPatches
@@ -2322,7 +2679,11 @@ function onUp(e: PointerEvent) {
 function onCancel(e: PointerEvent) {
   if (!gesture || gesture.pointerId !== e.pointerId) return
   stopEdgePan()
-  if (gesture.mode === 'word-edge') {
+  if (gesture.mode === 'midi-move' || gesture.mode === 'midi-resize') {
+    song.setStemMidiNotes(gesture.stemId, gesture.origNotes, true)
+    sceneDirty = true
+    scheduleDraw()
+  } else if (gesture.mode === 'word-edge') {
     song.applyWordTimingPatches(gesture.variant, gesture.origSnapshot)
     if (gesture.syncSelection && gesture.origSnapshot[0]) {
       player.selectTimeRange(gesture.origSnapshot[0].start, gesture.origSnapshot[0].end)
@@ -2339,11 +2700,78 @@ function onCancel(e: PointerEvent) {
   gesture = null
 }
 
+function onDblClick(e: MouseEvent) {
+  const el = canvas.value
+  if (!el || !isInstrumentalStem.value || !props.midiEditMode) return
+  const stem = activeStem.value
+  const midiData = activeStemMidi.value
+  if (!stem || !midiData) return
+  const rect = el.getBoundingClientRect()
+  if (isInLyricLane(e.clientY, rect) || e.clientX < rect.left + AXIS_GUTTER) return
+  if (hitMidiNote(e.clientX, e.clientY, rect)) return
+
+  const isDrum = Boolean(midiData.is_drum || stem.kind.toLowerCase() === 'drums' || stem.kind.toLowerCase() === 'percussion')
+  const start = snapMidiTime(timeAtClientX(e.clientX, rect), e.altKey)
+  const dur = Math.max(0.12, Math.min(1.0, 30 / Math.max(30, song.song?.bpm || 120)))
+  const end = Number((start + dur).toFixed(4))
+  const midi = midiPitchAtClientY(e.clientY, rect, isDrum)
+  const prevNotes = midiData.notes.map((n) => ({ ...n }))
+  const newNote: MidiNote = { start, end, midi, velocity: 88 }
+  const nextNotes = [...prevNotes, newNote].sort((a, b) => a.start - b.start || a.midi - b.midi)
+  song.setStemMidiNotes(stem.id, nextNotes, true)
+  selectedMidiIdx.value = nextNotes.indexOf(newNote)
+  triggerNote(midi, 88, Math.min(0.35, dur), props.midiInstrument)
+  sceneDirty = true
+  scheduleDraw()
+  emit('midi-notes-commit', stem.id, prevNotes, nextNotes.map((n) => ({ ...n })))
+}
+
+function onContextMenu(e: MouseEvent) {
+  const el = canvas.value
+  if (!el || !isInstrumentalStem.value || !props.midiEditMode) return
+  const rect = el.getBoundingClientRect()
+  const hit = hitMidiNote(e.clientX, e.clientY, rect)
+  if (!hit) return
+  e.preventDefault()
+  const prevNotes = (activeStemMidi.value?.notes ?? []).map((n) => ({ ...n }))
+  const nextNotes = prevNotes.filter((_, i) => i !== hit.idx)
+  song.setStemMidiNotes(hit.stemId, nextNotes, true)
+  selectedMidiIdx.value = null
+  sceneDirty = true
+  scheduleDraw()
+  emit('midi-notes-commit', hit.stemId, prevNotes, nextNotes.map((n) => ({ ...n })))
+}
+
 function onKey(e: KeyboardEvent) {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && isInstrumentalStem.value && props.midiEditMode && selectedMidiIdx.value != null) {
+    const stem = activeStem.value
+    const notes = activeStemMidi.value?.notes
+    if (stem && notes && selectedMidiIdx.value >= 0 && selectedMidiIdx.value < notes.length) {
+      e.preventDefault()
+      const prevNotes = notes.map((n) => ({ ...n }))
+      const nextNotes = prevNotes.filter((_, i) => i !== selectedMidiIdx.value)
+      song.setStemMidiNotes(stem.id, nextNotes, true)
+      selectedMidiIdx.value = null
+      sceneDirty = true
+      scheduleDraw()
+      emit('midi-notes-commit', stem.id, prevNotes, nextNotes.map((n) => ({ ...n })))
+      return
+    }
+  }
   if (e.key === 'Escape' && (gesture || player.timelineSelection)) {
     const active = gesture
     const pointerId = active?.pointerId
     gesture = null
+    if (active?.mode === 'midi-move' || active?.mode === 'midi-resize') {
+      song.setStemMidiNotes(active.stemId, active.origNotes, true)
+      sceneDirty = true
+      scheduleDraw()
+      if (pointerId != null && canvas.value?.hasPointerCapture(pointerId)) {
+        canvas.value.releasePointerCapture(pointerId)
+      }
+      e.preventDefault()
+      return
+    }
     if (active?.mode === 'word-edge') {
       song.applyWordTimingPatches(active.variant, active.origSnapshot)
       if (active.syncSelection && active.origSnapshot[0]) {
@@ -2441,16 +2869,21 @@ watch(
     player.midiMax,
     song.issues,
     song.fixedCount,
+    song.editedRegions,
+    song.hasVocalEdits,
     song.stemMidiMap,
     song.stemMidiLoading,
     song.stemMidiError,
     song.song?.mel,
     song.song?.melFixed,
+    song.song?.f0Orig,
     song.song?.f0Fixed,
     song.song?.notes,
     song.song?.sentences,
     song.song?.sentencesFixed,
     song.displaySentences,
+    () => props.midiEditMode,
+    selectedMidiIdx,
   ],
   () => {
     sceneDirty = true
@@ -2508,6 +2941,7 @@ watch(
           pan: player.pointerMode === 'pan',
           'resize-edge': hoverCursor === 'ew-resize',
           'lyric-hover': hoverCursor === 'lyric',
+          'midi-grab': hoverCursor === 'grab',
         }"
         @wheel.prevent="onWheel"
         @pointerdown="onDown"
@@ -2516,6 +2950,8 @@ watch(
         @pointerup="onUp"
         @pointercancel="onCancel"
         @lostpointercapture="onCancel"
+        @dblclick="onDblClick"
+        @contextmenu="onContextMenu"
         @keydown="onKey"
       />
     </div>
@@ -2572,5 +3008,8 @@ canvas.resize-edge {
 }
 canvas.lyric-hover {
   cursor: text;
+}
+canvas.midi-grab {
+  cursor: grab;
 }
 </style>
