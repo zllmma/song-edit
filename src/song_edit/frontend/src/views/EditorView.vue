@@ -14,7 +14,7 @@ import { playMidiSequence, stopMidiPreview } from '@/utils/midiAudioPreview'
 import {
   activateRepairRun,
   cancelJob,
-  clearRepairRuns,
+  deleteRepairRun,
   exportUrl,
   fetchMidiPreviewAudio,
   fetchRepairRuns,
@@ -154,12 +154,16 @@ const activeStemObj = computed(() => {
 const activeStemMidiNotes = computed<MidiNote[]>(() => {
   const sid = activeStemObj.value?.id
   if (!sid) return []
-  return song.stemMidiMap[sid]?.notes ?? []
+  return song.getStemMidi(sid, player.variant)?.notes ?? []
 })
+
+function midiHistoryKey(stemId: string): string {
+  return `${player.variant}:${stemId}`
+}
 
 const activeMidiDirty = computed(() => {
   const sid = activeStemObj.value?.id
-  return Boolean(sid && (midiUndoMap.value[sid]?.length ?? 0) > 0)
+  return Boolean(sid && (midiUndoMap.value[midiHistoryKey(sid)]?.length ?? 0) > 0)
 })
 
 const activeMidiCanUndo = computed(() => activeMidiDirty.value)
@@ -186,38 +190,41 @@ function stopMidiPreviewPlay() {
 }
 
 function onMidiNotesCommit(stemId: string, prevNotes: MidiNote[], nextNotes: MidiNote[]) {
-  if (!midiOrigMap.value[stemId]) {
-    midiOrigMap.value = { ...midiOrigMap.value, [stemId]: prevNotes.map((n) => ({ ...n })) }
+  const key = midiHistoryKey(stemId)
+  if (!midiOrigMap.value[key]) {
+    midiOrigMap.value = { ...midiOrigMap.value, [key]: prevNotes.map((n) => ({ ...n })) }
   }
-  const stack = [...(midiUndoMap.value[stemId] ?? []), prevNotes.map((n) => ({ ...n }))].slice(-40)
-  midiUndoMap.value = { ...midiUndoMap.value, [stemId]: stack }
+  const stack = [...(midiUndoMap.value[key] ?? []), prevNotes.map((n) => ({ ...n }))].slice(-40)
+  midiUndoMap.value = { ...midiUndoMap.value, [key]: stack }
   if (song.songId && song.usingBackend) {
-    void saveStemMidi(song.songId, stemId, nextNotes, midiInstrument.value).catch(() => {})
+    void saveStemMidi(song.songId, stemId, nextNotes, midiInstrument.value, player.variant).catch(() => {})
   }
 }
 
 function undoMidiNotes() {
   const sid = activeStemObj.value?.id
   if (!sid) return
-  const stack = [...(midiUndoMap.value[sid] ?? [])]
+  const key = midiHistoryKey(sid)
+  const stack = [...(midiUndoMap.value[key] ?? [])]
   const prev = stack.pop()
   if (!prev) return
-  midiUndoMap.value = { ...midiUndoMap.value, [sid]: stack }
-  song.setStemMidiNotes(sid, prev, true)
+  midiUndoMap.value = { ...midiUndoMap.value, [key]: stack }
+  song.setStemMidiNotes(sid, prev, true, player.variant)
   if (song.songId && song.usingBackend) {
-    void saveStemMidi(song.songId, sid, prev, midiInstrument.value).catch(() => {})
+    void saveStemMidi(song.songId, sid, prev, midiInstrument.value, player.variant).catch(() => {})
   }
 }
 
 function resetMidiNotes() {
   const sid = activeStemObj.value?.id
   if (!sid) return
-  const orig = midiOrigMap.value[sid]
+  const key = midiHistoryKey(sid)
+  const orig = midiOrigMap.value[key]
   if (!orig) return
-  midiUndoMap.value = { ...midiUndoMap.value, [sid]: [] }
-  song.setStemMidiNotes(sid, orig.map((n) => ({ ...n })), true)
+  midiUndoMap.value = { ...midiUndoMap.value, [key]: [] }
+  song.setStemMidiNotes(sid, orig.map((n) => ({ ...n })), true, player.variant)
   if (song.songId && song.usingBackend) {
-    void saveStemMidi(song.songId, sid, orig, midiInstrument.value).catch(() => {})
+    void saveStemMidi(song.songId, sid, orig, midiInstrument.value, player.variant).catch(() => {})
   }
 }
 
@@ -540,11 +547,12 @@ async function applyMidiRender(payload: RenderMidiRequest) {
       return
     }
     if (req.stem_id) {
+      const hKey = midiHistoryKey(req.stem_id)
       const nextUndo = { ...midiUndoMap.value }
-      delete nextUndo[req.stem_id]
+      delete nextUndo[hKey]
       midiUndoMap.value = nextUndo
       const nextOrig = { ...midiOrigMap.value }
-      delete nextOrig[req.stem_id]
+      delete nextOrig[hKey]
       midiOrigMap.value = nextOrig
     }
     await song.openExisting(id)
@@ -604,11 +612,16 @@ function formatSelectionTime(seconds: number) {
 
 const stemKindNames = new Map([
   ['vocals', '人声'], ['vocal', '人声'], ['drums', '鼓组'], ['percussion', '打击乐'],
-  ['bass', '贝斯'], ['piano', '钢琴'], ['keys', '键盘'], ['guitar', '吉他'],
+  ['bass', '贝斯'], ['piano', '钢琴'], ['epiano', '电钢琴'], ['keys', '键盘'],
+  ['guitar', '吉他'], ['eguitar_clean', '清音电吉他'], ['eguitar_dist', '失真电吉他'],
   ['strings', '弦乐'], ['winds', '管乐'], ['brass', '铜管'], ['other', '其他乐器'],
   ['accompaniment', '伴奏'],
 ])
-const stems = computed(() => song.song?.stems ?? [])
+const stems = computed(() =>
+  player.variant === 'fixed' && song.song?.stemsFixed?.length
+    ? song.song.stemsFixed
+    : (song.song?.stems ?? []),
+)
 
 function stemLabel(stem: AudioStem) {
   return stem.label ?? stemKindNames.get(stem.kind.toLowerCase()) ?? stem.kind
@@ -687,8 +700,23 @@ watch(() => song.stage, (stage) => {
 })
 
 function operationTitle(run: RepairRunSummary & { number: number }) {
-  const summary = (run.summary || '').trim() || `${run.issue_ids.length} 处修复`
-  return `#${run.number} ${summary}`
+  const raw = (run.summary || '').trim() || `${run.issue_ids.length} 处修复`
+  const cleaned = raw.replace(/\s*·\s*(?:NSF-)?(?:HiFiGAN|SoulX(?:-SVS)?|WSOLA)\b/gi, '').trim()
+  const hasInterval = /\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?s/.test(cleaned)
+  if (!hasInterval && run.regions?.length) {
+    let lo = Number.POSITIVE_INFINITY
+    let hi = Number.NEGATIVE_INFINITY
+    for (const r of run.regions) {
+      if (Array.isArray(r) && r.length >= 2) {
+        lo = Math.min(lo, Number(r[0]))
+        hi = Math.max(hi, Number(r[1]))
+      }
+    }
+    if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+      return `#${run.number} ${cleaned}（${lo.toFixed(1)}–${hi.toFixed(1)}s）`
+    }
+  }
+  return `#${run.number} ${cleaned}`
 }
 
 function versionDate(run: RepairRunSummary) {
@@ -712,7 +740,7 @@ function reply(role: 'user' | 'assistant', text: string) {
 }
 
 const switchingRunId = ref<string | null>(null)
-const clearingHistory = ref(false)
+const deletingRunId = ref<string | null>(null)
 
 async function switchToVersion(runId: string | null, label: string): Promise<string> {
   const id = song.songId
@@ -762,83 +790,61 @@ async function onClickRollback(runId: string | null, label: string) {
   if (editorActive && msg) reply('assistant', msg)
 }
 
-async function onClickClearHistory() {
+async function onClickDeleteVersion(runId: string, label: string) {
   const id = song.songId
-  if (!id || !versions.value.length || running.value || restoring.value || clearingHistory.value) return
-  if (!window.confirm('确认清空全部操作历史并回到原始状态？已保存的中间版本将被删除，无法恢复。')) {
+  if (!id || running.value || restoring.value || deletingRunId.value !== null) return
+  if (!window.confirm(`确认删除「${label}」？该版本快照将被删除，无法恢复。`)) {
     return
   }
-  clearingHistory.value = true
+  const deletingCurrent = runId === currentRun.value
+  deletingRunId.value = runId
   restoring.value = true
   try {
     const position = player.currentTime
     const layer = player.viewLayer
-    player.pause()
-    await clearRepairRuns(id)
+    if (deletingCurrent) player.pause()
+    const res = await deleteRepairRun(id, runId)
     if (!editorActive || song.songId !== id) return
-    await song.openExisting(id)
-    if (!editorActive || song.songId !== id) return
-    await refreshVersions(id)
-    if (song.song?.mixParams) {
-      player.setMixGains(song.song.mixParams.vocalGain, song.song.mixParams.accompGain)
+    if (deletingCurrent) {
+      await song.openExisting(id)
+      if (!editorActive || song.songId !== id) return
+      await refreshVersions(id)
+      if (song.song?.mixParams) {
+        player.setMixGains(song.song.mixParams.vocalGain, song.song.mixParams.accompGain)
+      }
+      const fixedActive = Boolean(currentRun.value && song.audioFixedUrl)
+      player.bindAudio(
+        song.audioOrigUrl,
+        fixedActive ? song.audioFixedUrl : null,
+        fixedActive ? song.audioFixedAccompUrl : null,
+      )
+      player.viewLayer = layer
+      player.selectMix(fixedActive ? 'fixed' : 'orig')
+      await nextTick()
+      player.seek(Math.min(position, song.song?.duration ?? position))
+      reply(
+        'assistant',
+        res.repair_run_id
+          ? `已删除${label}，当前已切回上一版本。`
+          : `已删除${label}，当前已回到原始状态。`,
+      )
+    } else {
+      await refreshVersions(id)
+      reply('assistant', `已删除${label}。`)
     }
-    player.bindAudio(song.audioOrigUrl, null, null)
-    player.viewLayer = layer
-    player.selectMix('orig')
-    await nextTick()
-    player.seek(Math.min(position, song.song?.duration ?? position))
-    reply('assistant', '已清空全部操作历史并回到原始状态。')
   } catch (e) {
     if (editorActive && song.songId === id) void refreshVersions(id)
-    reply('assistant', `清空操作历史失败：${toAppError(e).message}`)
+    reply('assistant', `删除失败：${toAppError(e).message}`)
   } finally {
-    clearingHistory.value = false
+    deletingRunId.value = null
     restoring.value = false
   }
 }
 
 async function handleCommand(text: string) {
-  if (/^(?:回退|恢复|回到)(?:到|至)?\s*(?:原始|原版|初始|原始状态|操作\s*0|版本\s*0|第?\s*0\s*步)。?$/i.test(text)) {
-    return switchToVersion(null, '原始状态')
-  }
-  const restore = text.match(/^(?:回退|恢复|回到)(?:到|至)?\s*(?:操作|步骤|第|版本|v|#)\s*(\d+)\s*步?。?$/i)
-  if (restore) {
-    const target = versions.value.find((version) => version.number === Number(restore[1]))
-    if (!target) return '右侧操作历史中没有这一步。'
-    return switchToVersion(target.run_id, '操作 #' + target.number)
-  }
-  if (/操作|步骤|版本|历史|回退/.test(text)) {
-    if (versionState.value !== 'ready') return '操作历史暂时不可用，请稍后再试。'
-    return versions.value.length
-      ? '已记录的操作：' + versions.value.map((version) => operationTitle(version)).join('、') + '。输入「回到第 1 步」或「回退到操作 1」即可切换。'
-      : '这首歌还没有已记录的编辑操作。'
-  }
-  if (/原唱|原声|原音/.test(text) && /听|播放|切换/.test(text)) {
-    player.selectMix('orig')
-    return '已切换到原始音频。'
-  }
-  if (/修后|修复结果/.test(text) && /听|播放|切换/.test(text)) {
-    if (!hasFixedAudio.value) return '这首歌暂时没有可试听的修复结果。'
-    player.selectMix('fixed')
-    return '已切换到修复结果。'
-  }
-  if (/两种|两张|同时|叠加|全部/.test(text) && /谱|曲线|视图|叠加/.test(text)) {
-    player.viewLayer = 'both'
-    return '已同时显示频谱和音高曲线。'
-  }
-  if (/显示|只看|切换|查看|打开/.test(text)) {
-    if (/频谱|mel/i.test(text)) {
-      player.viewLayer = 'mel'
-      return '已切换到频谱。'
-    }
-    if (/曲线|音高|f0/i.test(text)) {
-      player.viewLayer = 'f0'
-      return '已切换到音高曲线。'
-    }
-  }
   const id = song.songId
   if (!id || !song.usingBackend) {
-    return '当前为本地示例模式，仅支持切换谱面视图。上传歌曲连接后端后可使用智能体改词、改旋律和修音。'
+    return '当前为本地示例模式，暂不支持编辑助手。请连接后端并上传歌曲后再试。'
   }
   if (running.value) return '歌曲正在处理，完成后再发指令。'
 
@@ -1070,7 +1076,7 @@ onUnmounted(() => {
           <div class="tracks-list">
             <button
               class="track"
-              :class="{ selected: player.variant === 'orig' && !player.selectedStemId }"
+              :class="{ selected: player.variant === 'orig' && !player.selectedStemId, 'scope-active': player.variant === 'orig' && Boolean(player.selectedStemId) }"
               :aria-pressed="player.variant === 'orig' && !player.selectedStemId"
               @click="player.selectMix('orig')"
             >
@@ -1078,12 +1084,18 @@ onUnmounted(() => {
               <span class="track-title">原始音频</span>
               <i v-if="player.variant === 'orig' && !player.selectedStemId" class="active-dot" aria-hidden="true"></i>
             </button>
-            <button v-if="hasFixedAudio" class="track" :class="{ selected: player.variant === 'fixed' }" :aria-pressed="player.variant === 'fixed'" @click="player.selectMix('fixed')">
+            <button
+              v-if="hasFixedAudio"
+              class="track"
+              :class="{ selected: player.variant === 'fixed' && !player.selectedStemId, 'scope-active': player.variant === 'fixed' && Boolean(player.selectedStemId) }"
+              :aria-pressed="player.variant === 'fixed' && !player.selectedStemId"
+              @click="player.selectMix('fixed')"
+            >
               <span class="track-icon repaired" aria-hidden="true">∿</span>
               <span class="track-title">修复结果</span>
-              <i v-if="player.variant === 'fixed'" class="active-dot" aria-hidden="true"></i>
+              <i v-if="player.variant === 'fixed' && !player.selectedStemId" class="active-dot" aria-hidden="true"></i>
             </button>
-            <div v-if="hasFixedAudio && player.variant === 'fixed'" class="live-mixer" aria-label="实时双轨混听">
+            <div v-if="hasFixedAudio && player.variant === 'fixed' && !player.selectedStemId" class="live-mixer" aria-label="实时双轨混听">
               <div class="mixer-modes">
                 <button type="button" :class="{ active: player.mixMonitorMode === 'both' }" @click="player.mixMonitorMode = 'both'">混音</button>
                 <button type="button" :class="{ active: player.mixMonitorMode === 'vocals' }" @click="player.mixMonitorMode = 'vocals'">只听人声</button>
@@ -1106,7 +1118,7 @@ onUnmounted(() => {
               </div>
             </div>
             <div class="stem-group">
-              <h3>分离音轨</h3>
+              <h3>{{ player.variant === 'fixed' && hasFixedAudio ? '分离音轨（修复结果）' : '分离音轨（原始音频）' }}</h3>
               <p v-if="!stems.length" class="stems-empty">暂无分轨结果</p>
               <button
                 v-for="stem in stems"
@@ -1287,16 +1299,7 @@ onUnmounted(() => {
       <aside class="panel versions" aria-label="操作历史">
         <header class="panel-heading">
           <h2>操作历史</h2>
-          <div v-if="versions.length" class="versions-head-tools">
-            <span>{{ versions.length }} 步</span>
-            <button
-              type="button"
-              class="versions-clear"
-              :disabled="restoring || running || clearingHistory"
-              title="清空全部历史版本快照并恢复原始状态"
-              @click="onClickClearHistory"
-            >{{ clearingHistory ? '清空中…' : '清空' }}</button>
-          </div>
+          <span v-if="versions.length">{{ versions.length }} 步</span>
         </header>
         <p v-if="versionState === 'loading'" class="versions-info" role="status">读取操作历史…</p>
         <p v-else-if="versionState === 'error'" class="versions-info" role="status">暂时无法读取操作历史。</p>
@@ -1325,6 +1328,13 @@ onUnmounted(() => {
                   :aria-label="'导出操作 #' + version.number + ' 的 WAV'"
                   download
                 >↓ 导出</a>
+                <button
+                  type="button"
+                  class="version-delete"
+                  :disabled="restoring || running || deletingRunId !== null"
+                  :aria-label="'删除操作 #' + version.number"
+                  @click="onClickDeleteVersion(version.run_id, '操作 #' + version.number)"
+                >{{ deletingRunId === version.run_id ? '删除中…' : '删除' }}</button>
               </div>
             </div>
           </li>
@@ -1382,6 +1392,7 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .tracks-list { min-height: 0; overflow-y: auto; padding: 3px 0 6px; }
 .track { margin: 4px 7px; padding: 5px 8px; width: calc(100% - 14px); min-height: 35px; display: flex; align-items: center; gap: 9px; text-align: left; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--text); }
 .track.selected { background: #efebff; border-color: #c8bdf5; }
+.track.scope-active { background: #f7f4ff; border-color: #e2daf8; }
 .track-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
 .track-icon { display: grid; place-items: center; border-radius: 5px; width: 22px; height: 22px; flex: 0 0 22px; background: #e7e0ff; color: #5144cc; font-size: 17px; line-height: 1; }
 .track-icon.repaired { background: #e5ebff; color: #334aba; }
@@ -1459,10 +1470,6 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .quick-chip:hover:not(:disabled) { background: #efebff; border-color: var(--accent); color: #362598; }
 .quick-chip:disabled { opacity: 0.45; cursor: not-allowed; }
 .versions { overflow: auto; }
-.versions-head-tools { display: inline-flex; align-items: center; gap: 7px; font-size: 11px; color: var(--text-dim); white-space: nowrap; }
-.versions-clear { padding: 2px 7px; min-height: 20px; border: 1px solid #e7d4db; border-radius: 5px; background: #fff; color: #9f2d4c; font-size: 11px; font-weight: 560; }
-.versions-clear:hover:not(:disabled) { background: #fff1f2; border-color: #e11d48; color: #be123c; }
-.versions-clear:disabled { opacity: 0.45; cursor: not-allowed; }
 .versions-info { margin: 13px; font-size: 12px; color: var(--text-dim); }
 .version-list { list-style: none; padding: 5px 12px 10px; }
 .version-list li { display: flex; gap: 9px; align-items: flex-start; padding: 10px 0; font-size: 12px; border-bottom: 1px solid var(--line); }
@@ -1470,10 +1477,12 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .version-top { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px; }
 .version-top strong { overflow-wrap: anywhere; line-height: 1.35; }
 .version-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.version-rollback, .version-download { padding: 2px 7px; min-height: 22px; display: inline-flex; align-items: center; border: 1px solid #d6cff3; border-radius: 5px; color: #4736b0; background: #fff; text-decoration: none; font-size: 11px; white-space: nowrap; }
+.version-rollback, .version-download, .version-delete { padding: 2px 7px; min-height: 22px; display: inline-flex; align-items: center; border: 1px solid #d6cff3; border-radius: 5px; color: #4736b0; background: #fff; text-decoration: none; font-size: 11px; white-space: nowrap; }
 .version-rollback:hover:not(:disabled), .version-download:hover { background: #f1ebff; border-color: var(--accent); }
-.version-rollback:disabled { opacity: 0.45; cursor: not-allowed; }
-.version-rollback:focus-visible, .version-download:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.version-delete { border-color: #e7d4db; color: #9f2d4c; }
+.version-delete:hover:not(:disabled) { background: #fff1f2; border-color: #e11d48; color: #be123c; }
+.version-rollback:disabled, .version-delete:disabled { opacity: 0.45; cursor: not-allowed; }
+.version-rollback:focus-visible, .version-download:focus-visible, .version-delete:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .version-dot { flex: 0 0 6px; height: 6px; border-radius: 50%; background: #758398; margin-top: 6px; }
 .version-dot.current { background: var(--accent); }
 .current-label { flex: none; color: var(--accent); font-size: 11px; margin-left: 3px; }

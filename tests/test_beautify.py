@@ -396,17 +396,27 @@ def test_worker_f0_melody_all_modes() -> None:
 
 
 def test_choose_melody_backend_routing() -> None:
-    """校验默认 HiFiGAN 与可选 SoulX（无 auto 自动路由）。"""
+    """校验默认路由：transpose 默认 HiFiGAN，invert/retrograde 默认 SoulX，支持显式覆盖。"""
     from song_edit import melody as melody_mod, pipeline
 
     p2 = melody_mod.MelodyPlan.transpose(2)
     p6 = melody_mod.MelodyPlan.transpose(6)
+    p_inv = melody_mod.MelodyPlan.invert()
+    p_ret = melody_mod.MelodyPlan.retrograde()
 
-    # 默认走 hifigan（不做自动路由）
+    # transpose 默认走 hifigan
     eng, warns = pipeline.choose_melody_backend(p2, hifigan_ready=True, soulx_ready=True)
     assert eng == "hifigan" and warns == []
 
-    # 大跨度默认也走 hifigan，仅给提醒 warning
+    # invert / retrograde 默认走 soulx，也允许显式覆盖回 hifigan
+    eng, warns = pipeline.choose_melody_backend(p_inv, hifigan_ready=True, soulx_ready=True)
+    assert eng == "soulx" and warns == []
+    eng, warns = pipeline.choose_melody_backend(p_ret, hifigan_ready=True, soulx_ready=True)
+    assert eng == "soulx" and warns == []
+    eng, warns = pipeline.choose_melody_backend(p_inv, backend="hifigan", hifigan_ready=True, soulx_ready=True)
+    assert eng == "hifigan" and warns == []
+
+    # 大跨度移调默认走 hifigan，仅给提醒 warning
     eng, warns = pipeline.choose_melody_backend(p6, span_s=45.0, hifigan_ready=True, soulx_ready=True)
     assert eng == "hifigan" and len(warns) == 1
 

@@ -116,6 +116,25 @@ def test_render_and_blend_modes() -> None:
             y, y_sr = sf.read(str(out_p), dtype="float32", always_2d=True)
             assert y_sr == sr and y.shape == acc.shape
             assert 0.01 < float(np.max(np.abs(y))) <= 0.99
+
+        # 无 orig_stem_wav 时的 replace_region 应彻底静音选区内原伴奏，同时保留选区外原伴奏
+        out_full_rep = tmp / "out_replace_all_region.wav"
+        midi_synth.render_and_blend_accompaniment(
+            acc_p,
+            out_full_rep,
+            notes=[{"start": 0.6, "end": 0.7, "midi": 60, "velocity": 1}],
+            instrument="guitar",
+            blend_mode="replace_region",
+            gain_db=-36.0,
+            reverb=0.0,
+            region=[0.5, 1.5],
+            orig_stem_wav=None,
+        )
+        y_rep, _ = sf.read(str(out_full_rep), dtype="float32", always_2d=True)
+        # 选区外 (0.05..0.35s) 原伴奏保持原幅 (~0.15)
+        assert float(np.max(np.abs(y_rep[int(0.05 * sr) : int(0.35 * sr)]))) > 0.12
+        # 选区内无音符段 (1.0..1.35s) 原伴奏应被彻底静音 (<0.005)
+        assert float(np.max(np.abs(y_rep[int(1.0 * sr) : int(1.35 * sr)]))) < 0.005
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

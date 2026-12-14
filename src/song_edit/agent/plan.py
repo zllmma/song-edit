@@ -298,10 +298,13 @@ def _normalize_melody(raw: dict, score: dict | None) -> dict:
         if backend not in MELODY_BACKENDS:
             raise PlanError(f"melody.backend 必须是 {MELODY_BACKENDS} 之一，收到 {backend_raw!r}")
 
+    default_backend = "soulx" if mode in ("invert", "retrograde") else "hifigan"
+    effective_backend = backend or default_backend
+
     def _pack(transpose_val: int | None, notes_val: list[int] | None) -> dict:
         out = {"mode": mode, "transpose": transpose_val, "notes": notes_val}
-        if backend == "soulx":
-            out["backend"] = backend
+        if effective_backend == "soulx" or (backend == "hifigan" and default_backend == "soulx"):
+            out["backend"] = effective_backend
         return out
 
     if mode == "transpose":
@@ -488,7 +491,10 @@ def _step_label(step: dict[str, Any]) -> str:
         return f"节拍伸缩：{amt}{span}"
     if act == "beautify":
         b = step.get("beautify") or {}
-        return f"美化修复（{b.get('category') or 'all'}）"
+        cat = str(b.get("category") or "all")
+        if iv and len(iv) == 2:
+            return f"美化修复（{cat} · {float(iv[0]):.1f}–{float(iv[1]):.1f}s）"
+        return f"美化修复（{cat}）"
     if act == "midi":
         m = step.get("midi") or {}
         inst_label = midi_synth.INSTRUMENTS.get(str(m.get("instrument") or "piano"), {}).get("label", "钢琴")
@@ -580,7 +586,7 @@ def _normalize_step(
         if iv is None:
             raise PlanError(f"steps[{idx}] (melody) 需要指定 interval")
         mel = _normalize_melody(step_raw, score)
-        req_backend = str(mel.get("backend") or "hifigan")
+        req_backend = str(mel.get("backend") or ("soulx" if mel.get("mode") in ("invert", "retrograde") else "hifigan"))
         span = iv[1] - iv[0]
         if req_backend == "soulx":
             if span < 2.0 or span > 60.0:
@@ -735,7 +741,7 @@ def normalize(
     elif action == "melody":
         plan["melody"] = _normalize_melody(raw, score)
         mel = plan["melody"]
-        req_backend = str(mel.get("backend") or "hifigan")
+        req_backend = str(mel.get("backend") or ("soulx" if mel.get("mode") in ("invert", "retrograde") else "hifigan"))
         if resolved_interval is None:
             if require_interval:
                 raise PlanError(

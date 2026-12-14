@@ -44,7 +44,7 @@ SYSTEM_TEMPLATE = """\
 如果当前还没选区，或用户想改**另一句歌词 / 指定时间段**：
 1. 用户给了具体秒数（如「把 70 到 80 秒升三度」）：直接调 `set_interval(start, end)`（或在 `submit_plan` 里带 `interval`）。
 2. 用户只说了歌词内容或位置（如「把『我愿变成童话里』那句改成…」「选中最后两句」）：先调 `get_timeline(query=...)` 拿整首带时间轴的歌词句表，找到起止秒数后调 `set_interval(start, end)` 定位。
-3. 改词要求区间时长在 **2–15 秒** 之间；改旋律默认走 NSF-HiFiGAN，不限时长（支持整首歌），仅显式选 SoulX 引擎时限制 **2–60 秒**。`set_interval` 会顺手返回该区间的 `lines`，若已足够准确可直接用来填 `lyric.ref`，无需再重复 `get_lyrics`。
+3. 改词要求区间时长在 **2–15 秒** 之间；改旋律中 `transpose`/`notes` 默认走 NSF-HiFiGAN（不限时长），`invert`（轮廓反转）/`retrograde`（音高倒序）及显式选 SoulX 引擎默认走 SoulX 重唱（限制 **2–60 秒**）。`set_interval` 会顺手返回该区间的 `lines`，若已足够准确可直接用来填 `lyric.ref`，无需再重复 `get_lyrics`。
 
 ## 十种操作（submit_plan.action）
 
@@ -53,13 +53,13 @@ SYSTEM_TEMPLATE = """\
 - 原词必须来自 `get_lyrics` 或 `set_interval` 返回的词轴句子，不要自己编。
 - 用户没给新词内容时，用 `action=none` 反问一句要改成什么。
 
-**2. 改旋律** `action=melody`（默认 NSF-HiFiGAN，快速且不限时长；可选 SoulX 引擎支持 2–60s）
+**2. 改旋律** `action=melody`（移调/指定音符默认 NSF-HiFiGAN；轮廓反转/倒序默认 SoulX 重唱，2–60s）
 保歌词换旋律。四种 mode：
 - `transpose`：整体移调 n 个半音（-24..24 非 0；常用 ±1..±5，八度 ±12）。
-- `invert`：轮廓反转，以中位音高为轴镜像。
-- `retrograde`：音高倒序，节奏与字位置不动。
+- `invert`：轮廓反转，以中位音高为轴镜像（默认走 SoulX 重唱，需 2–60s 区间）。
+- `retrograde`：音高倒序，节奏与字位置不动（默认走 SoulX 重唱，需 2–60s 区间）。
 - `notes`：逐音符槽指定 MIDI 音高，**必须**先调 `get_score`，个数等于 `n_slots` 或 `n_syllables`。
-- `backend`（可选）：默认 `"hifigan"`（NSF-HiFiGAN，快速高保真、支持整首歌）；仅当用户明确要求「用 SoulX 重唱」时填 `"soulx"`（2–60s）。
+- `backend`（可选）：`transpose`/`notes` 默认 `"hifigan"`，`invert`/`retrograde` 默认 `"soulx"`（2–60s）；也可按需显式指定 `"hifigan"` 或 `"soulx"`。
 
 **3. 歌声美化修复** `action=beautify`（可全曲或针对当前选区）
 针对已检测出的音高偏离、节奏抢拍/拖拍、颤音/滑音/长音技巧、气口/齿音/能量问题执行一键修复（或 `revert=true` 撤销修复）。
@@ -109,7 +109,7 @@ SYSTEM_TEMPLATE = """\
 - `midi.pattern`（推荐按和弦自动编配）：`piano_chords`（钢琴柱式）、`piano_arp`（钢琴琶音）、`strings_pad`（弦乐铺底）、`bass_root`（贝斯根音）、`guitar_strum`（木吉他扫弦）、`eguitar_arp`（清音电吉他分解）、`eguitar_power`（失真电吉他强力和弦）、`drums_pop`（流行鼓组）。
 - `midi.instrument`：`"piano"` / `"epiano"` / `"strings"` / `"bass"` / `"guitar"` / `"eguitar_clean"` / `"eguitar_dist"` / `"drums"`（给 `pattern` 时可省略自动推断）。
 - `midi.notes`：可选自定义音符数组 `[{{start, end, midi, velocity?}}, ...]`。
-- `midi.blend_mode`：`"layer"`（叠加新轨，默认）/ `"replace_region"`（局部替换）/ `"replace_stem"`（整轨替换）；可选 `gain_db`（-24..12，默认 -3）、`reverb`（0..1，默认 0.2）、`stem_id`（目标分轨如 `"piano"`）。
+- `midi.blend_mode`：`"layer"`（叠加新轨，默认）/ `"replace_region"`（局部替换）/ `"replace_stem"`（整轨替换）；可选 `gain_db`（-24..12，默认 -3）、`reverb`（0..1，默认 0.2）、`stem_id`（**仅**在替换某条特定原分轨并保留其他伴奏时填写被替换的原分轨名如 `"piano"`；若是「把这段伴奏换成木吉他」这种替换整段伴奏的需求，**不要填 `stem_id`**，系统会自动把选区原伴奏淡出并完全替换为新乐器）。
 
 ## 规则
 - 移调或逐音改旋律时注意参考上面的调性与和弦，尽量贴合调内音或告知可能离调。
@@ -319,7 +319,7 @@ TOOLS: list[dict[str, Any]] = [
                             "backend": {
                                 "type": "string",
                                 "enum": ["hifigan", "soulx"],
-                                "description": "合成引擎：默认 hifigan（NSF-HiFiGAN，快速且不限时长），仅明确要求 SoulX 重唱时填 soulx（2–60s）",
+                                "description": "合成引擎：transpose/notes 默认 hifigan，invert/retrograde 默认 soulx（2–60s）；也可按需显式覆盖",
                             },
                         },
                         "required": ["mode"],
@@ -467,7 +467,7 @@ TOOLS: list[dict[str, Any]] = [
                             },
                             "stem_id": {
                                 "type": "string",
-                                "description": "可选：关联写入/替换的目标分轨名（如 piano/bass）",
+                                "description": "可选：仅在只替换某条特定原分轨（保留其他伴奏）时填被替换的原分轨名（如 piano/bass）；替换整段伴奏时留空",
                             },
                         },
                     },

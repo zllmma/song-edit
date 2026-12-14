@@ -493,9 +493,9 @@ export function resetToOriginal(songId: string) {
   )
 }
 
-export function clearRepairRuns(songId: string) {
-  return request<{ cleared: number; repair_run_id: null; status: string }>(
-    songUrl(songId, '/repair-runs'),
+export function deleteRepairRun(songId: string, runId: string) {
+  return request<{ deleted_run_id: string; repair_run_id: string | null; status: string }>(
+    songUrl(songId, `/repair-runs/${encodeURIComponent(runId)}`),
     { method: 'DELETE' },
   )
 }
@@ -652,6 +652,7 @@ export async function loadSongBundle(songId: string, runId?: string): Promise<So
       pipeline?: string
       sections?: unknown
       stems?: unknown
+      stems_fixed?: unknown
       accomp_version?: string
       mix_params?: { vocal_gain?: number; accomp_gain?: number }
       musicProfile?: MusicProfileSummary | null
@@ -691,6 +692,7 @@ export async function loadSongBundle(songId: string, runId?: string): Promise<So
     notes,
     sections: readSongSections(meta.sections),
     stems: readAudioStems(meta.stems),
+    stemsFixed: readAudioStems(meta.stems_fixed),
     f0Orig: toF0(f0Orig),
     f0Fixed: toF0(f0Fixed),
     mel,
@@ -797,10 +799,15 @@ export function saveMixParams(songId: string, vocalGain: number, accompGain: num
   })
 }
 
-export async function fetchStemMidi(songId: string, stemId: string): Promise<StemMidiData | null> {
+export async function fetchStemMidi(
+  songId: string,
+  stemId: string,
+  variant: 'orig' | 'fixed' = 'orig',
+): Promise<StemMidiData | null> {
   try {
+    const q = variant === 'fixed' ? '?variant=fixed' : ''
     return await request<StemMidiData>(
-      songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi`),
+      songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi${q}`),
     )
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return null
@@ -868,8 +875,10 @@ export async function saveStemMidi(
   stemId: string,
   notes: MidiNote[],
   instrument?: MidiInstrument,
+  variant: 'orig' | 'fixed' = 'orig',
 ): Promise<StemMidiData> {
-  return request<StemMidiData>(songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi`), {
+  const q = variant === 'fixed' ? '?variant=fixed' : ''
+  return request<StemMidiData>(songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi${q}`), {
     method: 'PUT',
     headers: jsonHeaders,
     body: JSON.stringify({ notes, instrument }),
@@ -890,8 +899,13 @@ export async function renderMidiAccompaniment(
   return data.job_id
 }
 
-export function stemMidiDownloadUrl(songId: string, stemId: string): string {
-  return songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi/download`)
+export function stemMidiDownloadUrl(
+  songId: string,
+  stemId: string,
+  variant: 'orig' | 'fixed' = 'orig',
+): string {
+  const q = variant === 'fixed' ? '?variant=fixed' : ''
+  return songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi/download${q}`)
 }
 
 export function sendChat(

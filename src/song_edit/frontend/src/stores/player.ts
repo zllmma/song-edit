@@ -258,7 +258,6 @@ export const usePlayerStore = defineStore('player', () => {
     stemEl.src = stem.audioUrl
     const previous = selectedStemId.value
     selectedStemId.value = stem.id
-    variant.value = 'orig'
     if (previous === stem.id && playing.value) syncPlayback()
   }
 

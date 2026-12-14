@@ -324,28 +324,38 @@ def edit_vocals(
 
 
 # ==========================================================================
-# 改旋律（默认 NSF-HiFiGAN，可选 SoulX-SVS 重唱）
+# 改旋律（移调/指定音符默认 NSF-HiFiGAN，轮廓反转/倒序默认 SoulX-SVS 重唱）
 # ==========================================================================
 MELODY_BACKENDS = ("hifigan", "soulx")
+SOULX_DEFAULT_MODES = ("invert", "retrograde")
 HIFIGAN_MAX_SHIFT_SEMITONES = 4.0
+
+
+def default_melody_backend(mode: str | None) -> str:
+    """按改旋律模式返回默认合成引擎：invert / retrograde 默认 soulx，其余默认 hifigan。"""
+    return "soulx" if str(mode or "").strip().lower() in SOULX_DEFAULT_MODES else "hifigan"
 
 
 def choose_melody_backend(
     plan: MelodyPlan,
     *,
-    backend: str = "hifigan",
+    backend: str | None = None,
     span_s: float | None = None,
     max_abs_shift: float | None = None,
     hifigan_ready: bool = True,
     soulx_ready: bool = True,
     hifigan_max_shift: float = HIFIGAN_MAX_SHIFT_SEMITONES,
 ) -> tuple[str, list[str]]:
-    """校验改旋律引擎（默认 hifigan，可选 soulx；不做自动路由）。
+    """校验改旋律引擎（未显式指定时：invert/retrograde 默认 soulx，其余默认 hifigan）。
 
     返回 (resolved_backend, warnings)。
     """
     del span_s  # 保留参数签名兼容调用方
-    req = str(backend or "hifigan").strip().lower()
+    req = (
+        str(backend).strip().lower()
+        if (backend is not None and str(backend).strip())
+        else default_melody_backend(plan.kind)
+    )
     if req not in MELODY_BACKENDS:
         raise EditError(f"不支持的改旋律引擎：{backend!r}（可选：{MELODY_BACKENDS}）")
 
@@ -356,11 +366,11 @@ def choose_melody_backend(
 
     if req == "soulx":
         if not soulx_ready:
-            raise EditError("指定了 SoulX 引擎，但 envs/soulx 环境或权重未就绪。")
+            raise EditError("当前改旋律操作使用 SoulX 引擎，但 envs/soulx 环境或权重未就绪。")
         return "soulx", warnings_out
 
     if not hifigan_ready:
-        raise EditError("改旋律默认使用 NSF-HiFiGAN，但 envs/stars 环境或权重未就绪。")
+        raise EditError("改旋律使用 NSF-HiFiGAN，但 envs/stars 环境或权重未就绪。")
     if shift is not None and shift > hifigan_max_shift:
         warnings_out.append(
             f"当前音高改幅达 {shift:.1f} 半音（超过推荐值 ±{hifigan_max_shift:g}），"
@@ -650,7 +660,7 @@ def edit_melody(
     dry_run: bool = False,
     force_reprocess: bool = False,
     save_intermediates: bool = True,
-    backend: str = "hifigan",
+    backend: str | None = None,
     f0_path: str | Path | None = None,
     hifigan_max_shift: float = HIFIGAN_MAX_SHIFT_SEMITONES,
 ) -> MelodyEditResult:
@@ -658,8 +668,9 @@ def edit_melody(
 
     Args:
         plan: MelodyPlan（transpose / invert / retrograde / notes）
-        backend: "hifigan"（默认，NSF-HiFiGAN 快速高保真，支持任意时长）
-                 | "soulx"（可选，SoulX-SVS 重唱，支持 2–60s）
+        backend: "hifigan"（移调/指定音符默认，NSF-HiFiGAN 快速高保真，支持任意时长）
+                 | "soulx"（轮廓反转/倒序默认，SoulX-SVS 重唱，支持 2–60s）
+                 | None（按 plan.kind 自动选择默认引擎）
         f0_path: 可选已有 RMVPE f0.npy 路径，HiFiGAN 路径可直接复用省去 F0 提取。
         prompt_wav: SoulX 音色参考。
         dry_run: 只算不合成，返回音高变化表。
@@ -681,7 +692,11 @@ def edit_melody(
     if not vocals_path.exists():
         raise EditError(f"输入音频不存在：{vocals_path}")
 
-    req_backend = str(backend or "hifigan").strip().lower()
+    req_backend = (
+        str(backend).strip().lower()
+        if (backend is not None and str(backend).strip())
+        else default_melody_backend(plan.kind)
+    )
     if req_backend not in MELODY_BACKENDS:
         raise EditError(f"不支持的改旋律引擎：{backend!r}（可选：{MELODY_BACKENDS}）")
 

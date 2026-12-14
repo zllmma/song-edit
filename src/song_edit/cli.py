@@ -255,13 +255,15 @@ def _build_melody_plan(args: argparse.Namespace) -> MelodyPlan:
 def cmd_melody(args: argparse.Namespace) -> int:
     from . import beautify
     from .backends import soulx_svs
+    from .pipeline import default_melody_backend
 
-    backend = getattr(args, "backend", "hifigan") or "hifigan"
     try:
         plan = _build_melody_plan(args)
     except MelodyError as exc:
         print(f"✖ {exc}", file=sys.stderr)
         return 1
+
+    backend = getattr(args, "backend", None) or default_melody_backend(plan.kind)
 
     need_soulx = backend == "soulx" or (bool(getattr(args, "dry_run", False)) and plan.kind == "identity")
     if need_soulx:
@@ -614,8 +616,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="音色参考。默认自动从同一人声里挑一段不与区间重叠的（约 20s 外）")
     p.add_argument("--control", choices=["score", "melody"], default="score",
                    help="SoulX 控制模式：score 按 MIDI 音符（默认），melody 按 F0 轮廓")
-    p.add_argument("--backend", choices=["hifigan", "soulx"], default="hifigan",
-                   help="合成引擎：hifigan（默认 NSF-HiFiGAN，快速且不限时长）/ soulx（可选重唱，2–60s）")
+    p.add_argument("--backend", choices=["hifigan", "soulx"], default=None,
+                   help="合成引擎：移调/指定音符默认 hifigan，轮廓反转/音高倒序默认 soulx（2–60s）")
     p.add_argument("--gpu", type=int, metavar="N", help="绑定物理 GPU 编号")
     p.add_argument("--out", metavar="PATH", help="输出路径（默认写到工作区）")
     p.add_argument("--workdir", metavar="DIR", help="中间产物目录")

@@ -506,10 +506,12 @@ def test_studio_full_lifecycle_and_agent_versions() -> None:
             runs_resp = client.get(f"/api/songs/{song_id}/repair-runs").json()
             assert len(runs_resp["runs"]) == 6
             assert runs_resp["current"]["run_id"] == run6
-            assert "改词" in runs_resp["runs"][1]["summary"]
-            assert "改旋律" in runs_resp["runs"][2]["summary"]
-            assert "技巧" in runs_resp["runs"][3]["summary"]
-            assert "节拍伸缩" in runs_resp["runs"][4]["summary"]
+            assert "改词" in runs_resp["runs"][1]["summary"] and "–" in runs_resp["runs"][1]["summary"]
+            assert "改旋律" in runs_resp["runs"][2]["summary"] and "–" in runs_resp["runs"][2]["summary"]
+            assert "技巧" in runs_resp["runs"][3]["summary"] and "–" in runs_resp["runs"][3]["summary"]
+            assert "节拍伸缩" in runs_resp["runs"][4]["summary"] and "–" in runs_resp["runs"][4]["summary"]
+            for r in runs_resp["runs"]:
+                assert "HiFiGAN" not in r["summary"] and "SoulX" not in r["summary"], r["summary"]
             assert client.get(f"/api/songs/{song_id}/audio?variant=fixed&run_id={run2}").status_code == 200
             assert client.get(f"/api/songs/{song_id}/audio?variant=vocals_fixed&run_id={run5}").status_code == 200
             assert client.get(f"/api/songs/{song_id}/audio?variant=accomp_fixed&run_id={run5}").status_code == 200
@@ -581,9 +583,29 @@ def test_studio_full_lifecycle_and_agent_versions() -> None:
             assert runs_after_rst["current"] is None and len(runs_after_rst["runs"]) >= 5
             assert client.post(f"/api/songs/{song_id}/repair-runs/{run1}/activate").status_code == 200
 
-            # 9e. 一键清空全部操作历史并回到原始状态
+            # 9e. 单条删除历史记录：删非当前步保留当前步；删当前步回退前一步；删第 1 步回退原始状态
+            all_ids = [r["run_id"] for r in client.get(f"/api/songs/{song_id}/repair-runs").json()["runs"]]
+            assert len(all_ids) >= 5 and all_ids[0] == run1
+            # 当前激活为 run1，先删最后一步（非当前）-> 当前仍为 run1
+            del_non_cur = client.delete(f"/api/songs/{song_id}/repair-runs/{all_ids[-1]}")
+            assert del_non_cur.status_code == 200 and del_non_cur.json()["repair_run_id"] == run1
+            assert client.delete(f"/api/songs/{song_id}/repair-runs/nonexistent_run").status_code == 404
+
+            # 激活倒数第二步并删除它 -> 自动回退到其前一步
+            rem_ids = [r["run_id"] for r in client.get(f"/api/songs/{song_id}/repair-runs").json()["runs"]]
+            assert client.post(f"/api/songs/{song_id}/repair-runs/{rem_ids[-1]}/activate").status_code == 200
+            del_cur_last = client.delete(f"/api/songs/{song_id}/repair-runs/{rem_ids[-1]}")
+            assert del_cur_last.status_code == 200 and del_cur_last.json()["repair_run_id"] == rem_ids[-2]
+
+            # 激活第 1 步 run1 并删除它 -> 自动回退到原始状态 (None)
+            assert client.post(f"/api/songs/{song_id}/repair-runs/{run1}/activate").status_code == 200
+            del_first = client.delete(f"/api/songs/{song_id}/repair-runs/{run1}")
+            assert del_first.status_code == 200 and del_first.json()["repair_run_id"] is None
+            assert client.get(f"/api/songs/{song_id}/repair-runs").json()["current"] is None
+
+            # 9f. 批量清空接口仍可用
             clr = client.delete(f"/api/songs/{song_id}/repair-runs")
-            assert clr.status_code == 200 and clr.json()["cleared"] >= 5 and clr.json()["repair_run_id"] is None
+            assert clr.status_code == 200 and clr.json()["cleared"] >= 1 and clr.json()["repair_run_id"] is None
             runs_after_clr = client.get(f"/api/songs/{song_id}/repair-runs").json()
             assert runs_after_clr["current"] is None and runs_after_clr["runs"] == []
 
@@ -964,6 +986,20 @@ def test_studio_midi_edit_endpoints_and_agent() -> None:
 
             runs = client.get(f"/api/songs/{song_id}/repair-runs").json()["runs"]
             assert [r["operation"] for r in runs] == ["midi", "midi", "multi"]
+
+            # 5. 修复结果分轨列表（stems_fixed）应包含新增弦乐轨且 variant=fixed 音频与 MIDI 可读取
+            meta_fixed = client.get(f"/api/songs/{song_id}").json()
+            fixed_ids = [s["id"] for s in meta_fixed.get("stems_fixed") or []]
+            assert "vocals" in fixed_ids and "accompaniment" in fixed_ids and "strings" in fixed_ids, fixed_ids
+            assert client.get(f"/api/songs/{song_id}/stems/vocals?variant=fixed").status_code == 200
+            assert client.get(f"/api/songs/{song_id}/stems/accompaniment?variant=fixed").status_code == 200
+            assert client.get(f"/api/songs/{song_id}/stems/strings?variant=fixed").status_code == 200
+            str_midi = client.get(f"/api/songs/{song_id}/stems/strings/midi?variant=fixed")
+            assert str_midi.status_code == 200 and str_midi.json()["note_count"] > 0
+            # 切回 run1 时，run1 尚未加弦乐，stems_fixed 应同步不含 strings
+            assert client.post(f"/api/songs/{song_id}/repair-runs/{run1}/activate").status_code == 200
+            fixed_ids_r1 = [s["id"] for s in client.get(f"/api/songs/{song_id}").json().get("stems_fixed") or []]
+            assert "strings" not in fixed_ids_r1, fixed_ids_r1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

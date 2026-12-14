@@ -241,6 +241,9 @@ export const useSongStore = defineStore('song', () => {
       const currentRunId = repairState.current?.run_id
       const data = await loadSongBundle(id, currentRunId)
       if (stale(token)) return
+      stemMidiMap.value = {}
+      stemMidiLoading.value = {}
+      stemMidiError.value = {}
       attachSong(data)
       fileName.value = data.name
       const list = await fetchIssues(id)
@@ -549,35 +552,53 @@ export const useSongStore = defineStore('song', () => {
     message.value = '已撤销'
   }
 
-  async function ensureStemMidi(stemId: string): Promise<StemMidiData | null> {
+  function stemMidiKey(stemId: string, variant: 'orig' | 'fixed' = 'orig'): string {
+    return `${variant}:${stemId}`
+  }
+
+  function getStemMidi(stemId: string, variant: 'orig' | 'fixed' = 'orig'): StemMidiData | null {
+    return stemMidiMap.value[stemMidiKey(stemId, variant)] ?? null
+  }
+
+  async function ensureStemMidi(
+    stemId: string,
+    variant: 'orig' | 'fixed' = 'orig',
+  ): Promise<StemMidiData | null> {
     const id = songId.value
     if (!id || !usingBackend.value) return null
-    if (stemMidiMap.value[stemId]) return stemMidiMap.value[stemId]!
-    if (stemMidiLoading.value[stemId]) return null
+    const key = stemMidiKey(stemId, variant)
+    if (stemMidiMap.value[key]) return stemMidiMap.value[key]!
+    if (stemMidiLoading.value[key]) return null
     const token = loadGen
-    stemMidiLoading.value = { ...stemMidiLoading.value, [stemId]: true }
-    stemMidiError.value = { ...stemMidiError.value, [stemId]: '' }
+    stemMidiLoading.value = { ...stemMidiLoading.value, [key]: true }
+    stemMidiError.value = { ...stemMidiError.value, [key]: '' }
     try {
-      const data = await fetchStemMidi(id, stemId)
+      const data = await fetchStemMidi(id, stemId, variant)
       if (!stillThis(token, id)) return null
       if (data) {
-        stemMidiMap.value = { ...stemMidiMap.value, [stemId]: data }
+        stemMidiMap.value = { ...stemMidiMap.value, [key]: data }
       }
       return data
     } catch (e) {
       if (stillThis(token, id)) {
-        stemMidiError.value = { ...stemMidiError.value, [stemId]: toAppError(e).message }
+        stemMidiError.value = { ...stemMidiError.value, [key]: toAppError(e).message }
       }
       return null
     } finally {
       if (stillThis(token, id)) {
-        stemMidiLoading.value = { ...stemMidiLoading.value, [stemId]: false }
+        stemMidiLoading.value = { ...stemMidiLoading.value, [key]: false }
       }
     }
   }
 
-  function setStemMidiNotes(stemId: string, notes: MidiNote[], sort = true) {
-    const existing = stemMidiMap.value[stemId]
+  function setStemMidiNotes(
+    stemId: string,
+    notes: MidiNote[],
+    sort = true,
+    variant: 'orig' | 'fixed' = 'orig',
+  ) {
+    const key = stemMidiKey(stemId, variant)
+    const existing = stemMidiMap.value[key]
     if (!existing) return
     const nextNotes = sort
       ? [...notes].sort((a, b) => a.start - b.start || a.midi - b.midi)
@@ -585,7 +606,7 @@ export const useSongStore = defineStore('song', () => {
     const mids = nextNotes.map((n) => n.midi)
     stemMidiMap.value = {
       ...stemMidiMap.value,
-      [stemId]: {
+      [key]: {
         ...existing,
         notes: nextNotes,
         note_count: nextNotes.length,
@@ -664,6 +685,7 @@ export const useSongStore = defineStore('song', () => {
     stemMidiError,
     editedRegions,
     hasVocalEdits,
+    getStemMidi,
     ensureStemMidi,
     setStemMidiNotes,
     applyWordTimingPatches,

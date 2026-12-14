@@ -245,8 +245,12 @@ const STEM_LABELS: Record<string, string> = {
 
 const activeStem = computed(() => {
   const sid = player.selectedStemId
-  if (!sid || player.variant !== 'orig') return null
-  return song.song?.stems?.find((s) => s.id === sid) ?? null
+  if (!sid) return null
+  const list =
+    player.variant === 'fixed' && song.song?.stemsFixed?.length
+      ? song.song.stemsFixed
+      : song.song?.stems
+  return list?.find((s) => s.id === sid) ?? null
 })
 
 const isInstrumentalStem = computed(() => {
@@ -259,7 +263,7 @@ const isInstrumentalStem = computed(() => {
 const activeStemMidi = computed<StemMidiData | null>(() => {
   const s = activeStem.value
   if (!s || !isInstrumentalStem.value) return null
-  return song.stemMidiMap[s.id] ?? null
+  return song.getStemMidi(s.id, player.variant)
 })
 
 const activeStemLabel = computed(() => {
@@ -271,7 +275,7 @@ const activeStemLabel = computed(() => {
 const activeMidiDownloadUrl = computed(() => {
   const s = activeStem.value
   if (!s || !song.songId || !isInstrumentalStem.value) return ''
-  return stemMidiDownloadUrl(song.songId, s.id)
+  return stemMidiDownloadUrl(song.songId, s.id, player.variant)
 })
 
 watch(
@@ -279,9 +283,9 @@ watch(
   async ([stemId, variant], [prevStemId]) => {
     selectedMidiIdx.value = null
     const s = activeStem.value
-    if (variant === 'orig' && stemId && s && isInstrumentalStem.value) {
-      const data = await song.ensureStemMidi(s.id)
-      if (data && player.selectedStemId === s.id && player.variant === 'orig') {
+    if (stemId && s && isInstrumentalStem.value) {
+      const data = await song.ensureStemMidi(s.id, variant)
+      if (data && player.selectedStemId === s.id && player.variant === variant) {
         if (!data.is_drum && data.midi_range?.length === 2) {
           player.fitToMidiRange(data.midi_range[0], data.midi_range[1])
         }
@@ -963,6 +967,7 @@ function drawBottomLyricsAndPlayhead(
               start: cur?.start ?? gesture.currentTime,
               end: cur?.end ?? gesture.currentTime,
               dragging: true,
+              coupled: gesture.coupledFlatIdx != null,
             }
           })()
         : hoverWordEdge.value
@@ -972,6 +977,7 @@ function drawBottomLyricsAndPlayhead(
               start: hoverWordEdge.value.start,
               end: hoverWordEdge.value.end,
               dragging: false,
+              coupled: false,
             }
           : null
 
@@ -989,7 +995,8 @@ function drawBottomLyricsAndPlayhead(
           paint.stroke()
           paint.setLineDash([])
           const dur = Math.max(0, activeEdge.end - activeEdge.start)
-          const badge = `「${activeEdge.text}」 ${activeEdge.start.toFixed(2)}–${activeEdge.end.toFixed(2)}s (${dur.toFixed(2)}s)`
+          const modeHint = activeEdge.coupled ? ' · 联动（Shift 拖可分开）' : ' · 独立边界'
+          const badge = `「${activeEdge.text}」 ${activeEdge.start.toFixed(2)}–${activeEdge.end.toFixed(2)}s (${dur.toFixed(2)}s)${modeHint}`
           paint.font = '11px "PingFang SC","Noto Sans CJK SC",sans-serif'
           const tw = paint.measureText(badge).width
           const bx = Math.max(left + 4, Math.min(w - tw - 16, gx - (tw + 12) / 2))
@@ -2101,20 +2108,22 @@ function hitWordEdge(
   if (localX < AXIS_GUTTER - WORD_EDGE_HIT_PX) return null
 
   const words = cachedTimedWords.value
-  let best: { flatIdx: number; edge: 'start' | 'end'; word: TimedWordRef; dist: number } | null = null
+  let best: { flatIdx: number; edge: 'start' | 'end'; word: TimedWordRef; score: number } | null = null
   for (let i = 0; i < words.length; i++) {
     const w = words[i]!
     if (w.end < player.viewStart - 0.5 || w.start > player.viewEnd + 0.5) continue
     const x1 = xOf(w.start, AXIS_GUTTER)
     const x2 = xOf(w.end, AXIS_GUTTER)
     const hitPx = Math.min(WORD_EDGE_HIT_PX, Math.max(2.5, (x2 - x1) * 0.25))
+    const inside = localX >= x1 && localX <= x2
+    const sidePenalty = inside ? 0 : 0.6
     const d1 = Math.abs(localX - x1)
     const d2 = Math.abs(localX - x2)
-    if (d1 <= hitPx && (!best || d1 < best.dist)) {
-      best = { flatIdx: i, edge: 'start', word: w, dist: d1 }
+    if (d1 <= hitPx && (!best || d1 + sidePenalty < best.score)) {
+      best = { flatIdx: i, edge: 'start', word: w, score: d1 + sidePenalty }
     }
-    if (d2 <= hitPx && (!best || d2 < best.dist)) {
-      best = { flatIdx: i, edge: 'end', word: w, dist: d2 }
+    if (d2 <= hitPx && (!best || d2 + sidePenalty < best.score)) {
+      best = { flatIdx: i, edge: 'end', word: w, score: d2 + sidePenalty }
     }
   }
   return best ? { flatIdx: best.flatIdx, edge: best.edge, word: best.word } : null
@@ -2231,7 +2240,7 @@ function applySelectionForPointer(clientX: number, clientY: number, rect: DOMRec
     const updated = gesture.origNotes.map((n, i) =>
       i === noteIdx ? { ...n, start: nextStart, end: nextEnd, midi: nextMidi } : n,
     )
-    song.setStemMidiNotes(gesture.stemId, updated, false)
+    song.setStemMidiNotes(gesture.stemId, updated, false, player.variant)
     sceneDirty = true
     scheduleDraw()
     return
@@ -2244,7 +2253,7 @@ function applySelectionForPointer(clientX: number, clientY: number, rect: DOMRec
     const updated = gesture.origNotes.map((n, i) =>
       i === noteIdx ? { ...n, end: nextEnd } : n,
     )
-    song.setStemMidiNotes(gesture.stemId, updated, false)
+    song.setStemMidiNotes(gesture.stemId, updated, false, player.variant)
     sceneDirty = true
     scheduleDraw()
     return
@@ -2415,8 +2424,10 @@ function onDown(e: PointerEvent) {
         },
       ]
 
+      const decouple = e.shiftKey || e.altKey
       if (edge === 'start') {
-        if (prev && word.start - prev.end <= COUPLE_GAP_S) {
+        const sameSentencePrev = prev != null && prev.sentenceIndex === word.sentenceIndex
+        if (!decouple && sameSentencePrev && word.start - prev.end <= COUPLE_GAP_S) {
           coupledFlatIdx = flatIdx - 1
           minTime = prev.start + MIN_WORD_DUR
           origSnapshot.push({
@@ -2431,7 +2442,8 @@ function onDown(e: PointerEvent) {
         maxTime = word.end - MIN_WORD_DUR
       } else {
         minTime = word.start + MIN_WORD_DUR
-        if (nxt && nxt.start - word.end <= COUPLE_GAP_S) {
+        const sameSentenceNext = nxt != null && nxt.sentenceIndex === word.sentenceIndex
+        if (!decouple && sameSentenceNext && nxt.start - word.end <= COUPLE_GAP_S) {
           coupledFlatIdx = flatIdx + 1
           maxTime = nxt.end - MIN_WORD_DUR
           origSnapshot.push({
@@ -2613,7 +2625,7 @@ function onUp(e: PointerEvent) {
   if (completed.mode === 'midi-move' || completed.mode === 'midi-resize') {
     const editedNote = activeStemMidi.value?.notes?.[completed.noteIdx]
     const sorted = [...(activeStemMidi.value?.notes ?? [])].sort((a, b) => a.start - b.start || a.midi - b.midi)
-    song.setStemMidiNotes(completed.stemId, sorted, true)
+    song.setStemMidiNotes(completed.stemId, sorted, true, player.variant)
     if (editedNote) {
       const nextIdx = sorted.indexOf(editedNote)
       selectedMidiIdx.value = nextIdx >= 0 ? nextIdx : null
@@ -2680,7 +2692,7 @@ function onCancel(e: PointerEvent) {
   if (!gesture || gesture.pointerId !== e.pointerId) return
   stopEdgePan()
   if (gesture.mode === 'midi-move' || gesture.mode === 'midi-resize') {
-    song.setStemMidiNotes(gesture.stemId, gesture.origNotes, true)
+    song.setStemMidiNotes(gesture.stemId, gesture.origNotes, true, player.variant)
     sceneDirty = true
     scheduleDraw()
   } else if (gesture.mode === 'word-edge') {
@@ -2718,7 +2730,7 @@ function onDblClick(e: MouseEvent) {
   const prevNotes = midiData.notes.map((n) => ({ ...n }))
   const newNote: MidiNote = { start, end, midi, velocity: 88 }
   const nextNotes = [...prevNotes, newNote].sort((a, b) => a.start - b.start || a.midi - b.midi)
-  song.setStemMidiNotes(stem.id, nextNotes, true)
+  song.setStemMidiNotes(stem.id, nextNotes, true, player.variant)
   selectedMidiIdx.value = nextNotes.indexOf(newNote)
   triggerNote(midi, 88, Math.min(0.35, dur), props.midiInstrument)
   sceneDirty = true
@@ -2735,7 +2747,7 @@ function onContextMenu(e: MouseEvent) {
   e.preventDefault()
   const prevNotes = (activeStemMidi.value?.notes ?? []).map((n) => ({ ...n }))
   const nextNotes = prevNotes.filter((_, i) => i !== hit.idx)
-  song.setStemMidiNotes(hit.stemId, nextNotes, true)
+  song.setStemMidiNotes(hit.stemId, nextNotes, true, player.variant)
   selectedMidiIdx.value = null
   sceneDirty = true
   scheduleDraw()
@@ -2750,7 +2762,7 @@ function onKey(e: KeyboardEvent) {
       e.preventDefault()
       const prevNotes = notes.map((n) => ({ ...n }))
       const nextNotes = prevNotes.filter((_, i) => i !== selectedMidiIdx.value)
-      song.setStemMidiNotes(stem.id, nextNotes, true)
+      song.setStemMidiNotes(stem.id, nextNotes, true, player.variant)
       selectedMidiIdx.value = null
       sceneDirty = true
       scheduleDraw()
@@ -2763,7 +2775,7 @@ function onKey(e: KeyboardEvent) {
     const pointerId = active?.pointerId
     gesture = null
     if (active?.mode === 'midi-move' || active?.mode === 'midi-resize') {
-      song.setStemMidiNotes(active.stemId, active.origNotes, true)
+      song.setStemMidiNotes(active.stemId, active.origNotes, true, player.variant)
       sceneDirty = true
       scheduleDraw()
       if (pointerId != null && canvas.value?.hasPointerCapture(pointerId)) {

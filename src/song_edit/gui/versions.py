@@ -156,6 +156,7 @@ def publish_version(
     audio_wav: Optional[Path] = None,
     vocals_wav: Optional[Path] = None,
     accompaniment_wav: Optional[Path] = None,
+    fixed_stems_dir: Optional[Path] = None,
     f0_npy: Optional[Path] = None,
     mel_u8: Optional[Dict[str, Any]] = None,
     editor_payload: Optional[Dict[str, Any]] = None,
@@ -206,6 +207,15 @@ def publish_version(
 
         if accompaniment_wav is not None and Path(accompaniment_wav).is_file():
             _record_file("accompaniment", Path(accompaniment_wav), "accompaniment.wav", "audio")
+
+        if fixed_stems_dir is not None and Path(fixed_stems_dir).is_dir():
+            fs_entries = [p for p in sorted(Path(fixed_stems_dir).iterdir()) if p.is_file()]
+            if fs_entries:
+                fs_dst = res_dir / "fixed_stems"
+                fs_dst.mkdir(parents=True, exist_ok=True)
+                for fp in fs_entries:
+                    shutil.copy2(fp, fs_dst / fp.name)
+                artifacts_map["fixed_stems"] = "result/fixed_stems"
 
         if f0_npy is not None and Path(f0_npy).is_file():
             _record_file("f0", Path(f0_npy), "f0.npy", "f0")
@@ -291,6 +301,15 @@ def activate_run(work_dir: Path, run_id: str) -> Dict[str, Any]:
         _atomic_copy(artifact_path(work_dir, run_id, arts["accompaniment"]), work_dir / "accompaniment_fixed.wav")
     else:
         (work_dir / "accompaniment_fixed.wav").unlink(missing_ok=True)
+    fs_live = work_dir / "fixed_stems"
+    if fs_live.is_dir():
+        shutil.rmtree(fs_live, ignore_errors=True)
+    if arts.get("fixed_stems"):
+        rid = _safe_run_id(run_id)
+        fs_src = (work_dir / "repairs" / "runs" / rid / str(arts["fixed_stems"])).resolve()
+        run_root = (work_dir / "repairs" / "runs" / rid).resolve()
+        if fs_src.is_relative_to(run_root) and fs_src.is_dir():
+            shutil.copytree(fs_src, fs_live)
     if arts.get("f0"):
         _atomic_copy(artifact_path(work_dir, run_id, arts["f0"]), work_dir / "f0_fixed.npy")
     if arts.get("mel_u8"):
@@ -325,6 +344,37 @@ def deactivate_current(work_dir: Path) -> None:
         "mel_fixed_u8.json",
     ):
         (work_dir / name).unlink(missing_ok=True)
+    fs_live = work_dir / "fixed_stems"
+    if fs_live.is_dir():
+        shutil.rmtree(fs_live, ignore_errors=True)
+
+
+def delete_run(work_dir: Path, run_id: str) -> tuple[bool, Optional[str]]:
+    """删除单个历史版本快照。返回 (是否删掉了当前激活版本, 回退目标 run_id 或 None)。"""
+    work_dir = Path(work_dir).resolve()
+    rid = _safe_run_id(run_id)
+    run_dir = (work_dir / "repairs" / "runs" / rid).resolve()
+    runs_root = (work_dir / "repairs" / "runs").resolve()
+    if not run_dir.is_relative_to(runs_root) or not run_dir.is_dir():
+        raise FileNotFoundError(f"repair run not found: {rid}")
+
+    runs_before = list_runs(work_dir)
+    cur = load_current(work_dir)
+    was_current = bool(cur and str(cur.get("run_id") or "") == rid)
+    fallback_run_id: Optional[str] = None
+    if was_current:
+        ids = [str(r["run_id"]) for r in runs_before]
+        if rid in ids:
+            idx = ids.index(rid)
+            if idx > 0:
+                fallback_run_id = ids[idx - 1]
+        elif ids:
+            fallback_run_id = ids[-1]
+
+    shutil.rmtree(run_dir)
+    if was_current and fallback_run_id is None:
+        deactivate_current(work_dir)
+    return was_current, fallback_run_id
 
 
 def clear_all_runs(work_dir: Path) -> int:

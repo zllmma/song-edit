@@ -122,6 +122,7 @@ export interface SongData {
   notes: NoteBlock[];
   sections?: SongSection[];
   stems?: AudioStem[];
+  stemsFixed?: AudioStem[];
   f0Orig: F0Track;
   f0Fixed: F0Track;
   mel: MelSpec | null;

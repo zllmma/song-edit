@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
 
-from .. import audio as audio_mod, beautify, midi_synth
+from .. import audio as audio_mod, beautify, midi_synth, pipeline
 from ..agent import AgentError, DeepSeekLLM, SegmentTools, describe as agent_describe, run_chat
 from . import versions
 from .jobs import REPO, JobManager
@@ -83,7 +83,7 @@ class MelodyBody(BaseModel):
     mode: str = "transpose"
     transpose: Optional[int] = Field(default=None, ge=-24, le=24)
     notes: Optional[List[int]] = None
-    backend: str = "hifigan"
+    backend: Optional[str] = None
 
 
 class MixParamsBody(BaseModel):
@@ -408,7 +408,7 @@ def create_app(
         mode = str(body.mode or "").strip().lower()
         if mode not in ("transpose", "invert", "retrograde", "notes"):
             raise HTTPException(400, f"不支持的改旋律模式：{body.mode}")
-        backend = str(body.backend or "hifigan").strip().lower()
+        backend = str(body.backend or pipeline.default_melody_backend(mode)).strip().lower()
         if backend not in ("hifigan", "soulx"):
             raise HTTPException(400, f"不支持的改旋律引擎：{body.backend}")
         if mode == "transpose":
@@ -634,16 +634,16 @@ def create_app(
         return FileResponse(out_wav, media_type="audio/wav", filename=f"{base}{suffix}_export.wav")
 
     @app.get("/api/songs/{song_id}/stems/{stem_id}")
-    async def get_stem(song_id: str, stem_id: str) -> FileResponse:
-        path = studio.stem_file(song_id, stem_id)
+    async def get_stem(song_id: str, stem_id: str, variant: str = "orig") -> FileResponse:
+        path = studio.stem_file(song_id, stem_id, variant=variant)
         if path is None:
             raise HTTPException(404, "stem not found")
         return FileResponse(path, media_type="audio/wav", filename=path.name)
 
     @app.get("/api/songs/{song_id}/stems/{stem_id}/midi")
-    async def get_stem_midi(song_id: str, stem_id: str) -> Dict[str, Any]:
+    async def get_stem_midi(song_id: str, stem_id: str, variant: str = "orig") -> Dict[str, Any]:
         _song_or_404(song_id)
-        data = await asyncio.to_thread(studio.get_stem_midi, song_id, stem_id)
+        data = await asyncio.to_thread(studio.get_stem_midi, song_id, stem_id, variant=variant)
         if data is None:
             raise HTTPException(404, "stem midi not available")
         return data
@@ -687,6 +687,7 @@ def create_app(
         song_id: str,
         stem_id: str,
         body: SaveStemMidiBody,
+        variant: str = "orig",
     ) -> Dict[str, Any]:
         _song_or_404(song_id)
         try:
@@ -695,6 +696,7 @@ def create_app(
                 stem_id,
                 [n.model_dump() for n in body.notes],
                 instrument=body.instrument,
+                variant=variant,
             )
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
@@ -730,9 +732,9 @@ def create_app(
         return {"job_id": job_id}
 
     @app.get("/api/songs/{song_id}/stems/{stem_id}/midi/download")
-    async def download_stem_midi(song_id: str, stem_id: str) -> FileResponse:
+    async def download_stem_midi(song_id: str, stem_id: str, variant: str = "orig") -> FileResponse:
         song = _song_or_404(song_id)
-        path = await asyncio.to_thread(studio.stem_midi_download_path, song_id, stem_id)
+        path = await asyncio.to_thread(studio.stem_midi_download_path, song_id, stem_id, variant=variant)
         if path is None:
             raise HTTPException(404, "stem midi file not found")
         fname = f"{song.get('name') or song_id}_{stem_id}.mid"
@@ -779,6 +781,20 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"cleared": cleared, "repair_run_id": None, "status": "original"}
+
+    @app.delete("/api/songs/{song_id}/repair-runs/{run_id}")
+    async def delete_repair_run(song_id: str, run_id: str) -> Dict[str, Any]:
+        try:
+            active_run_id = studio.delete_version(song_id, run_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {
+            "deleted_run_id": run_id,
+            "repair_run_id": active_run_id,
+            "status": "active" if active_run_id else "original",
+        }
 
     @app.post("/api/songs/{song_id}/repair-runs/{run_id}/activate")
     async def activate_repair_run(song_id: str, run_id: str) -> Dict[str, Any]:

@@ -121,10 +121,14 @@ const deltaBeats = ref<number>(1.0)
 const syncAccomp = ref<boolean>(true)
 const protectConsonant = ref<boolean>(true)
 
-// 改旋律状态（默认 NSF-HiFiGAN，可选 SoulX 重唱）
+// 改旋律状态（移调默认 NSF-HiFiGAN，轮廓反转/倒序默认 SoulX 重唱）
 const melodyMode = ref<Exclude<MelodyMode, 'notes'>>('transpose')
 const melodyTranspose = ref<number>(2)
 const melodyBackend = ref<MelodyBackend>('hifigan')
+
+watch(melodyMode, (mode) => {
+  melodyBackend.value = mode === 'invert' || mode === 'retrograde' ? 'soulx' : 'hifigan'
+})
 
 const currentSpec = computed(
   () => SPECS.find((s) => s.id === selectedTab.value) ?? SPECS[0],

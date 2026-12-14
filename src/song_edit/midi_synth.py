@@ -853,6 +853,75 @@ def _to_stereo_aligned(wav_path: Path, target_len: int, target_sr: int) -> np.nd
     return out
 
 
+def mask_wav_region(
+    src_wav: Path,
+    dst_wav: Path,
+    region: Sequence[float],
+    *,
+    fade_s: float = 0.04,
+) -> Path:
+    """将指定区间 [rs, re] 内的音频用余弦包络平滑淡出至静音，区间外原样保留。"""
+    data, sr = sf.read(str(src_wav), dtype="float32", always_2d=True)
+    if data.shape[1] == 1:
+        data = np.repeat(data, 2, axis=1)
+    elif data.shape[1] > 2:
+        data = data[:, :2]
+    sr = int(sr)
+    total_n = data.shape[0]
+    rs = max(0.0, float(region[0]))
+    re_t = min(float(total_n) / float(sr), float(region[1]))
+    i0 = max(0, int(round(rs * sr)))
+    i1 = min(total_n, int(round(re_t * sr)))
+    out = data.copy()
+    if i1 > i0:
+        mask = np.zeros(total_n, dtype=np.float32)
+        mask[i0:i1] = 1.0
+        fade = min(int(fade_s * sr), (i1 - i0) // 2)
+        if fade > 1:
+            ramp = (0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, fade))).astype(np.float32)
+            mask[i0 : i0 + fade] = ramp
+            mask[i1 - fade : i1] = ramp[::-1]
+        out *= (1.0 - mask[:, None])
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(dst_wav), np.clip(out, -0.98, 0.98).astype(np.float32), sr, subtype="PCM_16")
+    return dst_wav
+
+
+def mix_wav_tracks(
+    base_wav: Optional[Path],
+    add_wav: Path,
+    dst_wav: Path,
+) -> Path:
+    """将新增音轨叠加到基础音轨（或直接作为新音轨输出）。"""
+    add_arr, sr = sf.read(str(add_wav), dtype="float32", always_2d=True)
+    if add_arr.shape[1] == 1:
+        add_arr = np.repeat(add_arr, 2, axis=1)
+    elif add_arr.shape[1] > 2:
+        add_arr = add_arr[:, :2]
+    sr = int(sr)
+    if base_wav is not None and Path(base_wav).is_file():
+        base_arr = _to_stereo_aligned(Path(base_wav), add_arr.shape[0], sr)
+        out = base_arr + add_arr
+    else:
+        out = add_arr.copy()
+    peak = float(np.max(np.abs(out))) if out.size else 0.0
+    if peak > 0.98:
+        out = out * (0.98 / peak)
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(dst_wav), np.clip(out, -0.98, 0.98).astype(np.float32), sr, subtype="PCM_16")
+    return dst_wav
+
+
+def write_silence_like(ref_wav: Path, dst_wav: Path) -> Path:
+    """按参考音频的长度与采样率写出静音立体声 WAV。"""
+    info = sf.info(str(ref_wav))
+    sr = int(info.samplerate or DEFAULT_SR)
+    frames = max(1, int(info.frames or sr))
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(dst_wav), np.zeros((frames, 2), dtype=np.float32), sr, subtype="PCM_16")
+    return dst_wav
+
+
 def render_and_blend_accompaniment(
     accompaniment_wav: Path,
     out_wav: Path,
@@ -864,6 +933,7 @@ def render_and_blend_accompaniment(
     reverb: float = 0.2,
     region: Optional[Sequence[float]] = None,
     orig_stem_wav: Optional[Path] = None,
+    synth_out_wav: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """渲染 MIDI 音符并按指定模式融回原伴奏，输出新伴奏 WAV。"""
     mode = str(blend_mode or "layer").strip().lower()
@@ -893,6 +963,15 @@ def render_and_blend_accompaniment(
     )
     gain_lin = float(10.0 ** (max(-36.0, min(18.0, float(gain_db))) / 20.0))
     synth *= gain_lin
+    if synth_out_wav is not None:
+        synth_out_wav = Path(synth_out_wav)
+        synth_out_wav.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(
+            str(synth_out_wav),
+            np.clip(synth, -0.98, 0.98).astype(np.float32),
+            sr,
+            subtype="PCM_16",
+        )
 
     out = base.copy()
     if mode == "layer":
@@ -918,8 +997,8 @@ def render_and_blend_accompaniment(
                 stem_arr = _to_stereo_aligned(Path(orig_stem_wav), total_n, sr)
                 out = out - stem_arr * mask[:, None]
             else:
-                # 无单轨时柔和压低选区原伴奏，给新编配留出空间
-                out = out * (1.0 - 0.5 * mask[:, None])
+                # 未指定单轨时，平滑淡出选区内的全部原伴奏，再放入新乐器
+                out = out * (1.0 - mask[:, None])
         out = out + synth
 
     elif mode == "replace_stem":
@@ -927,7 +1006,8 @@ def render_and_blend_accompaniment(
             stem_arr = _to_stereo_aligned(Path(orig_stem_wav), total_n, sr)
             out = out - stem_arr + synth
         else:
-            out = out * 0.65 + synth
+            # 未指定单轨时，整曲伴奏全部替换为新渲染轨
+            out = synth.copy()
 
     peak = float(np.max(np.abs(out))) if out.size else 0.0
     if peak > 0.98:

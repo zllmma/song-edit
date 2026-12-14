@@ -923,6 +923,21 @@ def test_plan_melody_backend_and_fast_interval() -> None:
         else:
             raise AssertionError(f"显式 SoulX + 非 2–60s 选区应被拒绝：{bad_iv}")
 
+    # 轮廓反转与音高倒序默认走 SoulX（限制 2–60s），也支持显式覆盖回 HiFiGAN
+    for mode_name in ("invert", "retrograde"):
+        p_def = normalize(
+            {"action": "melody", "say": "反转或倒序", "interval": [1.0, 5.0],
+             "melody": {"mode": mode_name}},
+            duration_s=10.0,
+        )
+        assert p_def["melody"]["backend"] == "soulx"
+        p_ov = normalize(
+            {"action": "melody", "say": "短片段用 HiFiGAN", "interval": [1.0, 1.8],
+             "melody": {"mode": mode_name, "backend": "hifigan"}},
+            duration_s=10.0,
+        )
+        assert p_ov["melody"]["backend"] == "hifigan"
+
     # 移除 auto 后，传 auto 或 unknown 均报错
     for bad in ("auto", "unknown"):
         try:
