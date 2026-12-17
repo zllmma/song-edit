@@ -36,9 +36,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .runtime import REPO
+
 log = logging.getLogger(__name__)
 
-REPO = Path(__file__).resolve().parents[2]
 OUTPUTS = REPO / "outputs"
 INDEX = OUTPUTS / "index.jsonl"
 

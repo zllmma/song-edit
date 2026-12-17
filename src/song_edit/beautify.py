@@ -17,7 +17,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import soundfile as sf
 
-REPO = Path(__file__).resolve().parents[2]
+from .runtime import REPO, build_cuda_env, env_python, hz_to_midi, run_subprocess
+
 WORKER = REPO / "workers" / "beautify_worker.py"
 
 SAMPLE_RATE = 44100
@@ -70,7 +71,7 @@ def resolve_env_python(name: str) -> Optional[Path]:
                 return p
 
     candidates: List[Path] = [
-        REPO / "envs" / name / ".venv" / "bin" / "python",
+        env_python(name),
         REPO / "envs" / name / "bin" / "python",
     ]
     if name == "fireredvad":
@@ -78,7 +79,7 @@ def resolve_env_python(name: str) -> Optional[Path]:
         # 优先复用仓库内的 stars 或 asr 环境，避免单独维护 4.4G 的 fireredvad 虚拟环境。
         for fallback in ("stars", "asr"):
             candidates.extend([
-                REPO / "envs" / fallback / ".venv" / "bin" / "python",
+                env_python(fallback),
                 REPO / "envs" / fallback / "bin" / "python",
             ])
     envs_dir = os.environ.get("MUSIC_PIPELINE_ENVS_DIR")
@@ -119,27 +120,24 @@ def check_ready() -> List[str]:
 
 
 def _build_worker_env(gpu: Optional[int] = None) -> Dict[str, str]:
-    env = dict(os.environ)
     root = beautify_root()
-    env["HUAWEI_BEAUTIFY_ROOT"] = str(root)
-    env["VOCALSTUDIO_MODELS_ROOT"] = str(models_root())
-    py_path = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{root}:{py_path}" if py_path else str(root)
+    extra: Dict[str, str] = {
+        "HUAWEI_BEAUTIFY_ROOT": str(root),
+        "VOCALSTUDIO_MODELS_ROOT": str(models_root()),
+    }
 
     stars_py = resolve_env_python("stars")
     vad_py = resolve_env_python("fireredvad") or stars_py or resolve_env_python("asr")
     muzic_py = resolve_env_python("muzic")
     if stars_py:
-        env["TECHNIQUE_STARS_PYTHON"] = str(stars_py)
-        env["MUSIC_PIPELINE_STARS_PYTHON"] = str(stars_py)
+        extra["TECHNIQUE_STARS_PYTHON"] = str(stars_py)
+        extra["MUSIC_PIPELINE_STARS_PYTHON"] = str(stars_py)
     if vad_py:
-        env["TECHNIQUE_FIREREDVAD_PYTHON"] = str(vad_py)
-        env["MUSIC_PIPELINE_FIREREDVAD_PYTHON"] = str(vad_py)
+        extra["TECHNIQUE_FIREREDVAD_PYTHON"] = str(vad_py)
+        extra["MUSIC_PIPELINE_FIREREDVAD_PYTHON"] = str(vad_py)
     if muzic_py:
-        env["MUSIC_PIPELINE_MUZIC_PYTHON"] = str(muzic_py)
-    if gpu is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    return env
+        extra["MUSIC_PIPELINE_MUZIC_PYTHON"] = str(muzic_py)
+    return build_cuda_env(gpu, pythonpath=[root], extra=extra)
 
 
 def _run_worker(argv: Sequence[str], *, gpu: Optional[int] = None, timeout_s: int = DEFAULT_TIMEOUT_S) -> None:
@@ -150,11 +148,9 @@ def _run_worker(argv: Sequence[str], *, gpu: Optional[int] = None, timeout_s: in
         )
     cmd = [str(py), "-B", str(WORKER), *argv]
     try:
-        proc = subprocess.run(
+        proc = run_subprocess(
             cmd,
             env=_build_worker_env(gpu=gpu),
-            capture_output=True,
-            text=True,
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as exc:
@@ -313,7 +309,7 @@ def notes_from_f0(f0: Sequence[float], hop_sec: float = HOP_SEC) -> List[Dict[st
     arr = np.asarray(f0, dtype=np.float64)
     midi = np.full(arr.shape, np.nan, dtype=np.float64)
     mask = np.isfinite(arr) & (arr > 0)
-    midi[mask] = 69.0 + 12.0 * np.log2(arr[mask] / 440.0)
+    midi[mask] = hz_to_midi(arr[mask])
     notes: List[Dict[str, Any]] = []
     n = len(arr)
     i = 0

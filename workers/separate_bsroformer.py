@@ -23,14 +23,23 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-import torch
-import torchaudio
+
+if __package__:
+    from ._common import make_logger, resolve_device
+else:
+    _workers_dir = str(Path(__file__).resolve().parent)
+    _added = _workers_dir not in sys.path
+    if _added:
+        sys.path.insert(0, _workers_dir)
+    try:
+        from _common import make_logger, resolve_device
+    finally:
+        if _added and sys.path and sys.path[0] == _workers_dir:
+            sys.path.pop(0)
 
 warnings.filterwarnings("ignore")
 
-
-def log(msg: str) -> None:
-    print(f"[separate_bsroformer] {msg}", file=sys.stderr, flush=True)
+log = make_logger("separate_bsroformer")
 
 
 def parse_args() -> argparse.Namespace:
@@ -49,15 +58,16 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _resolve_device(req: str) -> torch.device:
-    if req == "auto":
-        return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    if req.startswith("cuda") and not torch.cuda.is_available():
-        return torch.device("cpu")
-    return torch.device(req)
+def _resolve_device(req: str):
+    import torch
+
+    return torch.device(resolve_device(req))
 
 
-def _load_audio(path: Path) -> tuple[torch.Tensor, int]:
+def _load_audio(path: Path):
+    import torch
+    import torchaudio
+
     try:
         wav, sr = torchaudio.load(str(path))
         return wav.float(), int(sr)
@@ -95,6 +105,8 @@ def main() -> int:
     if str(msst_dir) not in sys.path:
         sys.path.insert(0, str(msst_dir))
 
+    import torch
+    import torchaudio
     from utils.audio_utils import denormalize_audio, normalize_audio
     from utils.model_utils import demix, load_start_checkpoint
     from utils.settings import get_model_from_config

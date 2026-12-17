@@ -25,11 +25,11 @@ from typing import Any
 import numpy as np
 
 from . import audio, workspace
+from .runtime import PROGRESS_ENV, REPO, build_cuda_env, emit_progress, env_python, run_subprocess
 
 log = logging.getLogger(__name__)
 
-REPO = Path(__file__).resolve().parents[2]
-ENV_PYTHON = REPO / "envs" / "asr" / ".venv" / "bin" / "python"
+ENV_PYTHON = env_python("asr")
 LIB_DIR = REPO / "libs" / "FireRedASR2S"
 WORKER = REPO / "workers" / "transcribe.py"
 MODELS = LIB_DIR / "pretrained_models"
@@ -41,16 +41,8 @@ DEFAULT_TIMEOUT_S = 900.0
 TIMELINE_VERSION = 1
 
 _IGNORE_TOKENS = frozenset({"<blank>", "<sil>", "<s>", "</s>"})
-_PROGRESS_ENV = "SONG_EDIT_PROGRESS"
-
-
-def _progress(stage: str, pct: float, msg: str = "") -> None:
-    if not os.environ.get(_PROGRESS_ENV):
-        return
-    payload: dict[str, Any] = {"stage": stage, "pct": round(float(pct), 4)}
-    if msg:
-        payload["msg"] = msg
-    print("@@progress " + json.dumps(payload, ensure_ascii=False), file=sys.stderr, flush=True)
+_PROGRESS_ENV = PROGRESS_ENV
+_progress = emit_progress
 
 
 class AsrError(RuntimeError):
@@ -120,9 +112,7 @@ def transcribe_segment(
         out = Path(tmp) / "result.json"
         info = _prepare_segment(vocals_path, start, end, wav)
 
-        env = os.environ.copy()
-        if gpu is not None:
-            env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+        env = build_cuda_env(gpu)
 
         # 模型是每次子进程现加载的（4.4GB，约 35 秒），先说一声，
         # 否则界面会安静一分钟不知道在干嘛
@@ -133,9 +123,8 @@ def transcribe_segment(
         if not has_punctuation_model():
             cmd.append("--no-punc")
         try:
-            proc = subprocess.run(
-                cmd, cwd=str(LIB_DIR), env=env,
-                capture_output=True, text=True, timeout=timeout_s,
+            proc = run_subprocess(
+                cmd, cwd=str(LIB_DIR), env=env, timeout=timeout_s,
             )
         except subprocess.TimeoutExpired as exc:
             raise AsrError(f"识别超时（{timeout_s:.0f}s）") from exc
@@ -673,9 +662,7 @@ def transcribe_timeline(
         out = Path(tmp) / "result.json"
         audio.save(wav, seg, subtype="PCM_16")
 
-        env = os.environ.copy()
-        if gpu is not None:
-            env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+        env = build_cuda_env(gpu)
 
         _progress("asr", 0.20, "识别歌词与字边界（首次加载约 35 秒）")
         print("正在加载 ASR 模型并识别整曲（首次约 35 秒）…", file=sys.stderr, flush=True)
@@ -689,9 +676,8 @@ def transcribe_timeline(
         if not has_punctuation_model():
             cmd.append("--no-punc")
         try:
-            proc = subprocess.run(
-                cmd, cwd=str(LIB_DIR), env=env,
-                capture_output=True, text=True, timeout=timeout_s,
+            proc = run_subprocess(
+                cmd, cwd=str(LIB_DIR), env=env, timeout=timeout_s,
             )
         except subprocess.TimeoutExpired as exc:
             raise AsrError(f"整曲识别超时（{timeout_s:.0f}s）") from exc

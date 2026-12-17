@@ -168,12 +168,11 @@ def mix_back(
         mix = audio.load(original_mix_path, sr=sr)
         before = audio.peak_linear(mix)
         out, s = mix_delta(mix, v0, v1, accompaniment=acc, scale=scale)
-        gv = 1.0
     elif mode == "stems":
         if acc is None:
             raise MixError("stems 模式需要 accompaniment")
-        out, gv = mix_stems(v1, acc, vocal_gain_db=vocal_gain_db,
-                            accompaniment_gain_db=accompaniment_gain_db)
+        out, _gv = mix_stems(v1, acc, vocal_gain_db=vocal_gain_db,
+                             accompaniment_gain_db=accompaniment_gain_db)
         before = audio.peak_linear(out)
         s = 1.0
     else:

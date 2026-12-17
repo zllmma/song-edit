@@ -26,16 +26,18 @@ from stable_audio_3.loading_utils import load_diffusion_cond
 SA3_WEIGHTS = (REPO / "pretrained/stable_audio_3").resolve()
 SR = 44100
 
-
-def _rms(x: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
-
-
-def _match_rms(src: np.ndarray, ref_rms: float) -> np.ndarray:
-    cur = _rms(src)
-    if cur < 1e-8 or ref_rms < 1e-8:
-        return src
-    return src * min(ref_rms / cur, 0.92 / max(float(np.max(np.abs(src))), 1e-8))
+if __package__:
+    from ._common import match_rms as _match_rms, rms as _rms
+else:
+    _workers_dir = str(Path(__file__).resolve().parent)
+    _added = _workers_dir not in sys.path
+    if _added:
+        sys.path.insert(0, _workers_dir)
+    try:
+        from _common import match_rms as _match_rms, rms as _rms
+    finally:
+        if _added and sys.path and sys.path[0] == _workers_dir:
+            sys.path.pop(0)
 
 
 def load_local_sa3(model_tag: str, device: str = "cuda"):

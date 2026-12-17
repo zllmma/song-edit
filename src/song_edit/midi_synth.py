@@ -6,17 +6,21 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import logging
 import math
 import os
 import re
 import struct
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import soundfile as sf
 
-REPO = Path(__file__).resolve().parents[2]
+from .runtime import REPO
+
+log = logging.getLogger(__name__)
+
 SFZ_DIR = REPO / "pretrained" / "sfz"
 
 DEFAULT_SR = 44100
@@ -600,8 +604,8 @@ def _postprocess_audio(stereo: np.ndarray, sr: int, reverb: float) -> Tuple[np.n
             ])
             proc = board(stereo.T.copy(), sr)
             return np.clip(proc.T, -0.98, 0.98).astype(np.float32), "pedalboard"
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("pedalboard 后处理失败，回退内置混响限幅：%s", exc)
     return _builtin_reverb_and_limit(stereo, sr, amt), "builtin"
 
 

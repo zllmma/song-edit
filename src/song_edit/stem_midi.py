@@ -9,16 +9,16 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
+from .runtime import REPO, build_cuda_env, env_python, parse_receipt, run_subprocess
+
 log = logging.getLogger(__name__)
 
-REPO = Path(__file__).resolve().parents[2]
-ENV_PYTHON = REPO / "envs" / "separate" / ".venv" / "bin" / "python"
+ENV_PYTHON = env_python("separate")
 WORKER = REPO / "workers" / "stem_midi.py"
 DEFAULT_TIMEOUT_S = 600.0
 
@@ -37,11 +37,10 @@ def check_ready() -> List[str]:
 
 
 def _build_env(gpu: Optional[int]) -> Dict[str, str]:
-    env = dict(os.environ)
-    if gpu is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    env.setdefault("TORCH_HOME", str(Path.home() / ".cache/song-edit/torch"))
-    return env
+    return build_cuda_env(
+        gpu,
+        defaults={"TORCH_HOME": str(Path.home() / ".cache/song-edit/torch")},
+    )
 
 
 def midi_json_path(stems_dir: Path, stem_id: str) -> Path:
@@ -108,11 +107,9 @@ def transcribe_stems(
         ]
         log.info("批量转录 %d 条非人声轨 MIDI → %s", len(todo), out_dir)
         try:
-            proc = subprocess.run(
+            proc = run_subprocess(
                 cmd,
                 env=_build_env(gpu),
-                capture_output=True,
-                text=True,
                 timeout=timeout_s,
             )
         except subprocess.TimeoutExpired as exc:
@@ -134,12 +131,4 @@ def transcribe_stems(
 
 
 def _parse_receipt(stdout: str) -> Dict[str, Any]:
-    for line in reversed((stdout or "").strip().splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            return json.loads(line)
-        except json.JSONDecodeError:
-            continue
-    raise StemMidiError(f"stem_midi worker 未输出有效 JSON 收据：\n{(stdout or '')[-1500:]}")
+    return parse_receipt(stdout, err_cls=StemMidiError, label="stem_midi worker")

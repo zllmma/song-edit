@@ -8,19 +8,18 @@
 from __future__ import annotations
 
 import logging
-import os
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..audio import DEFAULT_SR, Clip, load
+from ..runtime import REPO, build_cuda_env, env_python, run_subprocess
 
 log = logging.getLogger(__name__)
 
-REPO = Path(__file__).resolve().parents[3]
 LIB_DIR = REPO / "libs" / "SoulX-Singer"
-ENV_PYTHON = REPO / "envs" / "soulx" / ".venv" / "bin" / "python"
+ENV_PYTHON = env_python("soulx")
 
 MODEL_PATH = LIB_DIR / "pretrained_models" / "SoulX-Singer" / "model.pt"
 CONFIG_PATH = LIB_DIR / "soulxsinger" / "config" / "soulxsinger.yaml"
@@ -63,19 +62,14 @@ def check_ready() -> list[str]:
 
 
 def _env(gpu: int | None) -> dict[str, str]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(LIB_DIR)
-    if gpu is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    return env
+    return build_cuda_env(gpu, pythonpath=[LIB_DIR], replace_pythonpath=True)
 
 
 def _run(cmd: list[str], gpu: int | None, timeout_s: float, what: str) -> subprocess.CompletedProcess:
     log.debug("%s: %s", what, " ".join(cmd))
     try:
-        proc = subprocess.run(
-            cmd, cwd=str(LIB_DIR), env=_env(gpu),
-            capture_output=True, text=True, timeout=timeout_s,
+        proc = run_subprocess(
+            cmd, cwd=str(LIB_DIR), env=_env(gpu), timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as exc:
         raise SvsError(f"{what} 超时（>{timeout_s}s）。stderr 尾部：\n{(exc.stderr or '')[-1500:]}") from exc

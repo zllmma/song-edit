@@ -213,7 +213,6 @@ def resample(clip: Clip, sr: int) -> Clip:
     """重采样。优先 librosa，其次 scipy，都没有就抛错（不静默降质）。"""
     if sr == clip.sr:
         return clip
-    ratio = sr / clip.sr
     try:
         import librosa
 

@@ -64,6 +64,9 @@ const player = usePlayerStore()
 const loading = ref(false)
 const loadError = ref('')
 let loadSeq = 0
+const runs = ref<RepairRunSummary[]>([])
+const currentRun = ref('')
+const versionState = ref<'loading' | 'ready' | 'error'>('loading')
 
 function bindPlayer() {
   if (!song.song) return
@@ -116,9 +119,6 @@ onUnmounted(() => {
   player.releaseAudio()
   song.unload()
 })
-const runs = ref<RepairRunSummary[]>([])
-const currentRun = ref('')
-const versionState = ref<'loading' | 'ready' | 'error'>('loading')
 type ChatTraceItem = {
   name?: string
   text: string

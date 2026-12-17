@@ -10,22 +10,21 @@
 """
 from __future__ import annotations
 
-import json
 import logging
-import os
 import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .runtime import REPO, build_cuda_env, env_python, parse_receipt, run_subprocess
+
 log = logging.getLogger(__name__)
 
-REPO = Path(__file__).resolve().parents[2]
 LIB_DIR = REPO / "libs" / "YingMusic-Singer-Plus"
-ENV_PYTHON = REPO / "envs" / "yingmusic" / ".venv" / "bin" / "python"
+ENV_PYTHON = env_python("yingmusic")
 WORKER = REPO / "workers" / "separate.py"
 
-MULTI_ENV_PYTHON = REPO / "envs" / "separate" / ".venv" / "bin" / "python"
+MULTI_ENV_PYTHON = env_python("separate")
 MULTI_WORKER = REPO / "workers" / "separate_multi.py"
 
 BS_ROFORMER_DIR = REPO / "pretrained" / "BS-RoFormer-SW"
@@ -98,12 +97,13 @@ def check_multi_ready(model: str = DEFAULT_MULTI_MODEL) -> list[str]:
 
 
 def _build_multi_env(gpu: int | None) -> dict[str, str]:
-    env = dict(os.environ)
-    if gpu is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    env.setdefault("TORCH_HOME", str(Path.home() / ".cache/song-edit/torch"))
-    env.setdefault("HF_HOME", str(Path.home() / ".cache/song-edit/huggingface"))
-    return env
+    return build_cuda_env(
+        gpu,
+        defaults={
+            "TORCH_HOME": str(Path.home() / ".cache/song-edit/torch"),
+            "HF_HOME": str(Path.home() / ".cache/song-edit/huggingface"),
+        },
+    )
 
 
 def separate_instrumental_stems(
@@ -157,12 +157,10 @@ def separate_instrumental_stems(
     log.info("多轨分离 %s (%s) → %s（GPU=%s）", inp.name, model, out_dir,
              gpu if gpu is not None else "默认")
     try:
-        proc = subprocess.run(
+        proc = run_subprocess(
             cmd,
             cwd=run_cwd,
             env=run_env,
-            capture_output=True,
-            text=True,
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as exc:
@@ -185,12 +183,13 @@ def separate_instrumental_stems(
 
 
 def _build_env(gpu: int | None) -> dict[str, str]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(LIB_DIR)      # 上游靠 `from src.third_party...` 导入
-    if gpu is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    env.setdefault("HF_HOME", str(Path.home() / ".cache/song-edit/huggingface"))
-    return env
+    # 上游靠 `from src.third_party...` 导入
+    return build_cuda_env(
+        gpu,
+        pythonpath=[LIB_DIR],
+        replace_pythonpath=True,
+        defaults={"HF_HOME": str(Path.home() / ".cache/song-edit/huggingface")},
+    )
 
 
 def build_command(
@@ -247,12 +246,10 @@ def separate_tracks(
 
     t0 = time.time()
     try:
-        proc = subprocess.run(
+        proc = run_subprocess(
             cmd,
             cwd=str(LIB_DIR),
             env=_build_env(gpu),
-            capture_output=True,
-            text=True,
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as exc:
@@ -318,12 +315,4 @@ def separate_tracks(
 
 def _parse_receipt(stdout: str) -> dict:
     """worker 约定：stdout 最后一行是 JSON；前面任何噪音都忽略。"""
-    for line in reversed((stdout or "").strip().splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            return json.loads(line)
-        except json.JSONDecodeError:
-            continue
-    raise SeparateError(f"worker 没有输出可解析的收据。stdout 尾部：\n{(stdout or '')[-1500:]}")
+    return parse_receipt(stdout, err_cls=SeparateError, label="separate worker")

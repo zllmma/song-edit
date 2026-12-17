@@ -16,6 +16,8 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
+from ..runtime import hz_to_midi as _hz_to_midi
+
 NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 
 # Krumhansl-Kessler 调性轮廓
@@ -33,10 +35,6 @@ MAX_CHORD_SEGMENTS_IN_PROMPT = 32
 def midi_name(m: float) -> str:
     n = int(round(m))
     return f"{NOTE_NAMES[n % 12]}{n // 12 - 1}"
-
-
-def _hz_to_midi(hz: np.ndarray) -> np.ndarray:
-    return 69.0 + 12.0 * np.log2(hz / 440.0)
 
 
 # --------------------------------------------------------------------------

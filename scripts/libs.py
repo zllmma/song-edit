@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -105,7 +104,7 @@ def cmd_sync(args) -> int:
 
     cmds: list[list[str]] = []
     for r in todo:
-        meta, path = r["meta"], r["path"]
+        meta = r["meta"]
         if not r["exists"]:
             cmds.append(["git", "clone", meta["url"], meta["path"]])
             cmds.append(["git", "-C", meta["path"], "checkout", meta["commit"]])

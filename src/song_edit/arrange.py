@@ -22,12 +22,21 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import soundfile as sf
 
+from .runtime import (
+    REPO,
+    build_cuda_env,
+    env_python,
+    match_rms as _match_rms,
+    parse_receipt,
+    rms as _rms,
+    run_subprocess,
+)
+
 log = logging.getLogger(__name__)
 
-REPO = Path(__file__).resolve().parents[2]
-BEAT_ENV_PYTHON = REPO / "envs" / "beat" / ".venv" / "bin" / "python"
-ARRANGE_ENV_PYTHON = REPO / "envs" / "arrange" / ".venv" / "bin" / "python"
-SA3_ENV_PYTHON = REPO / "envs" / "sa3" / ".venv" / "bin" / "python"
+BEAT_ENV_PYTHON = env_python("beat")
+ARRANGE_ENV_PYTHON = env_python("arrange")
+SA3_ENV_PYTHON = env_python("sa3")
 
 BEAT_WORKER = REPO / "workers" / "arrange_beats.py"
 SAG_WORKER = REPO / "workers" / "arrange_sag.py"
@@ -186,8 +195,8 @@ def pick_best_gpu(explicit_gpu: Optional[int] = None) -> int:
         if cands:
             cands.sort(reverse=True)
             return cands[0][1]
-    except Exception:
-        pass
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        log.debug("自动探测 GPU 显存失败，回退至 GPU 0：%s", exc)
     return 0
 
 
@@ -199,35 +208,30 @@ def _run_worker(
 ) -> Dict[str, Any]:
     if not python_bin.is_file():
         raise ArrangeError(f"推理环境不存在：{python_bin}")
-    env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = str(pick_best_gpu(gpu))
-    env["HF_HUB_OFFLINE"] = "1"
-    env["TRANSFORMERS_OFFLINE"] = "1"
-    env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+    env = build_cuda_env(
+        pick_best_gpu(gpu),
+        extra={
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1",
+        },
+    )
 
     full_cmd = [str(python_bin), *cmd]
     log.info("Running arrange worker (GPU %s): %s", env["CUDA_VISIBLE_DEVICES"], " ".join(full_cmd))
-    proc = subprocess.run(
-        full_cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout_s,
-    )
+    try:
+        proc = run_subprocess(
+            full_cmd,
+            env=env,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ArrangeError(f"Worker 执行超时（>{timeout_s}s）") from exc
     if proc.returncode != 0:
         tail = "\n".join((proc.stderr or proc.stdout).splitlines()[-25:])
         raise ArrangeError(f"Worker 执行失败 (exit={proc.returncode}):\n{tail}")
 
-    # Parse last JSON line from stdout if present
-    for line in reversed((proc.stdout or "").splitlines()):
-        line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            try:
-                return json.loads(line)
-            except json.JSONDecodeError:
-                pass
-    return {"ok": True}
+    return parse_receipt(proc.stdout, default={"ok": True})
 
 
 def snap_range_to_downbeats(
@@ -252,17 +256,6 @@ def snap_range_to_downbeats(
         higher = [t for t in grid if t > snapped_start + 0.5]
         snapped_end = higher[0] if higher else duration_s
     return round(snapped_start, 4), round(snapped_end, 4)
-
-
-def _rms(x: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
-
-
-def _match_rms(src: np.ndarray, ref_rms: float) -> np.ndarray:
-    cur = _rms(src)
-    if cur < 1e-8 or ref_rms < 1e-8:
-        return src
-    return src * min(ref_rms / cur, 0.92 / max(float(np.max(np.abs(src))), 1e-8))
 
 
 def _file_rms(path: Path, start: float = 0, end: Optional[float] = None) -> float:

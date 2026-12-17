@@ -1,10 +1,13 @@
 """Studio GUI 后端与 CLI 参数翻译测试（零 GPU / 离线可全量运行）。"""
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import os
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,9 +18,9 @@ import soundfile as sf
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from song_edit import beautify
+from song_edit import beautify, runtime
 from song_edit.gui.jobs import JobError, build_argv
-from song_edit.gui.studio import StudioOps
+from song_edit.gui.studio import MAX_KEPT_JOBS, StudioManager, StudioOps
 
 
 # ==========================================================================
@@ -1001,6 +1004,202 @@ def test_studio_midi_edit_endpoints_and_agent() -> None:
             assert client.post(f"/api/songs/{song_id}/repair-runs/{run1}/activate").status_code == 200
             fixed_ids_r1 = [s["id"] for s in client.get(f"/api/songs/{song_id}").json().get("stems_fixed") or []]
             assert "strings" not in fixed_ids_r1, fixed_ids_r1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _pid_alive(pid: int) -> bool:
+    """判断给定 PID 是否仍在运行（已退出或待回收僵尸进程视为已退出）。"""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.is_file():
+        try:
+            content = stat.read_text(encoding="utf-8", errors="replace")
+            after_comm = content.rsplit(")", 1)[-1].strip()
+            if after_comm.startswith("Z"):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def test_studio_jobs_pruning() -> None:
+    tmp = Path("/data/local/tmp/song_edit_studio_prune_test")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        # 1) 混合 running 与终态任务：超出 MAX_KEPT_JOBS 时淘汰最早的已结束任务，永不淘汰 running
+        studio = StudioManager(data_dir=tmp / "mixed", ops=_mock_ops())
+        running_ids = [studio._new_job("process", f"s_run_{i}")["id"] for i in range(3)]
+
+        terminal_states = ("done", "error", "cancelled")
+        finished_ids: List[str] = []
+        extra_finished = MAX_KEPT_JOBS + 12
+        for i in range(extra_finished):
+            j = studio._new_job("fix", f"s_fin_{i}")
+            j["status"] = terminal_states[i % len(terminal_states)]
+            finished_ids.append(j["id"])
+
+        # 再新建一个 running 任务，触发对最后那条终态任务的淘汰收敛
+        tail_running = studio._new_job("analyze", "s_tail_run")["id"]
+        assert len(studio.jobs) == MAX_KEPT_JOBS, len(studio.jobs)
+        for rid in running_ids + [tail_running]:
+            assert rid in studio.jobs, f"running 任务 {rid} 不应被淘汰"
+
+        # 剩余终态槽位 = MAX_KEPT_JOBS - 4（3 个早期 running + 1 个尾部 running）
+        kept_finished = MAX_KEPT_JOBS - 4
+        evicted_count = extra_finished - kept_finished
+        for old_id in finished_ids[:evicted_count]:
+            assert old_id not in studio.jobs, f"最早的已结束任务 {old_id} 应被淘汰"
+        for recent_id in finished_ids[evicted_count:]:
+            assert recent_id in studio.jobs, f"较新的已结束任务 {recent_id} 应保留"
+
+        # 2) 全 running 超出上限：一个也不淘汰；转为终态后再新建任务时正常按上限淘汰
+        studio2 = StudioManager(data_dir=tmp / "all_running", ops=_mock_ops())
+        all_run_ids = [studio2._new_job("process", f"r_{i}")["id"] for i in range(MAX_KEPT_JOBS + 5)]
+        assert len(studio2.jobs) == MAX_KEPT_JOBS + 5
+        assert all(jid in studio2.jobs for jid in all_run_ids)
+
+        for jid in all_run_ids[:10]:
+            studio2.jobs[jid]["status"] = "done"
+        newest = studio2._new_job("fix", "r_new")["id"]
+        assert len(studio2.jobs) == MAX_KEPT_JOBS
+        assert newest in studio2.jobs
+        for jid in all_run_ids[:6]:
+            assert jid not in studio2.jobs
+        for jid in all_run_ids[6:]:
+            assert jid in studio2.jobs
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_studio_cancel_kills_subprocess_and_releases_gpu() -> None:
+    tmp = Path("/data/local/tmp/song_edit_studio_cancel_subproc_test")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+
+    child_code = (
+        "import os, sys, time\n"
+        "with open(sys.argv[1], 'w', encoding='utf-8') as f:\n"
+        "    f.write(str(os.getpid()))\n"
+        "    f.flush()\n"
+        "time.sleep(30)\n"
+    )
+
+    async def _run() -> None:
+        studio = StudioManager(data_dir=tmp, ops=_mock_ops())
+        assert studio.gpu_status() == {"busy": False, "holder": None, "queued": 0}
+
+        pid_file = tmp / "child.pid"
+        job1 = studio._new_job("process", "song_cancel_1")
+
+        def blocking_fn(job: Dict[str, Any]) -> None:
+            runtime.run_subprocess(
+                [sys.executable, "-c", child_code, str(pid_file)],
+                timeout=30.0,
+            )
+            job["status"] = "done"
+
+        task1 = asyncio.create_task(studio._run_locked(job1, blocking_fn))
+        job1["_task"] = task1
+
+        # 等待子进程真实拉起并写出 PID
+        child_pid = 0
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if pid_file.is_file():
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    child_pid = int(raw)
+                    break
+            await asyncio.sleep(0.02)
+
+        assert child_pid > 0, "阻塞子进程未启动或未写出 PID"
+        assert _pid_alive(child_pid), f"子进程应当正在运行：pid={child_pid}"
+        assert studio.gpu_status()["busy"] is True
+        assert studio.gpu_status()["holder"] == "process:song_cancel_1"
+
+        # 取消运行中的任务：须在 2 秒内杀死真实子进程、收敛为 cancelled 并释放 GPU 锁
+        t0 = time.monotonic()
+        cancel_res = studio.cancel_job(job1["id"])
+        assert cancel_res is not None and cancel_res.get("cancelled") is True
+        await asyncio.wait_for(task1, timeout=2.0)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 2.0, f"取消响应过慢：{elapsed:.3f}s"
+        assert job1["status"] == "cancelled", job1
+        assert studio.gpu_status() == {"busy": False, "holder": None, "queued": 0}
+        assert studio._gpu_holder is None
+
+        reap_deadline = time.monotonic() + 0.5
+        while time.monotonic() < reap_deadline and _pid_alive(child_pid):
+            await asyncio.sleep(0.02)
+        assert not _pid_alive(child_pid), f"取消后子进程仍残留：pid={child_pid}"
+
+        # 后续任务应能立即拿到 GPU 锁并干净完成
+        seen_busy: List[Dict[str, Any]] = []
+        job2 = studio._new_job("fix", "song_cancel_2")
+
+        def quick_fn(job: Dict[str, Any]) -> None:
+            seen_busy.append(studio.gpu_status())
+            job["status"] = "done"
+            job["progress"] = 100
+            job["message"] = "ok"
+
+        t_next = time.monotonic()
+        task2 = asyncio.create_task(studio._run_locked(job2, quick_fn))
+        job2["_task"] = task2
+        await asyncio.wait_for(task2, timeout=1.0)
+        assert (time.monotonic() - t_next) < 1.0
+        assert job2["status"] == "done"
+        assert seen_busy and seen_busy[0]["busy"] is True and seen_busy[0]["holder"] == "fix:song_cancel_2"
+        assert studio.gpu_status() == {"busy": False, "holder": None, "queued": 0}
+
+        # 附带验证：排队中的任务被取消不会执行、且不影响持锁任务正常完成
+        gate = threading.Event()
+        entered = threading.Event()
+        job3 = studio._new_job("fix", "song_hold")
+        job4 = studio._new_job("fix", "song_wait")
+        job4_ran = False
+
+        def hold_fn(job: Dict[str, Any]) -> None:
+            entered.set()
+            gate.wait(timeout=3.0)
+            job["status"] = "done"
+
+        def wait_fn(job: Dict[str, Any]) -> None:
+            nonlocal job4_ran
+            job4_ran = True
+            job["status"] = "done"
+
+        task3 = asyncio.create_task(studio._run_locked(job3, hold_fn))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task4 = asyncio.create_task(studio._run_locked(job4, wait_fn))
+        wait_deadline = time.monotonic() + 1.0
+        while not job4.get("waiting") and time.monotonic() < wait_deadline:
+            await asyncio.sleep(0.01)
+        assert job4.get("waiting") is True
+
+        c4 = studio.cancel_job(job4["id"])
+        assert c4 is not None and c4["status"] == "cancelled"
+        await asyncio.wait_for(task4, timeout=1.0)
+        assert job4["status"] == "cancelled" and not job4_ran
+
+        gate.set()
+        await asyncio.wait_for(task3, timeout=1.0)
+        assert job3["status"] == "done"
+        assert studio.gpu_status() == {"busy": False, "holder": None, "queued": 0}
+
+    try:
+        asyncio.run(_run())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

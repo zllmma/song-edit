@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import signal
@@ -21,8 +22,11 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parents[3]
 TERMINAL = frozenset({"done", "failed", "cancelled"})
@@ -30,6 +34,63 @@ PROGRESS_PREFIX = "@@progress "
 
 # 排队久了任务会堆内存，超过这个数量就丢掉最早的已完成任务
 MAX_KEPT_JOBS = 60
+
+
+class GpuCoordinator:
+    """跨 asyncio（StudioManager）与后台线程（JobManager）的轻量 GPU 互斥协调器。"""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._busy = False
+        self._holder: str | None = None
+        self._queued = 0
+
+    @property
+    def is_busy(self) -> bool:
+        with self._cond:
+            return self._busy
+
+    def acquire(
+        self,
+        holder: str,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        poll_s: float = 0.05,
+    ) -> bool:
+        """阻塞等待 GPU 空闲并登记占用；等待期间若 cancel_check() 为真则放弃并返回 False。"""
+        with self._cond:
+            if self._busy:
+                self._queued += 1
+                try:
+                    while self._busy:
+                        if cancel_check is not None and cancel_check():
+                            return False
+                        self._cond.wait(timeout=poll_s)
+                finally:
+                    self._queued -= 1
+            if cancel_check is not None and cancel_check():
+                return False
+            self._busy = True
+            self._holder = holder
+            return True
+
+    def release(self) -> None:
+        with self._cond:
+            self._busy = False
+            self._holder = None
+            self._cond.notify_all()
+
+    def wakeup(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    def status(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "busy": self._busy,
+                "holder": self._holder,
+                "queued": self._queued,
+            }
 
 
 class JobError(ValueError):
@@ -256,11 +317,17 @@ class JobManager:
     出现两个任务抢同一张卡把显存撑爆。真要并行就把 gpu 指定开。
     """
 
-    def __init__(self, *, max_concurrent: int = 1) -> None:
+    def __init__(
+        self,
+        *,
+        max_concurrent: int = 1,
+        gpu_coordinator: GpuCoordinator | None = None,
+    ) -> None:
         self._jobs: dict[str, Job] = {}
         self._order: list[str] = []
         self._guard = threading.Lock()
         self._queue: queue.Queue[str | None] = queue.Queue()
+        self._gpu_coordinator = gpu_coordinator
         for i in range(max(1, max_concurrent)):
             threading.Thread(target=self._worker, name=f"job-worker-{i}", daemon=True).start()
 
@@ -305,6 +372,8 @@ class JobManager:
             return False
 
         job.cancel_requested = True
+        if self._gpu_coordinator is not None:
+            self._gpu_coordinator.wakeup()
         proc = job.proc
         if proc is not None and proc.poll() is None:
             _kill_tree(proc, signal.SIGTERM)
@@ -345,6 +414,27 @@ class JobManager:
             self._run(job)
 
     def _run(self, job: Job) -> None:
+        coordinator = self._gpu_coordinator
+        acquired = False
+        if coordinator is not None:
+            if coordinator.is_busy:
+                job.set_stage("等待 GPU 空闲", 0.0)
+            acquired = coordinator.acquire(
+                f"agent:{job.kind}:{job.id}",
+                cancel_check=lambda: job.cancel_requested,
+            )
+            if not acquired:
+                job.status = "cancelled"
+                job.stage = "已取消"
+                job.finished_at = job.finished_at or time.time()
+                return
+        try:
+            self._run_subprocess(job)
+        finally:
+            if acquired and coordinator is not None:
+                coordinator.release()
+
+    def _run_subprocess(self, job: Job) -> None:
         job.status = "running"
         job.started_at = time.time()
         job.set_stage("启动中", 0.01)
@@ -424,8 +514,8 @@ def _pump_stdout(job: Job, pipe: Any, chunks: list[str]) -> None:
     finally:
         try:
             pipe.close()
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            logger.debug("关闭子进程 stdout 管道失败：%s", exc)
 
 
 def _pump_stderr(job: Job, pipe: Any) -> None:
@@ -450,8 +540,8 @@ def _pump_stderr(job: Job, pipe: Any) -> None:
     finally:
         try:
             pipe.close()
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            logger.debug("关闭子进程 stderr 管道失败：%s", exc)
 
 
 def _kill_tree(proc: subprocess.Popen, sig: int) -> None:

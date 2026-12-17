@@ -25,12 +25,21 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-import torch
-import torchaudio
 
+if __package__:
+    from ._common import make_logger
+else:
+    _workers_dir = str(Path(__file__).resolve().parent)
+    _added = _workers_dir not in sys.path
+    if _added:
+        sys.path.insert(0, _workers_dir)
+    try:
+        from _common import make_logger
+    finally:
+        if _added and sys.path and sys.path[0] == _workers_dir:
+            sys.path.pop(0)
 
-def log(msg: str) -> None:
-    print(f"[separate] {msg}", file=sys.stderr, flush=True)
+log = make_logger("separate")
 
 
 def parse_args() -> argparse.Namespace:
@@ -57,6 +66,8 @@ def main() -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    import torchaudio
 
     t0 = time.time()
     wav, sr = torchaudio.load(str(inp))

@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 
+from .runtime import hz_to_midi as _hz_to_midi
+
 # 人声 F0 的搜索范围：C2–C6，覆盖男女声的绝大多数情况
 FMIN_HZ = 65.0
 FMAX_HZ = 1046.0
@@ -36,12 +38,6 @@ class Curve:
     t: list[float]              # 每个点的起始时间（秒）
     midi: list[float | None]    # None = 这一段没声音
     total: float                # 整段时长
-
-
-def _hz_to_midi(hz: float) -> float:
-    import math
-
-    return 69.0 + 12.0 * math.log2(hz / 440.0)
 
 
 def _durations(segment: dict) -> list[float]:

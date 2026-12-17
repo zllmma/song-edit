@@ -17,12 +17,21 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-import torch
-import torchaudio
 
+if __package__:
+    from ._common import make_logger, resolve_device
+else:
+    _workers_dir = str(Path(__file__).resolve().parent)
+    _added = _workers_dir not in sys.path
+    if _added:
+        sys.path.insert(0, _workers_dir)
+    try:
+        from _common import make_logger, resolve_device
+    finally:
+        if _added and sys.path and sys.path[0] == _workers_dir:
+            sys.path.pop(0)
 
-def log(msg: str) -> None:
-    print(f"[separate_multi] {msg}", file=sys.stderr, flush=True)
+log = make_logger("separate_multi")
 
 
 def parse_args() -> argparse.Namespace:
@@ -40,12 +49,10 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def _resolve_device(req: str) -> torch.device:
-    if req == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if req.startswith("cuda") and not torch.cuda.is_available():
-        return torch.device("cpu")
-    return torch.device(req)
+def _resolve_device(req: str):
+    import torch
+
+    return torch.device(resolve_device(req))
 
 
 def main() -> int:
@@ -60,6 +67,8 @@ def main() -> int:
     t0 = time.time()
     device = _resolve_device(args.device)
 
+    import torch
+    import torchaudio
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
 

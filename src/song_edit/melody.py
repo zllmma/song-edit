@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from statistics import median
 
-from .score import REST_PHONEME, Score
+from .score import Score
 
 # 绝对兜底音域（MIDI）。超出直接拒绝，不让模型去试。
 HARD_LO, HARD_HI = 24, 96

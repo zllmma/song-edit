@@ -31,6 +31,19 @@ SR = 44100
 WIN_SAMPLES = 2097152
 WIN_SEC = WIN_SAMPLES / SR  # ~47.554467s
 
+if __package__:
+    from ._common import match_rms as _match_rms, rms as _rms
+else:
+    _workers_dir = str(Path(__file__).resolve().parent)
+    _added = _workers_dir not in sys.path
+    if _added:
+        sys.path.insert(0, _workers_dir)
+    try:
+        from _common import match_rms as _match_rms, rms as _rms
+    finally:
+        if _added and sys.path and sys.path[0] == _workers_dir:
+            sys.path.pop(0)
+
 
 # Native MuseControlLite IDs. The checkpoint's intro embedding is zero.
 STRUCTURE_IDS = {"intro": 0, "outro": 1, "break": 2, "bridge": 3, "inst": 4,
@@ -184,21 +197,6 @@ def cmd_harmonize(args: argparse.Namespace) -> int:
     out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"ok": True, "segments": len(merged), "elapsed_s": payload["elapsed_s"]}), flush=True)
     return 0
-
-
-def _rms(x) -> float:
-    import numpy as np
-
-    return float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
-
-
-def _match_rms(src, ref_rms: float):
-    import numpy as np
-
-    cur = _rms(src)
-    if cur < 1e-8 or ref_rms < 1e-8:
-        return src
-    return src * min(ref_rms / cur, 0.92 / max(float(np.max(np.abs(src))), 1e-8))
 
 
 def cmd_generate(args: argparse.Namespace) -> int:

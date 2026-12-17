@@ -26,9 +26,20 @@ import pretty_midi
 import soundfile as sf
 from scipy import signal as scipy_signal
 
+if __package__:
+    from ._common import make_logger, rms
+else:
+    _workers_dir = str(Path(__file__).resolve().parent)
+    _added = _workers_dir not in sys.path
+    if _added:
+        sys.path.insert(0, _workers_dir)
+    try:
+        from _common import make_logger, rms
+    finally:
+        if _added and sys.path and sys.path[0] == _workers_dir:
+            sys.path.pop(0)
 
-def log(msg: str) -> None:
-    print(f"[stem_midi] {msg}", file=sys.stderr, flush=True)
+log = make_logger("stem_midi")
 
 
 # 按乐器设定基础参数：(min_hz, max_hz, min_note_ms, onset_thresh, frame_thresh, gm_program)
@@ -71,8 +82,7 @@ def _load_mono(wav_path: Path, target_sr: int = 22050) -> Tuple[np.ndarray, int]
 def _rms_db(y: np.ndarray) -> float:
     if y.size == 0:
         return -120.0
-    rms = float(np.sqrt(np.mean(y.astype(np.float64) ** 2)))
-    return 20.0 * math.log10(max(rms, 1e-8))
+    return 20.0 * math.log10(max(rms(y), 1e-8))
 
 
 def _bandpass(y: np.ndarray, sr: int, lo: float, hi: float) -> np.ndarray:
@@ -217,7 +227,7 @@ def _transcribe_pitched(
     if y.size < 2205 or _rms_db(y) < -55.0:
         return [], pm_empty
 
-    _model_out, midi_data, note_events = predict(
+    _model_out, _midi_data, note_events = predict(
         str(wav_path),
         model_or_model_path=bp_model,
         onset_threshold=onset_th,

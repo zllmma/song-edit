@@ -7,21 +7,25 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
-
-import numpy as np
 import logging
-import os
-import sys
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
+import numpy as np
 
 from . import audio, workspace
 from .audio import DEFAULT_CROSSFADE_S, DEFAULT_SR, Clip
 from .constants import MAX_MELODY_SOULX_S, MIN_INTERVAL_S
 from .melody import MelodyPlan
+from .runtime import (
+    PROGRESS_ENV as PROGRESS_ENV,
+    REPO as REPO,
+    emit_progress,
+)
 from .validate import validate_interval
 from .yingmusic import (
     CKPT_DIR,
@@ -33,24 +37,7 @@ from .yingmusic import (
 
 log = logging.getLogger(__name__)
 
-REPO = Path(__file__).resolve().parents[2]
-
-PROGRESS_ENV = "SONG_EDIT_PROGRESS"
-
-
-def _progress(stage: str, pct: float, msg: str = "") -> None:
-    """结构化进度，写 stderr。
-
-    只有设置了 SONG_EDIT_PROGRESS 才输出，所以终端里手敲命令不会多出
-    机器格式的行；GUI 用子进程跑时把它设成 1，逐行解析即可。
-    格式是单行 JSON 加 @@progress 前缀，方便和多行日志区分。
-    """
-    if not os.environ.get(PROGRESS_ENV):
-        return
-    payload = {"stage": stage, "pct": round(float(pct), 4)}
-    if msg:
-        payload["msg"] = msg
-    print("@@progress " + json.dumps(payload, ensure_ascii=False), file=sys.stderr, flush=True)
+_progress = emit_progress
 
 
 class EditError(RuntimeError):
@@ -683,7 +670,6 @@ def edit_melody(
         check_range,
         jump_warnings,
         n_slots,
-        slot_indices,
         summarise,
     )
     from .score import load_score, pitch_range, write_metadata

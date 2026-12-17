@@ -10,19 +10,18 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .audio import DEFAULT_SR, Clip, load
+from .runtime import REPO, build_cuda_env, env_python, run_subprocess
 
 log = logging.getLogger(__name__)
 
-REPO = Path(__file__).resolve().parents[2]
 LIB_DIR = REPO / "libs" / "YingMusic-Singer-Plus"
-ENV_PYTHON = REPO / "envs" / "yingmusic" / ".venv" / "bin" / "python"
+ENV_PYTHON = env_python("yingmusic")
 CKPT_DIR = REPO / "pretrained" / "YingMusic-Singer-Plus"
 
 DEFAULT_TIMEOUT_S = 900
@@ -106,14 +105,14 @@ def check_ready() -> list[str]:
 
 
 def _build_env(gpu: int | None) -> dict[str, str]:
-    env = dict(os.environ)
-    # 上游靠 cwd 和 PYTHONPATH 找 src.YingMusicSinger，必须两个都设
-    env["PYTHONPATH"] = str(LIB_DIR)
-    if gpu is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    # 上游靠 cwd 和 PYTHONPATH 找 src.YingMusicSinger，必须两个都设；
     # 别把上游下载的权重写进仓库
-    env.setdefault("HF_HOME", str(Path.home() / ".cache/song-edit/huggingface"))
-    return env
+    return build_cuda_env(
+        gpu,
+        pythonpath=[LIB_DIR],
+        replace_pythonpath=True,
+        defaults={"HF_HOME": str(Path.home() / ".cache/song-edit/huggingface")},
+    )
 
 
 def build_command(
@@ -188,12 +187,10 @@ def synthesize_batch(
 
     t0 = time.time()
     try:
-        proc = subprocess.run(
+        proc = run_subprocess(
             cmd,
             cwd=str(LIB_DIR),
             env=_build_env(gpu),
-            capture_output=True,
-            text=True,
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as exc:

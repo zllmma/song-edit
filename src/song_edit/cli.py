@@ -16,7 +16,6 @@ import sys
 from pathlib import Path
 
 from . import audio, workspace
-from .constants import MAX_INTERVAL_S, MIN_INTERVAL_S
 from .pipeline import EditError, edit_melody, edit_vocals
 from . import mix as mix_mod
 from .melody import MelodyError, MelodyPlan

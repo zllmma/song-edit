@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
+from typing import Any
+
 from . import profile as profile_mod
 
 CACHE_LIMIT = 16
