@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from ... import beautify, pipeline
 from ...agent import describe as agent_describe
@@ -288,7 +289,7 @@ async def get_job(job_id: str, request: Request) -> Dict[str, Any]:
 @router.post("/api/jobs/{job_id}/cancel")
 async def cancel_job(job_id: str, request: Request) -> Dict[str, Any]:
     studio = _get_studio(request)
-    res = studio.cancel_job(job_id)
+    res = await run_in_threadpool(studio.cancel_job, job_id)
     if res is None:
         raise HTTPException(404, "job not found")
     return res

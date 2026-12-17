@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 import numpy as np
@@ -589,9 +589,11 @@ class StudioMediaMixin:
         type_counts: Optional[Dict[str, int]] = None,
         audio_override: Optional[Path] = None,
         extra_meta: Optional[Dict[str, Any]] = None,
+        pending_issues: Optional[List[Dict[str, Any]]] = None,
+        pending_duration: Optional[float] = None,
+        on_commit: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
-        if job.get("cancelled"):
-            raise _JobCancelled()
+        self._check_not_cancelled(job)
         work_dir = Path(song["work_dir"])
         t0 = time.perf_counter()
 
@@ -612,55 +614,92 @@ class StudioMediaMixin:
                     tempfile.TemporaryDirectory(prefix=".split-", dir=work_dir)
                 ))
                 self._split_backing(job, snapshot_accomp, snapshot_fixed_stems)
+                self._check_not_cancelled(job)
                 if job.get("stem_warning"):
                     summary += " · " + job["stem_warning"]
             elif (work_dir / "fixed_stems").is_dir():
                 snapshot_fixed_stems = work_dir / "fixed_stems"
 
-            # 重算展示 Mel（基于人声轨）
-            mel_fixed = beautify.write_fixed_mel(work_dir, edited_vocals, regions) if regions else None
+            # 在隔离临时目录重算展示 Mel，取消时不污染当前生效的 mel_fixed.npy / mel_fixed_u8.json
+            mel_fixed: Optional[Dict[str, Any]] = None
+            mel_stage_npy: Optional[Path] = None
+            if regions:
+                mel_stage_dir = Path(stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix=".mel-", dir=work_dir)
+                ))
+                mel_fixed = beautify.write_fixed_mel(mel_stage_dir, edited_vocals, regions)
+                self._check_not_cancelled(job)
+                cand_mel_npy = mel_stage_dir / "mel_fixed.npy"
+                if cand_mel_npy.is_file():
+                    mel_stage_npy = cand_mel_npy
 
-            # 更新内存中歌状态
+            # 预加载 F0 与构造 editor 快照到局部变量，提交门控通过前绝不修改 song 或 work_dir
             hop = float((song.get("f0Orig") or {}).get("hopSec") or beautify.HOP_SEC)
+            f0_hz_list: Optional[List[float]] = None
             if f0_fixed_path is not None and f0_fixed_path.is_file():
-                hz = np.load(f0_fixed_path, allow_pickle=False).astype(float).tolist()
-                song["f0Fixed"] = {"hopSec": hop, "hz": hz}
-            if mel_fixed is not None:
-                song["melFixed"] = mel_fixed
-            if sentences_fixed:
-                song["sentencesFixed"] = sentences_fixed
+                f0_hz_list = np.load(f0_fixed_path, allow_pickle=False).astype(float).tolist()
 
+            effective_sents_fixed = (
+                sentences_fixed if sentences_fixed else (song.get("sentencesFixed") or [])
+            )
+            effective_duration = (
+                pending_duration if pending_duration is not None else song.get("duration")
+            )
+            effective_issues = (
+                pending_issues if pending_issues is not None else (song.get("issues") or [])
+            )
             editor_payload = {
                 "sentences": song.get("sentencesOrig") or song.get("sentences") or [],
                 "sentencesOrig": song.get("sentencesOrig") or song.get("sentences") or [],
-                "sentencesFixed": song.get("sentencesFixed") or [],
+                "sentencesFixed": effective_sents_fixed,
                 "notes": song.get("notes") or [],
-                "duration": song.get("duration"),
-                "issues": song.get("issues") or [],
+                "duration": effective_duration,
+                "issues": effective_issues,
             }
 
-            manifest = versions.publish_version(
-                work_dir,
-                song["id"],
-                job["id"],
-                operation=operation,
-                summary=summary,
-                audio_wav=audio_override,
-                vocals_wav=edited_vocals,
-                accompaniment_wav=snapshot_accomp,
-                fixed_stems_dir=snapshot_fixed_stems,
-                f0_npy=f0_fixed_path,
-                mel_u8=mel_fixed,
-                editor_payload=editor_payload,
-                issue_ids=issue_ids,
-                type_counts=type_counts,
-                regions=regions,
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-                extra_meta=extra_meta,
-            )
-        song["repair_run_id"] = manifest["run_id"]
-        self._save_song(song)
-        job["repair_run_id"] = manifest["run_id"]
+            # 原子提交门控：此前取消全部安全回滚且零污染；通过后进入不可取消的最终落盘阶段
+            self._begin_commit(job)
+            try:
+                manifest = versions.publish_version(
+                    work_dir,
+                    song["id"],
+                    job["id"],
+                    operation=operation,
+                    summary=summary,
+                    audio_wav=audio_override,
+                    vocals_wav=edited_vocals,
+                    accompaniment_wav=snapshot_accomp,
+                    fixed_stems_dir=snapshot_fixed_stems,
+                    f0_npy=f0_fixed_path,
+                    mel_u8=mel_fixed,
+                    editor_payload=editor_payload,
+                    issue_ids=issue_ids,
+                    type_counts=type_counts,
+                    regions=regions,
+                    duration_ms=int((time.perf_counter() - t0) * 1000),
+                    extra_meta=extra_meta,
+                )
+                if mel_stage_npy is not None and mel_stage_npy.is_file():
+                    versions._atomic_copy(mel_stage_npy, work_dir / "mel_fixed.npy")
+                if on_commit is not None:
+                    on_commit()
+                if pending_issues is not None:
+                    song["issues"] = pending_issues
+                if pending_duration is not None:
+                    song["duration"] = pending_duration
+                if f0_hz_list is not None:
+                    song["f0Fixed"] = {"hopSec": hop, "hz": f0_hz_list}
+                if mel_fixed is not None:
+                    song["melFixed"] = mel_fixed
+                if sentences_fixed:
+                    song["sentencesFixed"] = sentences_fixed
+                song["repair_run_id"] = manifest["run_id"]
+                self._save_song(song)
+                job["repair_run_id"] = manifest["run_id"]
+                self._finish_commit(job)
+            except BaseException:
+                self._abort_commit(job)
+                raise
         return manifest
 
     def _write_fixed_stem_midi(
@@ -939,13 +978,13 @@ class StudioMediaMixin:
                 midi_cfg=midi_cfg,
                 interval=interval,
             )
-            if midi_cfg.get("stem_id"):
+            def _persist_midi_on_commit() -> None:
+                if not midi_cfg.get("stem_id"):
+                    return
                 try:
                     self.save_stem_midi(
                         song_id, str(midi_cfg["stem_id"]), resolved_notes, instrument=meta["instrument"]
                     )
-                except (ProcessCancelled, _JobCancelled):
-                    raise
                 except Exception as exc:
                     print(f"[studio] save stem midi skipped: {exc}", flush=True)
 
@@ -975,6 +1014,7 @@ class StudioMediaMixin:
                 sentences_fixed=song.get("sentencesFixed"),
                 regions=[interval] if (interval and len(interval) == 2) else (),
                 type_counts={"伴奏 MIDI": 1},
+                on_commit=_persist_midi_on_commit,
                 extra_meta={
                     "interval": interval,
                     "instrument": meta["instrument"],

@@ -23,12 +23,19 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
+
+from ..runtime import (
+    DEFAULT_KILL_GRACE_S,
+    INHERIT_PGID_ENV,
+    REPO,
+    list_pgid_alive_pids,
+    safe_signal_pgid,
+    terminate_process_group,
+)
 
 logger = logging.getLogger(__name__)
 
-REPO = Path(__file__).resolve().parents[3]
 TERMINAL = frozenset({"done", "failed", "cancelled"})
 PROGRESS_PREFIX = "@@progress "
 
@@ -36,33 +43,66 @@ PROGRESS_PREFIX = "@@progress "
 MAX_KEPT_JOBS = 60
 
 
+def normalize_gpu_id(gpu: Any) -> int | None:
+    """将显式 GPU 编号规范化为非负整数；无法静态确定实际 GPU 时返回 ``None``。"""
+    if gpu is None or isinstance(gpu, bool):
+        return None
+    if isinstance(gpu, int):
+        return gpu if gpu >= 0 else None
+    if isinstance(gpu, str):
+        text = gpu.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
 class GpuCoordinator:
-    """跨 asyncio（StudioManager）与后台线程（JobManager）的轻量 GPU 互斥协调器。"""
+    """跨 asyncio（StudioManager）与后台线程（JobManager）的按卡 GPU 协调器。
+
+    调度规则：
+    - 显式同一张 GPU（如 ``gpu=0`` 与 ``gpu=0``）严格串行；
+    - 显式不同 GPU（如 ``gpu=0`` 与 ``gpu=1``）允许并行；
+    - 未指定或无法确定实际 GPU（``gpu=None``）走保守全局排他，与任意显式卡及未知卡互斥，
+      防止自动选卡与显式任务抢占同一张卡；
+    - ``status()`` 保留 ``busy`` / ``holder`` / ``queued`` 向后兼容字段，并附带各卡明细。
+    """
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
-        self._busy = False
-        self._holder: str | None = None
+        self._gpu_holders: dict[int, str] = {}
+        self._wildcard_holder: str | None = None
         self._queued = 0
+
+    def _can_acquire_locked(self, gpu_id: int | None) -> bool:
+        if gpu_id is None:
+            return self._wildcard_holder is None and not self._gpu_holders
+        return self._wildcard_holder is None and gpu_id not in self._gpu_holders
 
     @property
     def is_busy(self) -> bool:
         with self._cond:
-            return self._busy
+            return self._wildcard_holder is not None or bool(self._gpu_holders)
+
+    def is_busy_for(self, gpu: Any = None) -> bool:
+        gpu_id = normalize_gpu_id(gpu)
+        with self._cond:
+            return not self._can_acquire_locked(gpu_id)
 
     def acquire(
         self,
         holder: str,
         *,
+        gpu: Any = None,
         cancel_check: Callable[[], bool] | None = None,
         poll_s: float = 0.05,
     ) -> bool:
-        """阻塞等待 GPU 空闲并登记占用；等待期间若 cancel_check() 为真则放弃并返回 False。"""
+        """阻塞等待目标 GPU（或未知卡全局排他槽）空闲并登记占用；等待中取消则返回 False。"""
+        gpu_id = normalize_gpu_id(gpu)
         with self._cond:
-            if self._busy:
+            if not self._can_acquire_locked(gpu_id):
                 self._queued += 1
                 try:
-                    while self._busy:
+                    while not self._can_acquire_locked(gpu_id):
                         if cancel_check is not None and cancel_check():
                             return False
                         self._cond.wait(timeout=poll_s)
@@ -70,14 +110,30 @@ class GpuCoordinator:
                     self._queued -= 1
             if cancel_check is not None and cancel_check():
                 return False
-            self._busy = True
-            self._holder = holder
+            if gpu_id is None:
+                self._wildcard_holder = holder
+            else:
+                self._gpu_holders[gpu_id] = holder
             return True
 
-    def release(self) -> None:
+    def release(self, gpu: Any = None, *, holder: str | None = None) -> None:
+        gpu_id = normalize_gpu_id(gpu)
         with self._cond:
-            self._busy = False
-            self._holder = None
+            if gpu_id is None:
+                if self._wildcard_holder is not None and (
+                    holder is None or self._wildcard_holder == holder
+                ):
+                    self._wildcard_holder = None
+                elif holder is not None:
+                    for gid, cur in list(self._gpu_holders.items()):
+                        if cur == holder:
+                            self._gpu_holders.pop(gid, None)
+                            break
+            else:
+                if gpu_id in self._gpu_holders and (
+                    holder is None or self._gpu_holders[gpu_id] == holder
+                ):
+                    self._gpu_holders.pop(gpu_id, None)
             self._cond.notify_all()
 
     def wakeup(self) -> None:
@@ -86,11 +142,27 @@ class GpuCoordinator:
 
     def status(self) -> dict[str, Any]:
         with self._cond:
+            holders = dict(self._gpu_holders)
+            busy = self._wildcard_holder is not None or bool(holders)
+            if self._wildcard_holder is not None:
+                primary_holder: str | None = self._wildcard_holder
+            elif holders:
+                primary_holder = holders[min(holders)]
+            else:
+                primary_holder = None
             return {
-                "busy": self._busy,
-                "holder": self._holder,
+                "busy": busy,
+                "holder": primary_holder,
                 "queued": self._queued,
             }
+
+    def detailed_status(self) -> dict[str, Any]:
+        with self._cond:
+            base = self.status()
+            base["holders"] = dict(self._gpu_holders)
+            base["wildcard_holder"] = self._wildcard_holder
+            base["busy_gpus"] = sorted(self._gpu_holders.keys())
+            return base
 
 
 class JobError(ValueError):
@@ -248,6 +320,10 @@ class Job:
         self.started_at: float | None = None
         self.finished_at: float | None = None
         self.proc: subprocess.Popen[str] | None = None
+        self.pgid: int | None = None
+        self.sigterm_sent_at: float | None = None
+        self._kill_timer: threading.Timer | None = None
+        self._worker_claimed = False
 
         self._log: list[dict[str, Any]] = []
         self._seq = 0
@@ -322,13 +398,16 @@ class JobManager:
         *,
         max_concurrent: int = 1,
         gpu_coordinator: GpuCoordinator | None = None,
+        kill_grace_s: float = DEFAULT_KILL_GRACE_S,
     ) -> None:
         self._jobs: dict[str, Job] = {}
         self._order: list[str] = []
         self._guard = threading.Lock()
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._gpu_coordinator = gpu_coordinator
-        for i in range(max(1, max_concurrent)):
+        self._max_concurrent = max(1, int(max_concurrent))
+        self._kill_grace_s = max(0.0, float(kill_grace_s))
+        for i in range(self._max_concurrent):
             threading.Thread(target=self._worker, name=f"job-worker-{i}", daemon=True).start()
 
     # ---- 对外接口 ----
@@ -365,31 +444,52 @@ class JobManager:
             for j in jobs
         ]
 
+    def _signal_job_cancel_locked(self, job: Job) -> tuple[int | None, bool]:
+        pgid = job.pgid
+        should_signal = False
+        if pgid is not None and job.sigterm_sent_at is None:
+            job.sigterm_sent_at = time.monotonic()
+            should_signal = True
+        return pgid, should_signal
+
+    def _dispatch_cancel_signal(self, job: Job, pgid: int) -> None:
+        """非阻塞向整个进程组发 SIGTERM，并安排后台定时器在宽限后升级 SIGKILL。"""
+        safe_signal_pgid(pgid, signal.SIGTERM)
+        timer = threading.Timer(
+            self._kill_grace_s,
+            _kill_pgid_if_alive,
+            args=(pgid,),
+        )
+        timer.daemon = True
+        with self._guard:
+            if job.pgid == pgid:
+                old = job._kill_timer
+                if old is not None:
+                    old.cancel()
+                job._kill_timer = timer
+                timer.start()
+
     def cancel(self, job_id: str) -> bool:
         with self._guard:
             job = self._jobs.get(job_id)
-        if job is None or job.finished:
-            return False
+            if job is None or job.finished:
+                return False
+            job.cancel_requested = True
+            pgid, should_signal = self._signal_job_cancel_locked(job)
+            if pgid is None and not job._worker_claimed:
+                # 还在排队未被 worker 领取，直接标记即可
+                job.status = "cancelled"
+                job.stage = "已取消"
+                job.finished_at = time.time()
 
-        job.cancel_requested = True
         if self._gpu_coordinator is not None:
             self._gpu_coordinator.wakeup()
-        proc = job.proc
-        if proc is not None and proc.poll() is None:
-            _kill_tree(proc, signal.SIGTERM)
-            # 模型进程可能卡在 CUDA 调用里不响应 SIGTERM，5 秒后补刀
-            timer = threading.Timer(5.0, _kill_tree_if_alive, args=(proc,))
-            timer.daemon = True
-            timer.start()
-        else:
-            # 还在排队，直接标记即可，worker 拿到会发现已取消
-            job.status = "cancelled"
-            job.stage = "已取消"
-            job.finished_at = time.time()
+        if pgid is not None and should_signal:
+            self._dispatch_cancel_signal(job, pgid)
         return True
 
     def shutdown(self) -> None:
-        for _ in range(1):
+        for _ in range(self._max_concurrent):
             self._queue.put(None)
 
     # ---- 内部 ----
@@ -408,40 +508,57 @@ class JobManager:
             job_id = self._queue.get()
             if job_id is None:
                 return
-            job = self.get(job_id)
-            if job is None or job.cancel_requested:
-                continue
+            with self._guard:
+                job = self._jobs.get(job_id)
+                if job is None or job.cancel_requested or job.finished:
+                    if job is not None and job.cancel_requested and not job.finished:
+                        job.status = "cancelled"
+                        job.stage = "已取消"
+                        job.finished_at = job.finished_at or time.time()
+                    continue
+                job._worker_claimed = True
             self._run(job)
 
     def _run(self, job: Job) -> None:
         coordinator = self._gpu_coordinator
+        job_gpu = normalize_gpu_id(job.params.get("gpu"))
+        holder = f"agent:{job.kind}:{job.id}"
         acquired = False
         if coordinator is not None:
-            if coordinator.is_busy:
+            if coordinator.is_busy_for(job_gpu):
                 job.set_stage("等待 GPU 空闲", 0.0)
             acquired = coordinator.acquire(
-                f"agent:{job.kind}:{job.id}",
+                holder,
+                gpu=job_gpu,
                 cancel_check=lambda: job.cancel_requested,
             )
             if not acquired:
-                job.status = "cancelled"
-                job.stage = "已取消"
-                job.finished_at = job.finished_at or time.time()
+                with self._guard:
+                    job.status = "cancelled"
+                    job.stage = "已取消"
+                    job.finished_at = job.finished_at or time.time()
                 return
         try:
             self._run_subprocess(job)
         finally:
             if acquired and coordinator is not None:
-                coordinator.release()
+                coordinator.release(gpu=job_gpu, holder=holder)
 
     def _run_subprocess(self, job: Job) -> None:
-        job.status = "running"
-        job.started_at = time.time()
+        with self._guard:
+            if job.cancel_requested:
+                job.status = "cancelled"
+                job.stage = "已取消"
+                job.finished_at = job.finished_at or time.time()
+                return
+            job.status = "running"
+            job.started_at = time.time()
         job.set_stage("启动中", 0.01)
 
         env = os.environ.copy()
         env["SONG_EDIT_PROGRESS"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
+        env[INHERIT_PGID_ENV] = "1"
 
         try:
             proc = subprocess.Popen(
@@ -462,19 +579,58 @@ class JobManager:
             job.finished_at = time.time()
             return
 
-        job.proc = proc
-        out_chunks: list[str] = []
+        pgid = proc.pid
+        proc._song_edit_own_pgid = True  # type: ignore[attr-defined]
+        proc._song_edit_pgid = pgid  # type: ignore[attr-defined]
+        with self._guard:
+            job.proc = proc
+            job.pgid = pgid
+            already_cancelled = job.cancel_requested
+            if already_cancelled and job.sigterm_sent_at is None:
+                job.sigterm_sent_at = time.monotonic()
+        if already_cancelled:
+            self._dispatch_cancel_signal(job, pgid)
 
+        out_chunks: list[str] = []
         t_out = threading.Thread(target=_pump_stdout, args=(job, proc.stdout, out_chunks), daemon=True)
         t_err = threading.Thread(target=_pump_stderr, args=(job, proc.stderr), daemon=True)
         t_out.start()
         t_err.start()
 
-        returncode = proc.wait()
-        t_out.join(timeout=10)
-        t_err.join(timeout=10)
-        job.proc = None
-        job.finished_at = time.time()
+        returncode = -1
+        try:
+            returncode = proc.wait()
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
+        finally:
+            with self._guard:
+                timer = job._kill_timer
+                job._kill_timer = None
+                sigterm_sent_at = job.sigterm_sent_at
+                cancel_requested = job.cancel_requested
+            if timer is not None:
+                timer.cancel()
+            # 无论组长是否提前退出、后代是否关闭管道或忽略 SIGTERM，
+            # 必须在释放 GPU 协调器前确认整个进程组无存活成员。
+            if cancel_requested or proc.poll() is None or list_pgid_alive_pids(pgid):
+                if sigterm_sent_at is not None:
+                    rem_grace = max(0.0, self._kill_grace_s - (time.monotonic() - sigterm_sent_at))
+                    already_sent = True
+                else:
+                    rem_grace = self._kill_grace_s
+                    already_sent = False
+                terminate_process_group(
+                    pgid,
+                    proc=proc,
+                    grace_s=rem_grace,
+                    sigterm_already_sent=already_sent,
+                )
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            with self._guard:
+                job.proc = None
+                job.pgid = None
+            job.finished_at = time.time()
 
         if job.cancel_requested:
             job.status = "cancelled"
@@ -544,19 +700,34 @@ def _pump_stderr(job: Job, pipe: Any) -> None:
             logger.debug("关闭子进程 stderr 管道失败：%s", exc)
 
 
+def _kill_pgid_if_alive(pgid: int) -> None:
+    """后台定时器补刀：即使组长已退出，只要进程组仍有活后代就发送 SIGKILL。"""
+    if list_pgid_alive_pids(pgid):
+        safe_signal_pgid(pgid, signal.SIGKILL)
+
+
 def _kill_tree(proc: subprocess.Popen, sig: int) -> None:
     """杀整个进程组：song-edit 下面还套着 envs/xxx/python 那层。"""
+    pgid = getattr(proc, "_song_edit_pgid", None)
+    if pgid is None:
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, PermissionError, OSError):
+            pgid = None
+    if pgid is not None and pgid != os.getpgrp():
+        safe_signal_pgid(int(pgid), sig)
+        return
     if proc.poll() is not None:
         return
     try:
-        os.killpg(os.getpgid(proc.pid), sig)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.send_signal(sig)
-        except (ProcessLookupError, OSError):
-            pass
+        proc.send_signal(sig)
+    except (ProcessLookupError, OSError):
+        pass
 
 
 def _kill_tree_if_alive(proc: subprocess.Popen) -> None:
-    if proc.poll() is None:
+    pgid = getattr(proc, "_song_edit_pgid", None)
+    if pgid is not None and pgid != os.getpgrp():
+        _kill_pgid_if_alive(int(pgid))
+    elif proc.poll() is None:
         _kill_tree(proc, signal.SIGKILL)

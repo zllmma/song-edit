@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import io
 import json
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import patch
 
 import numpy as np
 import soundfile as sf
@@ -19,7 +22,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
 from song_edit import beautify, runtime
-from song_edit.gui.jobs import JobError, build_argv
+from song_edit.gui import versions as versions_store
+from song_edit.gui.jobs import GpuCoordinator, JobError, JobManager, build_argv
 from song_edit.gui.studio import MAX_KEPT_JOBS, StudioManager, StudioOps
 
 
@@ -1202,6 +1206,539 @@ def test_studio_cancel_kills_subprocess_and_releases_gpu() -> None:
         asyncio.run(_run())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_job_manager_nested_cancel_and_leader_exit_cleanup() -> None:
+    """JobManager -> CLI -> run_subprocess 取消与组长提前退出时，必须清光忽略 SIGTERM/关闭管道的后代后才释放锁。"""
+    with tempfile.TemporaryDirectory(prefix="song_edit_jm_nested_") as td:
+        tmp = Path(td)
+        gc = GpuCoordinator()
+        jm = JobManager(max_concurrent=1, gpu_coordinator=gc, kill_grace_s=0.35)
+        try:
+            # --- Case A: 嵌套取消，孙进程忽略 SIGTERM 且关闭管道 ---
+            cli_script = tmp / "fake_cli_nested.py"
+            cli_script.write_text(
+                "import json, os, sys\n"
+                f"sys.path.insert(0, {str(REPO / 'src')!r})\n"
+                "from song_edit import runtime\n"
+                "grand_code = (\n"
+                "    'import json, os, signal, sys, time\\n'\n"
+                "    'signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+                "    'with open(sys.argv[1], \"w\") as f:\\n'\n"
+                "    '    json.dump({\"cli\": int(sys.argv[2]), \"grand\": os.getpid()}, f); f.flush()\\n'\n"
+                "    'time.sleep(30)\\n'\n"
+                ")\n"
+                "runtime.run_subprocess(\n"
+                "    [sys.executable, '-c', grand_code, sys.argv[1], str(os.getpid())],\n"
+                "    timeout=25.0,\n"
+                "    capture_output=False,\n"
+                "    kill_grace_s=0.35,\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            pid_file = tmp / "nested.json"
+            with patch("song_edit.gui.jobs.build_argv", return_value=[sys.executable, str(cli_script), str(pid_file)]):
+                job = jm.submit("transcribe", {"gpu": 0})
+
+            pids: Dict[str, int] = {}
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if pid_file.is_file():
+                    raw = pid_file.read_text(encoding="utf-8").strip()
+                    if raw:
+                        pids = json.loads(raw)
+                        break
+                time.sleep(0.02)
+            assert pids.get("cli") and pids.get("grand"), f"嵌套进程未启动：{pids}"
+            assert _pid_alive(pids["grand"])
+            assert gc.status()["busy"] is True
+
+            t0 = time.monotonic()
+            assert jm.cancel(job.id) is True
+            assert (time.monotonic() - t0) < 0.15, "JobManager.cancel 不应阻塞调用者"
+
+            # 期间监控：一旦 GPU 协调器释放或任务进入 cancelled，孙进程必须已经彻底退出
+            end_deadline = time.monotonic() + 4.0
+            while time.monotonic() < end_deadline:
+                if not gc.status()["busy"] or job.finished:
+                    assert not _pid_alive(pids["grand"]), "GPU 锁或终态提前到达，但底层孙进程仍存活！"
+                    break
+                time.sleep(0.02)
+
+            while not job.finished and time.monotonic() < end_deadline:
+                time.sleep(0.02)
+            assert job.status == "cancelled", job.snapshot()
+            assert gc.status() == {"busy": False, "holder": None, "queued": 0}
+            assert not _pid_alive(pids["cli"])
+            assert not _pid_alive(pids["grand"])
+
+            # --- Case B: 组长提前退出，后代关闭管道并忽略 SIGTERM ---
+            leader_script = tmp / "fake_cli_leader_exit.py"
+            leader_script.write_text(
+                "import json, os, subprocess, sys\n"
+                "desc = (\n"
+                "    'import signal, time\\n'\n"
+                "    'signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+                "    'time.sleep(30)\\n'\n"
+                ")\n"
+                "p = subprocess.Popen(\n"
+                "    [sys.executable, '-c', desc],\n"
+                "    stdin=subprocess.DEVNULL,\n"
+                "    stdout=subprocess.DEVNULL,\n"
+                "    stderr=subprocess.DEVNULL,\n"
+                ")\n"
+                "with open(sys.argv[1], 'w') as f:\n"
+                "    json.dump({'leader': os.getpid(), 'desc': p.pid}, f); f.flush()\n",
+                encoding="utf-8",
+            )
+            pid_file2 = tmp / "leader_exit.json"
+            with patch("song_edit.gui.jobs.build_argv", return_value=[sys.executable, str(leader_script), str(pid_file2)]):
+                job2 = jm.submit("transcribe", {"gpu": 0})
+
+            deadline2 = time.monotonic() + 5.0
+            while not job2.finished and time.monotonic() < deadline2:
+                time.sleep(0.02)
+            assert job2.finished
+            pids2 = json.loads(pid_file2.read_text(encoding="utf-8"))
+            assert gc.status() == {"busy": False, "holder": None, "queued": 0}
+            assert not _pid_alive(pids2["leader"])
+            assert not _pid_alive(pids2["desc"]), f"组长提前退出后，忽略 SIGTERM 的后代仍残留：{pids2}"
+        finally:
+            jm.shutdown()
+
+
+def test_do_fix_and_stretch_cancel_no_pollution_and_commit_consistency() -> None:
+    """真实 _do_fix / _do_stretch 准备期取消零污染，且提交期拒绝取消保证状态与版本一致。"""
+    with tempfile.TemporaryDirectory(prefix="song_edit_commit_race_") as td:
+        tmp = Path(td)
+        base_ops = _mock_ops()
+        cancel_target_ref: List[str] = []
+        apply_fix_cancel_mode = {"active": False}
+        stretch_cancel_mode = {"active": False}
+        orig_apply_fix = base_ops.apply_fix
+        orig_apply_stretch = base_ops.apply_stretch
+
+        studio_holder: List[StudioManager] = []
+
+        def hook_apply_fix(vocals_wav: Path, work_dir: Path, issues: Any, sentences: Any, gpu: Optional[int]) -> Dict[str, Any]:
+            res = orig_apply_fix(vocals_wav, work_dir, issues, sentences, gpu)
+            # 模拟 worker 写出不同的 f0_fixed.npy（检验其落在沙箱目录，不污染歌曲主目录）
+            np.save(res["f0_fixed"], np.full(120, 444.0, dtype=np.float32))
+            if apply_fix_cancel_mode["active"] and cancel_target_ref:
+                studio_holder[0].cancel_job(cancel_target_ref[0])
+            return res
+
+        def hook_apply_stretch(
+            vocals_wav: Path,
+            work_dir: Path,
+            *,
+            start: float,
+            end: float,
+            delta_sec: float,
+            accompaniment_wav: Optional[Path] = None,
+            sync_accompaniment: bool = True,
+            protect_consonant: bool = True,
+            f0_path: Optional[Path] = None,
+            sentences: Any = None,
+        ) -> Dict[str, Any]:
+            res = orig_apply_stretch(
+                vocals_wav,
+                work_dir,
+                start=start,
+                end=end,
+                delta_sec=delta_sec,
+                accompaniment_wav=accompaniment_wav,
+                sync_accompaniment=sync_accompaniment,
+                protect_consonant=protect_consonant,
+                f0_path=f0_path,
+                sentences=sentences,
+            )
+            if stretch_cancel_mode["active"] and cancel_target_ref:
+                studio_holder[0].cancel_job(cancel_target_ref[0])
+            return res
+
+        base_ops.apply_fix = hook_apply_fix
+        base_ops.apply_stretch = hook_apply_stretch
+
+        async def _run() -> None:
+            studio = StudioManager(data_dir=tmp, ops=base_ops)
+            studio_holder.append(studio)
+            sid = studio.create_song_bytes("race.wav", _make_wav_bytes(3.0))
+
+            p_jid = studio.start_process(sid)
+            await asyncio.wait_for(studio.jobs[p_jid]["_task"], timeout=5.0)
+            assert studio.jobs[p_jid]["status"] == "done"
+
+            a_jid = studio.start_analyze(sid, detect_mode="algorithm")
+            await asyncio.wait_for(studio.jobs[a_jid]["_task"], timeout=5.0)
+            assert studio.jobs[a_jid]["status"] == "done"
+
+            # 先正常提交 #1 版本，建立基线产物（f0_fixed.npy / mel_fixed.npy / mel_fixed_u8.json / issues / duration）
+            f1_jid = studio.start_fix(sid, ["iss_0001"])
+            await asyncio.wait_for(studio.jobs[f1_jid]["_task"], timeout=5.0)
+            assert studio.jobs[f1_jid]["status"] == "done"
+
+            song = studio.get_song(sid)
+            assert song is not None
+            work = Path(song["work_dir"])
+            run1_id = str(song["repair_run_id"])
+            baseline_f0 = (work / "f0_fixed.npy").read_bytes()
+            baseline_mel_npy = (work / "mel_fixed.npy").read_bytes()
+            baseline_mel_json = (work / "mel_fixed_u8.json").read_bytes()
+            baseline_issues = json.loads(json.dumps(song["issues"]))
+            baseline_duration = float(song["duration"])
+
+            # --- A. 真实 _do_fix 调用链：在 apply_fix 返回前取消 ---
+            apply_fix_cancel_mode["active"] = True
+            f2_jid = studio.start_fix(sid, ["iss_0002"])
+            cancel_target_ref[:] = [f2_jid]
+            await asyncio.wait_for(studio.jobs[f2_jid]["_task"], timeout=5.0)
+            apply_fix_cancel_mode["active"] = False
+
+            assert studio.jobs[f2_jid]["status"] == "cancelled"
+            assert song["repair_run_id"] == run1_id
+            assert len(versions_store.list_runs(work)) == 1
+            assert song["issues"] == baseline_issues, "取消 _do_fix 后 song['issues'] 被污染"
+            assert (work / "f0_fixed.npy").read_bytes() == baseline_f0, "取消 _do_fix 后 f0_fixed.npy 被覆盖"
+            assert (work / "mel_fixed.npy").read_bytes() == baseline_mel_npy
+            assert (work / "mel_fixed_u8.json").read_bytes() == baseline_mel_json
+
+            # --- B. 展示 Mel 准备阶段取消：不得覆盖 mel_fixed.npy / mel_fixed_u8.json 或发布版本 ---
+            real_write_mel = beautify.write_fixed_mel
+
+            def cancel_in_mel(out_dir: Path, fixed_wav: Path, regions: Any) -> Any:
+                payload = real_write_mel(out_dir, fixed_wav, regions)
+                studio.cancel_job(cancel_target_ref[0])
+                return payload
+
+            with patch.object(beautify, "write_fixed_mel", side_effect=cancel_in_mel):
+                f3_jid = studio.start_fix(sid, ["iss_0002"])
+                cancel_target_ref[:] = [f3_jid]
+                await asyncio.wait_for(studio.jobs[f3_jid]["_task"], timeout=5.0)
+
+            assert studio.jobs[f3_jid]["status"] == "cancelled"
+            assert song["repair_run_id"] == run1_id
+            assert len(versions_store.list_runs(work)) == 1
+            assert song["issues"] == baseline_issues
+            assert (work / "f0_fixed.npy").read_bytes() == baseline_f0
+            assert (work / "mel_fixed.npy").read_bytes() == baseline_mel_npy, "准备阶段取消污染了 mel_fixed.npy"
+            assert (work / "mel_fixed_u8.json").read_bytes() == baseline_mel_json, "准备阶段取消污染了 mel_fixed_u8.json"
+
+            # --- C. _do_stretch 准备阶段取消：不得提前改 duration 或覆盖 f0_fixed.npy ---
+            stretch_cancel_mode["active"] = True
+            s_jid = studio.start_stretch(sid, start=0.3, end=1.2, delta_sec=0.4)
+            cancel_target_ref[:] = [s_jid]
+            await asyncio.wait_for(studio.jobs[s_jid]["_task"], timeout=5.0)
+            stretch_cancel_mode["active"] = False
+
+            assert studio.jobs[s_jid]["status"] == "cancelled"
+            assert float(song["duration"]) == baseline_duration, "取消 _do_stretch 后 duration 被提前篡改"
+            assert (work / "f0_fixed.npy").read_bytes() == baseline_f0
+            assert len(versions_store.list_runs(work)) == 1
+
+            # --- D. 提交临界区拒绝取消：cancel_job 返回 cancel_rejected=True，最终状态 done 且新版本生效 ---
+            real_publish = versions_store.publish_version
+            cancel_reply_holder: List[Optional[Dict[str, Any]]] = []
+
+            def cancel_during_publish(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+                cancel_reply_holder.append(studio.cancel_job(cancel_target_ref[0]))
+                return real_publish(*args, **kwargs)
+
+            with patch.object(versions_store, "publish_version", side_effect=cancel_during_publish):
+                f4_jid = studio.start_fix(sid, ["iss_0002"])
+                cancel_target_ref[:] = [f4_jid]
+                await asyncio.wait_for(studio.jobs[f4_jid]["_task"], timeout=5.0)
+
+            assert cancel_reply_holder and cancel_reply_holder[0] is not None
+            assert cancel_reply_holder[0].get("cancel_rejected") is True, cancel_reply_holder[0]
+            assert studio.jobs[f4_jid]["status"] == "done", studio.jobs[f4_jid]
+            assert song["repair_run_id"] != run1_id
+            assert studio.jobs[f4_jid].get("repair_run_id") == song["repair_run_id"]
+            assert len(versions_store.list_runs(work)) == 2
+            cur_disk = versions_store.load_current(work)
+            assert cur_disk is not None and cur_disk["run_id"] == song["repair_run_id"]
+
+        asyncio.run(_run())
+
+
+def test_cancel_endpoint_nonblocking_when_default_executor_full() -> None:
+    """默认线程池被占满（max_workers=2）且进程忽略 SIGTERM 时，取消接口仍毫秒送达且不阻塞事件循环。"""
+    from starlette.requests import Request
+    from song_edit.gui.app import create_app
+    from song_edit.gui.routes.songs import cancel_job as cancel_job_route
+
+    ign_code = (
+        "import os, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "with open(sys.argv[1], 'w') as f:\n"
+        "    f.write(str(os.getpid())); f.flush()\n"
+        "time.sleep(30)\n"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="song_edit_cancel_pool_") as td:
+        tmp = Path(td)
+
+        async def _run() -> None:
+            loop = asyncio.get_running_loop()
+            small_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="tiny-default")
+            loop.set_default_executor(small_pool)
+            try:
+                app = create_app(data_dir=tmp, studio_ops=_mock_ops())
+                studio: StudioManager = app.state.studio
+                pid_file = tmp / "ign_child.pid"
+
+                # 任务 1 占第 1 个默认线程并持 GPU 锁跑忽略 SIGTERM 的子进程
+                j1 = studio._new_job("process", "s_pool_1")
+                j1["_cancel_token"] = runtime.CancellationToken(grace_s=0.35)
+
+                def run_ign(job: Dict[str, Any]) -> None:
+                    runtime.run_subprocess(
+                        [sys.executable, "-c", ign_code, str(pid_file)],
+                        timeout=20.0,
+                        kill_grace_s=0.35,
+                    )
+                    job["status"] = "done"
+
+                t1 = asyncio.create_task(studio._run_locked(j1, run_ign))
+                j1["_task"] = t1
+
+                child_pid = 0
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl:
+                    if pid_file.is_file():
+                        txt = pid_file.read_text(encoding="utf-8").strip()
+                        if txt.isdigit():
+                            child_pid = int(txt)
+                            break
+                    await asyncio.sleep(0.02)
+                assert child_pid > 0 and _pid_alive(child_pid)
+
+                # 任务 2 占满第 2 个默认线程（阻塞在等卡）
+                j2 = studio._new_job("fix", "s_pool_2")
+                j2_ran = False
+
+                def run_second(job: Dict[str, Any]) -> None:
+                    nonlocal j2_ran
+                    j2_ran = True
+                    job["status"] = "done"
+
+                t2 = asyncio.create_task(studio._run_locked(j2, run_second))
+                j2["_task"] = t2
+                dl2 = time.monotonic() + 2.0
+                while not j2.get("waiting") and time.monotonic() < dl2:
+                    await asyncio.sleep(0.01)
+                assert j2.get("waiting") is True
+
+                # 此时默认 executor 的 2 个线程已 100% 占满！
+                # 并发跑 20ms 事件循环探针 + 取消路由：均须立即响应，绝不被默认池或 0.35s 宽限堵死
+                probe_elapsed: List[float] = []
+
+                async def loop_probe() -> None:
+                    pt0 = time.monotonic()
+                    await asyncio.sleep(0.02)
+                    probe_elapsed.append(time.monotonic() - pt0)
+
+                fake_req = Request(
+                    {
+                        "type": "http",
+                        "method": "POST",
+                        "path": f"/api/jobs/{j1['id']}/cancel",
+                        "headers": [],
+                        "app": app,
+                    }
+                )
+                c_t0 = time.monotonic()
+                cancel_res, _ = await asyncio.gather(
+                    cancel_job_route(j1["id"], fake_req),
+                    loop_probe(),
+                )
+                cancel_dt = time.monotonic() - c_t0
+
+                assert cancel_res.get("cancelled") is True
+                assert cancel_dt < 0.25, f"取消接口被线程池或进程等待阻塞：{cancel_dt:.3f}s"
+                assert probe_elapsed and probe_elapsed[0] < 0.15, f"事件循环被阻塞：{probe_elapsed}"
+
+                await asyncio.wait_for(t1, timeout=3.0)
+                assert j1["status"] == "cancelled"
+                assert not _pid_alive(child_pid), "忽略 SIGTERM 的子进程未退出"
+
+                # 任务 1 释放 GPU 后，任务 2 正常跑完
+                await asyncio.wait_for(t2, timeout=2.0)
+                assert j2["status"] == "done" and j2_ran
+                assert studio.gpu_status() == {"busy": False, "holder": None, "queued": 0}
+            finally:
+                small_pool.shutdown(wait=True)
+
+        asyncio.run(_run())
+
+
+def test_gpu_coordinator_multi_gpu_and_unknown_gpu_exclusivity() -> None:
+    """同卡串行、异卡并行、未指定/未知 GPU 保守互斥，且 status() 保持兼容三键。"""
+    gc = GpuCoordinator()
+    assert gc.status() == {"busy": False, "holder": None, "queued": 0}
+
+    # 1. 异卡并行（gpu=0 与 gpu=1 可同时持有）
+    assert gc.acquire("job_g0", gpu=0) is True
+    assert gc.status() == {"busy": True, "holder": "job_g0", "queued": 0}
+    assert gc.is_busy_for(0) is True
+    assert gc.is_busy_for(1) is False
+    assert gc.is_busy_for(None) is True
+
+    assert gc.acquire("job_g1", gpu=1) is True
+    assert gc.detailed_status()["busy_gpus"] == [0, 1]
+
+    # 2. 同卡串行（第二个 gpu=0 必须等待）+ 未知卡（gpu=None / "auto"）必须等待所有显式卡释放
+    g0_second_got = threading.Event()
+    unknown_got = threading.Event()
+    auto_got = threading.Event()
+
+    def _wait_g0() -> None:
+        if gc.acquire("job_g0_b", gpu=0, poll_s=0.01):
+            g0_second_got.set()
+            gc.release(gpu=0, holder="job_g0_b")
+
+    def _wait_unknown() -> None:
+        if gc.acquire("job_wild", gpu=None, poll_s=0.01):
+            unknown_got.set()
+            gc.release(gpu=None, holder="job_wild")
+
+    def _wait_auto() -> None:
+        if gc.acquire("job_auto", gpu="auto", poll_s=0.01):
+            auto_got.set()
+            gc.release(gpu="auto", holder="job_auto")
+
+    th_g0 = threading.Thread(target=_wait_g0, daemon=True)
+    th_u = threading.Thread(target=_wait_unknown, daemon=True)
+    th_a = threading.Thread(target=_wait_auto, daemon=True)
+    th_g0.start()
+    th_u.start()
+    th_a.start()
+    time.sleep(0.08)
+
+    assert not g0_second_got.is_set(), "同卡 gpu=0 不应并发进入"
+    assert not unknown_got.is_set(), "显式卡占用期间未知卡不应抢占"
+    assert not auto_got.is_set(), "无法确定 GPU 的任务不应抢占显式卡"
+    assert gc.status()["queued"] == 3
+
+    # 释放 gpu=0：第二个 gpu=0 可以完成，但 gpu=1 仍在占，未知卡仍不能进入
+    gc.release(gpu=0, holder="job_g0")
+    assert g0_second_got.wait(timeout=1.0), "释放 gpu=0 后同卡等待者应获锁"
+    th_g0.join(timeout=1.0)
+    time.sleep(0.05)
+    assert not unknown_got.is_set(), "gpu=1 仍占用时未知卡仍必须等待"
+
+    # 释放 gpu=1：两个未知卡任务应依次保守互斥完成
+    gc.release(gpu=1, holder="job_g1")
+    assert unknown_got.wait(timeout=1.0)
+    assert auto_got.wait(timeout=1.0)
+    th_u.join(timeout=1.0)
+    th_a.join(timeout=1.0)
+    assert gc.status() == {"busy": False, "holder": None, "queued": 0}
+
+    # 3. 未知卡持有期间，显式卡 gpu=0 / gpu=1 均不能抢占
+    assert gc.acquire("wild_hold", gpu=None) is True
+    explicit_got = threading.Event()
+
+    def _wait_explicit() -> None:
+        if gc.acquire("exp_0", gpu=0, poll_s=0.01):
+            explicit_got.set()
+            gc.release(gpu=0, holder="exp_0")
+
+    th_e = threading.Thread(target=_wait_explicit, daemon=True)
+    th_e.start()
+    time.sleep(0.08)
+    assert not explicit_got.is_set(), "未知卡占用期间显式卡不应并发进入"
+    gc.release(gpu=None, holder="wild_hold")
+    assert explicit_got.wait(timeout=1.0)
+    th_e.join(timeout=1.0)
+    assert gc.status() == {"busy": False, "holder": None, "queued": 0}
+
+    # 4. 真实 JobManager(max_concurrent=2) 端到端验证异卡真并发、同卡真串行
+    with tempfile.TemporaryDirectory(prefix="song_edit_jm_gpu_") as td:
+        tmp = Path(td)
+        jm = JobManager(max_concurrent=2, gpu_coordinator=gc, kill_grace_s=0.3)
+        worker_py = tmp / "sleep_mark.py"
+        worker_py.write_text(
+            "import json, sys, time\n"
+            "t0 = time.monotonic()\n"
+            "time.sleep(float(sys.argv[1]))\n"
+            "t1 = time.monotonic()\n"
+            "print(json.dumps({'start': t0, 'end': t1}))\n",
+            encoding="utf-8",
+        )
+        try:
+            # 异卡并行：gpu=0 和 gpu=1 同时提交 0.35s 任务，总耗时应远小于 0.70s 且时间区间重叠
+            with patch("song_edit.gui.jobs.build_argv", return_value=[sys.executable, str(worker_py), "0.35"]):
+                ja = jm.submit("transcribe", {"gpu": 0})
+                jb = jm.submit("transcribe", {"gpu": 1})
+            dl = time.monotonic() + 5.0
+            while not (ja.finished and jb.finished) and time.monotonic() < dl:
+                time.sleep(0.02)
+            assert ja.status == "done" and jb.status == "done"
+            assert ja.result["start"] < jb.result["end"] and jb.result["start"] < ja.result["end"], (
+                f"异卡任务未能并行：{ja.result} vs {jb.result}"
+            )
+
+            # 同卡串行：两个 gpu=0 任务时间区间严禁重叠
+            with patch("song_edit.gui.jobs.build_argv", return_value=[sys.executable, str(worker_py), "0.25"]):
+                jc = jm.submit("transcribe", {"gpu": 0})
+                jd = jm.submit("transcribe", {"gpu": 0})
+            dl2 = time.monotonic() + 5.0
+            while not (jc.finished and jd.finished) and time.monotonic() < dl2:
+                time.sleep(0.02)
+            assert jc.status == "done" and jd.status == "done"
+            first, second = sorted([jc.result, jd.result], key=lambda x: x["start"])
+            assert second["start"] >= first["end"] - 0.02, f"同卡任务发生并发重叠：{first} vs {second}"
+        finally:
+            jm.shutdown()
+
+
+def test_studio_actions_reuse_single_and_multi_steps() -> None:
+    """确认移除冗余 _gpu_lock，且单步/多步动作共用辅助方法后编辑语义一致。"""
+    with tempfile.TemporaryDirectory(prefix="song_edit_reuse_") as td:
+        tmp = Path(td)
+
+        async def _run() -> None:
+            studio = StudioManager(data_dir=tmp, ops=_mock_ops())
+            assert not hasattr(studio, "_gpu_lock"), "冗余属性 _gpu_lock 应已移除"
+
+            sid = studio.create_song_bytes("reuse.wav", _make_wav_bytes(3.0))
+            p_jid = studio.start_process(sid)
+            await asyncio.wait_for(studio.jobs[p_jid]["_task"], timeout=5.0)
+            a_jid = studio.start_analyze(sid, detect_mode="algorithm")
+            await asyncio.wait_for(studio.jobs[a_jid]["_task"], timeout=5.0)
+
+            # 单步 agent beautify + stretch + lyric + melody
+            for plan in (
+                {"action": "beautify", "beautify": {"category": "pitch"}, "execute": True},
+                {"action": "stretch", "interval": [0.2, 1.0], "stretch": {"delta_beats": 0.5}, "execute": True},
+                {"action": "lyric", "interval": [0.2, 2.2], "lyric": {"ref": ["一二三"], "gen": ["风花雪"]}, "execute": True},
+                {"action": "melody", "interval": [0.2, 2.2], "melody": {"mode": "transpose", "transpose": 2}, "execute": True},
+            ):
+                jid = studio.start_agent_action(sid, plan)
+                await asyncio.wait_for(studio.jobs[jid]["_task"], timeout=5.0)
+                assert studio.jobs[jid]["status"] == "done", (plan, studio.jobs[jid])
+
+            # 复合多步计划：beautify + technique + stretch + melody + lyric
+            multi_plan = {
+                "action": "multi",
+                "steps": [
+                    {"action": "beautify", "label": "修音准", "beautify": {"category": "all"}},
+                    {"action": "technique", "label": "加颤音", "interval": [0.2, 1.2], "technique": {"technique": "vibrato", "mode": "add", "strength": 0.5}},
+                    {"action": "stretch", "label": "拉长", "interval": [0.2, 1.0], "stretch": {"delta_beats": 0.25}},
+                    {"action": "melody", "label": "升二度", "interval": [0.2, 2.2], "melody": {"mode": "transpose", "transpose": 2}},
+                    {"action": "lyric", "label": "改词", "interval": [0.2, 2.2], "lyric": {"ref": ["风花雪"], "gen": ["日月星"]}},
+                ],
+                "execute": True,
+            }
+            m_jid = studio.start_agent_action(sid, multi_plan)
+            await asyncio.wait_for(studio.jobs[m_jid]["_task"], timeout=5.0)
+            assert studio.jobs[m_jid]["status"] == "done", studio.jobs[m_jid]
+            song = studio.get_song(sid)
+            assert song is not None
+            assert len(versions_store.list_runs(Path(song["work_dir"]))) == 5
+
+        asyncio.run(_run())
 
 
 TESTS = [(name, fn) for name, fn in sorted(globals().items())

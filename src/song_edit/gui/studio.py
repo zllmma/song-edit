@@ -38,7 +38,7 @@ from ..runtime import (
     bind_cancel_token,
 )
 from . import versions
-from .jobs import GpuCoordinator
+from .jobs import GpuCoordinator, normalize_gpu_id
 from .studio_actions import StudioActionsMixin
 from .studio_arrange import StudioArrangeMixin
 from .studio_helpers import (
@@ -133,9 +133,11 @@ class StudioManager(StudioMediaMixin, StudioArrangeMixin, StudioActionsMixin):
         self.songs: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self._gpu_coordinator = gpu_coordinator if gpu_coordinator is not None else GpuCoordinator()
-        self._gpu_lock = asyncio.Lock()
-        self._gpu_holder: Optional[str] = None
         self._load_existing()
+
+    @property
+    def _gpu_holder(self) -> Optional[str]:
+        return self._gpu_coordinator.status()["holder"]
 
     def gpu_status(self) -> Dict[str, Any]:
         """返回统一 GPU 协调器的当前占用与排队状态。"""
@@ -529,39 +531,81 @@ class StudioManager(StudioMediaMixin, StudioArrangeMixin, StudioActionsMixin):
         job["_task"] = asyncio.create_task(self._run_locked(job, self._do_agent_action))
         return job["id"]
 
-    def cancel_job(self, job_id: str) -> Optional[Dict[str, Any]]:
-        job = self.jobs.get(job_id)
-        if job is None:
-            return None
+    @staticmethod
+    def _ensure_job_lock(job: Dict[str, Any]) -> threading.Lock:
         job_lock = job.get("_lock")
         if not isinstance(job_lock, type(threading.Lock())):
             job_lock = threading.Lock()
             job["_lock"] = job_lock
+        return job_lock
+
+    def _is_job_cancelled(self, job: Dict[str, Any]) -> bool:
+        if job.get("_committed"):
+            return False
+        token = job.get("_cancel_token")
+        return bool(job.get("cancelled") or (isinstance(token, CancellationToken) and token.is_cancelled))
+
+    def _check_not_cancelled(self, job: Dict[str, Any]) -> None:
+        if self._is_job_cancelled(job):
+            raise _JobCancelled()
+
+    def _begin_commit(self, job: Dict[str, Any]) -> None:
+        """进入不可取消的最终提交临界区；若此时已请求取消则立刻中断并不落盘。"""
+        job_lock = self._ensure_job_lock(job)
+        token = job.get("_cancel_token")
+        with job_lock:
+            if job.get("cancelled") or (isinstance(token, CancellationToken) and token.is_cancelled):
+                raise _JobCancelled()
+            job["_committing"] = True
+
+    def _finish_commit(self, job: Dict[str, Any]) -> None:
+        job_lock = self._ensure_job_lock(job)
+        with job_lock:
+            job["_committed"] = True
+
+    def _abort_commit(self, job: Dict[str, Any]) -> None:
+        job_lock = self._ensure_job_lock(job)
+        with job_lock:
+            if not job.get("_committed"):
+                job["_committing"] = False
+
+    def cancel_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        job = self.jobs.get(job_id)
+        if job is None:
+            return None
+        job_lock = self._ensure_job_lock(job)
         should_cancel = False
+        cancel_rejected = False
         token = job.get("_cancel_token")
         with job_lock:
             if job.get("status") == "running":
-                should_cancel = True
-                job["cancelled"] = True
-                if not job.get("_started") or job.get("waiting"):
-                    self._mark_job_cancelled(job)
+                if job.get("_committing") or job.get("_committed"):
+                    cancel_rejected = True
+                    job["message"] = "正在保存版本，无法取消…"
                 else:
-                    job["message"] = "正在停止…"
+                    should_cancel = True
+                    job["cancelled"] = True
+                    if not job.get("_started") or job.get("waiting"):
+                        self._mark_job_cancelled(job)
+                    else:
+                        job["message"] = "正在停止…"
+            elif job.get("status") == "done":
+                cancel_rejected = True
         if should_cancel:
             if isinstance(token, CancellationToken):
                 token.cancel()
             self._gpu_coordinator.wakeup()
-        return self._public_job_view(job)
+        view = self._public_job_view(job)
+        if cancel_rejected:
+            view["cancel_rejected"] = True
+        return view
 
     async def _run_locked(self, job: Dict[str, Any], fn: Callable[[Dict[str, Any]], None]) -> None:
         token = job.get("_cancel_token")
         if not isinstance(token, CancellationToken):
             token = CancellationToken()
             job["_cancel_token"] = token
-        job_lock = job.get("_lock")
-        if not isinstance(job_lock, type(threading.Lock())):
-            job_lock = threading.Lock()
-            job["_lock"] = job_lock
+        job_lock = self._ensure_job_lock(job)
 
         if job.get("cancelled") or token.is_cancelled:
             with job_lock:
@@ -569,10 +613,11 @@ class StudioManager(StudioMediaMixin, StudioArrangeMixin, StudioActionsMixin):
             return
 
         holder = f"{job['kind']}:{job['song_id']}"
+        job_gpu = normalize_gpu_id(job["gpu"] if "gpu" in job else self.default_gpu)
 
         def _worker() -> None:
-            status_before = self._gpu_coordinator.status()
-            if status_before["busy"]:
+            if self._gpu_coordinator.is_busy_for(job_gpu):
+                status_before = self._gpu_coordinator.status()
                 with job_lock:
                     if not job.get("cancelled"):
                         job["waiting"] = True
@@ -581,6 +626,7 @@ class StudioManager(StudioMediaMixin, StudioArrangeMixin, StudioActionsMixin):
 
             acquired = self._gpu_coordinator.acquire(
                 holder,
+                gpu=job_gpu,
                 cancel_check=lambda: bool(job.get("cancelled") or token.is_cancelled),
             )
             if not acquired:
@@ -593,16 +639,18 @@ class StudioManager(StudioMediaMixin, StudioArrangeMixin, StudioActionsMixin):
                 if job.get("cancelled") or token.is_cancelled:
                     job["waiting"] = False
                     job["queued"] = 0
-                    self._gpu_coordinator.release()
+                    self._gpu_coordinator.release(gpu=job_gpu, holder=holder)
                     raise _JobCancelled()
                 job["waiting"] = False
                 job["queued"] = 0
                 job["_started"] = True
-            self._gpu_holder = holder
             try:
                 with bind_cancel_token(token):
                     fn(job)
-                if job.get("cancelled") or token.is_cancelled:
+                with job_lock:
+                    committed = bool(job.get("_committed"))
+                    cancelled_now = (not committed) and bool(job.get("cancelled") or token.is_cancelled)
+                if cancelled_now:
                     raise _JobCancelled()
                 if job.get("stem_warning"):
                     cur_msg = str(job.get("message") or "")
@@ -610,26 +658,30 @@ class StudioManager(StudioMediaMixin, StudioArrangeMixin, StudioActionsMixin):
             finally:
                 with job_lock:
                     job["_started"] = False
-                self._gpu_holder = None
-                self._gpu_coordinator.release()
+                self._gpu_coordinator.release(gpu=job_gpu, holder=holder)
 
         try:
             await asyncio.to_thread(_worker)
         except asyncio.CancelledError:
             with job_lock:
-                job["cancelled"] = True
-                if not job.get("_started"):
-                    self._mark_job_cancelled(job)
-            token.cancel()
-            self._gpu_coordinator.wakeup()
-            with job_lock:
-                self._mark_job_cancelled(job)
+                committed = bool(job.get("_committed") or job.get("_committing"))
+                if not committed:
+                    job["cancelled"] = True
+                    if not job.get("_started"):
+                        self._mark_job_cancelled(job)
+            if not committed:
+                token.cancel()
+                self._gpu_coordinator.wakeup()
+                with job_lock:
+                    if not job.get("_committed"):
+                        self._mark_job_cancelled(job)
         except (_JobCancelled, ProcessCancelled):
             with job_lock:
-                self._mark_job_cancelled(job)
+                if not job.get("_committed"):
+                    self._mark_job_cancelled(job)
         except Exception as exc:
             with job_lock:
-                if job.get("cancelled") or token.is_cancelled:
+                if (not job.get("_committed")) and (job.get("cancelled") or token.is_cancelled):
                     self._mark_job_cancelled(job)
                 else:
                     job["status"] = "error"

@@ -159,6 +159,7 @@ let midiPreviewAbort: AbortController | null = null
 let midiPreviewAudio: HTMLAudioElement | null = null
 let midiPreviewUrl: string | null = null
 let activeAbort: AbortController | null = null
+let cancellingJobId: string | null = null
 let versionRequest = 0
 let messageId = 0
 let editorActive = true
@@ -374,6 +375,8 @@ async function applyRegionTechnique(payload: TechniqueRequest) {
     if (completed.status === 'cancelled') {
       song.stage = 'ready'
       song.waitingGpu = false
+      song.message = completed.message || '已停止'
+      reply('assistant', '已停止当前请求。')
       return
     }
     await song.openExisting(id)
@@ -437,6 +440,8 @@ async function applyRegionStretch(payload: StretchRequest) {
     if (completed.status === 'cancelled') {
       song.stage = 'ready'
       song.waitingGpu = false
+      song.message = completed.message || '已停止'
+      reply('assistant', '已停止当前请求。')
       return
     }
     await song.openExisting(id)
@@ -503,6 +508,8 @@ async function applyRegionMelody(payload: MelodyRequest) {
     if (completed.status === 'cancelled') {
       song.stage = 'ready'
       song.waitingGpu = false
+      song.message = completed.message || '已停止'
+      reply('assistant', '已停止当前请求。')
       return
     }
     await song.openExisting(id)
@@ -571,6 +578,8 @@ async function applyMidiRender(payload: RenderMidiRequest) {
     if (completed.status === 'cancelled') {
       song.stage = 'ready'
       song.waitingGpu = false
+      song.message = completed.message || '已停止'
+      reply('assistant', '已停止当前请求。')
       return
     }
     if (req.stem_id) {
@@ -720,6 +729,8 @@ async function runArrangeJob(
     if (completed.status === 'cancelled') {
       song.stage = 'ready'
       song.waitingGpu = false
+      song.message = completed.message || '已停止'
+      reply('assistant', '已停止当前请求。')
       return false
     }
     await song.openExisting(id)
@@ -824,6 +835,8 @@ async function handleReanalyzeIssues() {
     if (completed.status === 'cancelled') {
       song.stage = 'ready'
       song.waitingGpu = false
+      song.message = completed.message || '已停止'
+      reply('assistant', '已停止当前请求。')
       return
     }
     song.clearBeatsRecomputed()
@@ -893,13 +906,27 @@ function handleArrangeSeek(time: number) {
 
 function stopRequest() {
   const jid = activeChatJobId.value
-  activeChatJobId.value = null
+  if (jid) {
+    if (cancellingJobId === jid) return
+    cancellingJobId = jid
+    song.message = '正在停止…'
+    void cancelJob(jid)
+      .then((res) => {
+        if (!editorActive || activeChatJobId.value !== jid) return
+        if (res.message) song.message = res.message
+      })
+      .catch((e) => {
+        if (!editorActive || activeChatJobId.value !== jid) return
+        reply('assistant', `停止请求失败：${toAppError(e).message}`)
+      })
+      .finally(() => {
+        if (cancellingJobId === jid) cancellingJobId = null
+      })
+    return
+  }
   if (activeAbort) {
     activeAbort.abort()
     activeAbort = null
-  }
-  if (jid) {
-    void cancelJob(jid).catch(() => {})
   }
   if (restoring.value) {
     restoring.value = false
@@ -1001,6 +1028,7 @@ watch(() => song.songId, (id) => {
     activeAbort = null
   }
   activeChatJobId.value = null
+  cancellingJobId = null
   restoring.value = false
   midiEditMode.value = false
   midiUndoMap.value = {}
@@ -1274,6 +1302,7 @@ async function handleCommand(text: string) {
       if (completed.status === 'cancelled') {
         song.stage = 'ready'
         song.waitingGpu = false
+        song.message = completed.message || '已停止'
         return '已停止当前请求。'
       }
       await song.openExisting(id)
@@ -1384,6 +1413,7 @@ onUnmounted(() => {
     activeAbort = null
   }
   activeChatJobId.value = null
+  cancellingJobId = null
   versionRequest++
 })
 </script>

@@ -327,6 +327,183 @@ def test_module_runtime_compat_and_cancel_propagation() -> None:
                 raise AssertionError(f"{label} 未透传 ProcessCancelled")
 
 
+def test_inherit_pgid_does_not_kill_concurrent_sibling() -> None:
+    """SONG_EDIT_INHERIT_PGID=1 下无论正常完成还是超时，均不得误杀同组并发的独立 sibling。"""
+    driver_code = r"""
+import json, os, subprocess, sys, threading, time
+sys.path.insert(0, sys.argv[1])
+from song_edit import runtime
+
+mode = sys.argv[2]
+sibling_holder = {}
+sibling_ready = threading.Event()
+
+def launch_sibling():
+    time.sleep(0.12)
+    # 故意不设 start_new_session，与当前 CLI 及 run_subprocess 子进程同属一个进程组
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    sibling_holder["proc"] = p
+    sibling_ready.set()
+
+t = threading.Thread(target=launch_sibling, daemon=True)
+t.start()
+
+child_pid_file = sys.argv[3]
+child_code = (
+    "import os, sys, time\n"
+    "with open(sys.argv[1], 'w') as f:\n"
+    "    f.write(str(os.getpid())); f.flush()\n"
+    "time.sleep(float(sys.argv[2]))\n"
+)
+
+timed_out = False
+try:
+    if mode == "ok":
+        cp = runtime.run_subprocess(
+            [sys.executable, "-c", child_code, child_pid_file, "0.45"],
+            timeout=5.0,
+            kill_grace_s=0.3,
+        )
+        assert cp.returncode == 0
+    else:
+        try:
+            runtime.run_subprocess(
+                [sys.executable, "-c", child_code, child_pid_file, "3.0"],
+                timeout=0.32,
+                kill_grace_s=0.3,
+            )
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    t.join(timeout=2.0)
+    assert sibling_ready.is_set()
+    sib = sibling_holder["proc"]
+    sibling_poll = sib.poll()
+    child_pid = int(open(child_pid_file).read().strip())
+    child_alive = runtime.pid_is_alive(child_pid)
+    print(json.dumps({
+        "mode": mode,
+        "timed_out": timed_out,
+        "sibling_poll": sibling_poll,
+        "child_alive": child_alive,
+    }))
+finally:
+    sib = sibling_holder.get("proc")
+    if sib is not None and sib.poll() is None:
+        sib.kill()
+        sib.wait(timeout=2.0)
+"""
+    with tempfile.TemporaryDirectory() as td:
+        env = os.environ.copy()
+        env[runtime.INHERIT_PGID_ENV] = "1"
+        for mode in ("ok", "timeout"):
+            pid_file = Path(td) / f"child_{mode}.pid"
+            # 在独立新 session 中模拟由 JobManager 启动的 CLI
+            cp = subprocess.run(
+                [sys.executable, "-c", driver_code, str(runtime.REPO / "src"), mode, str(pid_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                start_new_session=True,
+            )
+            assert cp.returncode == 0, f"mode={mode} 失败: stdout={cp.stdout!r} stderr={cp.stderr!r}"
+            data = json.loads(cp.stdout.strip().splitlines()[-1])
+            assert data["sibling_poll"] is None, f"mode={mode} 误杀了独立 sibling: {data}"
+            assert data["child_alive"] is False, f"mode={mode} 子进程残留: {data}"
+            if mode == "timeout":
+                assert data["timed_out"] is True
+
+
+def test_leader_early_exit_with_sigterm_ignoring_closed_pipe_descendant() -> None:
+    """组长提前退出、后代关闭管道并忽略 SIGTERM 时，run_subprocess 返回前必须彻底清理后代。"""
+    leader_code = (
+        "import json, os, signal, subprocess, sys\n"
+        "desc_code = (\n"
+        "    'import signal, time\\n'\n"
+        "    'signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+        "    'time.sleep(30)\\n'\n"
+        ")\n"
+        "p = subprocess.Popen(\n"
+        "    [sys.executable, '-c', desc_code],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "with open(sys.argv[1], 'w', encoding='utf-8') as f:\n"
+        "    json.dump({'leader': os.getpid(), 'desc': p.pid}, f)\n"
+        "    f.flush()\n"
+        "# 组长立即退出，不等待后代\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        pid_file = Path(td) / "leader_desc.json"
+        cp = runtime.run_subprocess(
+            [sys.executable, "-c", leader_code, str(pid_file)],
+            timeout=10.0,
+            kill_grace_s=0.3,
+        )
+        assert cp.returncode == 0
+        pids = json.loads(pid_file.read_text(encoding="utf-8"))
+        assert not _pid_alive(pids["leader"])
+        assert not _pid_alive(pids["desc"]), f"忽略 SIGTERM 且关闭管道的后代仍残留：pid={pids['desc']}"
+
+
+def test_cancel_token_is_nonblocking_for_sigterm_ignoring_child() -> None:
+    """CancellationToken.cancel() 必须非阻塞返回，且后台最终用 SIGKILL 清理忽略 SIGTERM 的子进程。"""
+    child_code = (
+        "import os, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "with open(sys.argv[1], 'w', encoding='utf-8') as f:\n"
+        "    f.write(str(os.getpid())); f.flush()\n"
+        "time.sleep(30)\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        pid_file = Path(td) / "ign.pid"
+        token = runtime.CancellationToken(grace_s=0.35)
+        result: dict[str, object] = {}
+
+        def _worker() -> None:
+            try:
+                with runtime.bind_cancel_token(token):
+                    runtime.run_subprocess(
+                        [sys.executable, "-c", child_code, str(pid_file)],
+                        timeout=15.0,
+                        kill_grace_s=0.35,
+                    )
+            except runtime.ProcessCancelled:
+                result["cancelled"] = True
+            except Exception as exc:  # noqa: BLE001
+                result["err"] = exc
+
+        wt = threading.Thread(target=_worker, daemon=True)
+        wt.start()
+
+        child_pid = 0
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if pid_file.is_file():
+                txt = pid_file.read_text(encoding="utf-8").strip()
+                if txt.isdigit():
+                    child_pid = int(txt)
+                    break
+            time.sleep(0.02)
+        assert child_pid > 0 and _pid_alive(child_pid)
+
+        t0 = time.monotonic()
+        token.cancel()
+        cancel_call_dt = time.monotonic() - t0
+        assert cancel_call_dt < 0.15, f"token.cancel() 阻塞了调用方：{cancel_call_dt:.3f}s"
+
+        wt.join(timeout=3.0)
+        assert not wt.is_alive(), "工作线程未在 SIGKILL 补刀后退出"
+        assert result.get("cancelled") is True, result
+        assert not _pid_alive(child_pid), f"忽略 SIGTERM 的子进程未清理：pid={child_pid}"
+
+
 TESTS = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
 
 

@@ -241,6 +241,27 @@ class StudioActionsMixin:
         )
         return edited_vocals, mel_meta, next_f0
 
+    @staticmethod
+    def _seed_beautify_sandbox(
+        work_dir: Path,
+        stage_dir: Path,
+        *,
+        f0_source: Optional[Path] = None,
+    ) -> None:
+        """把 worker 只读依赖的缓存文件拷贝进独立沙箱，避免写覆盖当前版本产物。"""
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        if f0_source is not None and f0_source.is_file():
+            shutil.copy2(f0_source, stage_dir / "f0_orig.npy")
+        else:
+            for name in ("f0_orig.npy", "f0_fixed.npy"):
+                src = work_dir / name
+                if src.is_file():
+                    shutil.copy2(src, stage_dir / name)
+        for name in ("detect_cache.json", "stage1_notes.TextGrid", "pitch_notes_meta.json"):
+            src = work_dir / name
+            if src.is_file():
+                shutil.copy2(src, stage_dir / name)
+
     def _step_apply_beautify_fix(
         self,
         song: Dict[str, Any],
@@ -418,17 +439,21 @@ class StudioActionsMixin:
             detect_mode,
             self.default_gpu,
         )
-        song["issues"] = issues
-        song["analyzed"] = True
-        if not song.get("bpm_user_set") and bpm_used:
-            song["bpm"] = bpm_used
+        self._begin_commit(job)
         try:
-            self.get_music_profile(song, rebuild=True)
-        except (ProcessCancelled, _JobCancelled):
+            song["issues"] = issues
+            song["analyzed"] = True
+            if not song.get("bpm_user_set") and bpm_used:
+                song["bpm"] = bpm_used
+            try:
+                self.get_music_profile(song, rebuild=True)
+            except Exception as exc:
+                print(f"[studio] music_profile rebuild on analyze skipped: {exc}", flush=True)
+            self._save_song(song)
+            self._finish_commit(job)
+        except BaseException:
+            self._abort_commit(job)
             raise
-        except Exception as exc:
-            print(f"[studio] music_profile rebuild on analyze skipped: {exc}", flush=True)
-        self._save_song(song)
 
         job["status"] = "done"
         job["stage"] = "ready"
@@ -490,49 +515,55 @@ class StudioActionsMixin:
         else:
             vocals_wav = self.orig_vocals_path(song)
             base_sents = song.get("sentencesOrig") or song.get("sentences") or []
-        res = self._step_apply_beautify_fix(
-            song,
-            vocals_wav=vocals_wav,
-            work_dir=work_dir,
-            issues=issues,
-            newly_selected=newly_selected,
-            revert=revert,
-            base_sents=base_sents,
-            incremental=incremental,
-        )
+        stage_dir = work_dir / f".fix_{uuid.uuid4().hex[:8]}"
+        try:
+            self._seed_beautify_sandbox(work_dir, stage_dir)
+            res = self._step_apply_beautify_fix(
+                song,
+                vocals_wav=vocals_wav,
+                work_dir=stage_dir,
+                issues=issues,
+                newly_selected=newly_selected,
+                revert=revert,
+                base_sents=base_sents,
+                incremental=incremental,
+            )
+            self._check_not_cancelled(job)
 
-        song["issues"] = issues
-        fixed_ids = sorted(str(x["id"]) for x in issues if x.get("fixed"))
-        type_counts: Dict[str, int] = {}
-        for x in issues:
-            if x.get("fixed"):
-                t = str(x.get("type") or x.get("category") or "unknown")
-                type_counts[t] = type_counts.get(t, 0) + 1
+            fixed_ids = sorted(str(x["id"]) for x in issues if x.get("fixed"))
+            type_counts: Dict[str, int] = {}
+            for x in issues:
+                if x.get("fixed"):
+                    t = str(x.get("type") or x.get("category") or "unknown")
+                    type_counts[t] = type_counts.get(t, 0) + 1
 
-        fix_regions = res.get("regions") or []
-        span_tag = ""
-        if fix_regions:
-            lo = min(float(r[0]) for r in fix_regions)
-            hi = max(float(r[1]) for r in fix_regions)
-            span_tag = f"{lo:.1f}–{hi:.1f}s"
-        if revert:
-            summary = f"撤销修复（剩 {len(fixed_ids)} 处{f' · {span_tag}' if span_tag else ''}）"
-        else:
-            summary = f"歌声美化修复 {len(fixed_ids)} 处{f'（{span_tag}）' if span_tag else ''}"
-        job["progress"] = 82
-        job["message"] = "保存版本快照…"
-        self._finalize_version(
-            song,
-            job,
-            operation="unfix" if revert else "fix",
-            summary=summary,
-            edited_vocals=Path(res["audio_fixed"]),
-            f0_fixed_path=Path(res["f0_fixed"]) if res.get("f0_fixed") else None,
-            sentences_fixed=res.get("sentences_fixed"),
-            regions=fix_regions,
-            issue_ids=fixed_ids,
-            type_counts=type_counts,
-        )
+            fix_regions = res.get("regions") or []
+            span_tag = ""
+            if fix_regions:
+                lo = min(float(r[0]) for r in fix_regions)
+                hi = max(float(r[1]) for r in fix_regions)
+                span_tag = f"{lo:.1f}–{hi:.1f}s"
+            if revert:
+                summary = f"撤销修复（剩 {len(fixed_ids)} 处{f' · {span_tag}' if span_tag else ''}）"
+            else:
+                summary = f"歌声美化修复 {len(fixed_ids)} 处{f'（{span_tag}）' if span_tag else ''}"
+            job["progress"] = 82
+            job["message"] = "保存版本快照…"
+            self._finalize_version(
+                song,
+                job,
+                operation="unfix" if revert else "fix",
+                summary=summary,
+                edited_vocals=Path(res["audio_fixed"]),
+                f0_fixed_path=Path(res["f0_fixed"]) if res.get("f0_fixed") else None,
+                sentences_fixed=res.get("sentences_fixed"),
+                regions=fix_regions,
+                issue_ids=fixed_ids,
+                type_counts=type_counts,
+                pending_issues=issues,
+            )
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
         job["status"] = "done"
         job["stage"] = "ready"
@@ -563,40 +594,46 @@ class StudioActionsMixin:
         job["progress"] = 25
         job["message"] = f"正在对 {start:.2f}–{end:.2f}s 执行「{label}」…"
 
-        res, label = self._step_apply_technique(
-            vocals_wav=active_vocals,
-            work_dir=work_dir,
-            start=start,
-            end=end,
-            cfg=cfg,
-            f0_path=f0_cand,
-        )
-        edited_vocals = Path(res["audio_fixed"])
-        f0_fixed_path = Path(res["f0_fixed"])
-        regions = res.get("regions") or [[round(start, 4), round(end, 4)]]
-        summary = f"技巧：{label}（{start:.1f}–{end:.1f}s · {int(round(strength * 100))}%）"
+        stage_dir = work_dir / f".tech_{uuid.uuid4().hex[:8]}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            res, label = self._step_apply_technique(
+                vocals_wav=active_vocals,
+                work_dir=stage_dir,
+                start=start,
+                end=end,
+                cfg=cfg,
+                f0_path=f0_cand,
+            )
+            self._check_not_cancelled(job)
+            edited_vocals = Path(res["audio_fixed"])
+            f0_fixed_path = Path(res["f0_fixed"])
+            regions = res.get("regions") or [[round(start, 4), round(end, 4)]]
+            summary = f"技巧：{label}（{start:.1f}–{end:.1f}s · {int(round(strength * 100))}%）"
 
-        job["progress"] = 85
-        job["message"] = "混音并保存新版本…"
-        self._finalize_version(
-            song,
-            job,
-            operation="technique",
-            summary=summary,
-            edited_vocals=edited_vocals,
-            f0_fixed_path=f0_fixed_path if f0_fixed_path.is_file() else None,
-            sentences_fixed=song.get("sentencesFixed"),
-            regions=regions,
-            type_counts={label: 1},
-            extra_meta={
-                "interval": [round(start, 4), round(end, 4)],
-                "technique": technique,
-                "mode": res.get("mode") or mode,
-                "strength": round(strength, 3),
-                "rate_hz": round(rate_hz, 2),
-                "semitones": round(semitones, 2),
-            },
-        )
+            job["progress"] = 85
+            job["message"] = "混音并保存新版本…"
+            self._finalize_version(
+                song,
+                job,
+                operation="technique",
+                summary=summary,
+                edited_vocals=edited_vocals,
+                f0_fixed_path=f0_fixed_path if f0_fixed_path.is_file() else None,
+                sentences_fixed=song.get("sentencesFixed"),
+                regions=regions,
+                type_counts={label: 1},
+                extra_meta={
+                    "interval": [round(start, 4), round(end, 4)],
+                    "technique": technique,
+                    "mode": res.get("mode") or mode,
+                    "strength": round(strength, 3),
+                    "rate_hz": round(rate_hz, 2),
+                    "semitones": round(semitones, 2),
+                },
+            )
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
         job["status"] = "done"
         job["stage"] = "ready"
         job["progress"] = 100
@@ -628,52 +665,58 @@ class StudioActionsMixin:
         job["progress"] = 30
         job["message"] = f"正在对 {target_label} 执行 WSOLA 节拍伸缩（{beats_label}）…"
 
-        res = self._step_apply_stretch(
-            vocals_wav=active_vocals,
-            work_dir=work_dir,
-            start=start,
-            end=end,
-            delta_sec=delta_sec,
-            accompaniment_wav=active_accomp,
-            sync_accompaniment=sync_accompaniment,
-            protect_consonant=protect_consonant,
-            f0_path=f0_cand,
-            sentences=base_sents,
-        )
-        edited_vocals = Path(res["audio_fixed"])
-        stretched_accomp = Path(res["accompaniment_fixed"]) if res.get("accompaniment_fixed") else None
-        f0_fixed_path = Path(res["f0_fixed"]) if res.get("f0_fixed") else None
-        regions = res.get("regions") or [[round(start, 4), round(end + delta_sec, 4)]]
-        sentences_fixed = res.get("sentences_fixed") or song.get("sentencesFixed")
-        if res.get("duration"):
-            song["duration"] = float(res["duration"])
+        stage_dir = work_dir / f".stretch_{uuid.uuid4().hex[:8]}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            res = self._step_apply_stretch(
+                vocals_wav=active_vocals,
+                work_dir=stage_dir,
+                start=start,
+                end=end,
+                delta_sec=delta_sec,
+                accompaniment_wav=active_accomp,
+                sync_accompaniment=sync_accompaniment,
+                protect_consonant=protect_consonant,
+                f0_path=f0_cand,
+                sentences=base_sents,
+            )
+            self._check_not_cancelled(job)
+            edited_vocals = Path(res["audio_fixed"])
+            stretched_accomp = Path(res["accompaniment_fixed"]) if res.get("accompaniment_fixed") else None
+            f0_fixed_path = Path(res["f0_fixed"]) if res.get("f0_fixed") else None
+            regions = res.get("regions") or [[round(start, 4), round(end + delta_sec, 4)]]
+            sentences_fixed = res.get("sentences_fixed") or song.get("sentencesFixed")
+            pending_duration = float(res["duration"]) if res.get("duration") else None
 
-        acc_tag = "含伴奏同步" if stretched_accomp is not None else "仅人声"
-        word_prefix = f"「{word_text}」" if word_text else ""
-        summary = f"节拍伸缩：{word_prefix}{beats_label}（{start:.1f}–{end:.1f}s · {delta_sec:+.2f}s · {acc_tag}）"
+            acc_tag = "含伴奏同步" if stretched_accomp is not None else "仅人声"
+            word_prefix = f"「{word_text}」" if word_text else ""
+            summary = f"节拍伸缩：{word_prefix}{beats_label}（{start:.1f}–{end:.1f}s · {delta_sec:+.2f}s · {acc_tag}）"
 
-        job["progress"] = 82
-        job["message"] = "混音并保存新版本…"
-        self._finalize_version(
-            song,
-            job,
-            operation="stretch",
-            summary=summary,
-            edited_vocals=edited_vocals,
-            accompaniment_wav=stretched_accomp,
-            f0_fixed_path=f0_fixed_path if (f0_fixed_path and f0_fixed_path.is_file()) else None,
-            sentences_fixed=sentences_fixed,
-            regions=regions,
-            type_counts={"节拍伸缩": 1},
-            extra_meta={
-                "interval": [round(start, 4), round(end, 4)],
-                "delta_sec": round(delta_sec, 4),
-                "delta_beats": delta_beats,
-                "sync_accompaniment": bool(stretched_accomp is not None),
-                "protect_consonant": protect_consonant,
-                "word_text": word_text,
-            },
-        )
+            job["progress"] = 82
+            job["message"] = "混音并保存新版本…"
+            self._finalize_version(
+                song,
+                job,
+                operation="stretch",
+                summary=summary,
+                edited_vocals=edited_vocals,
+                accompaniment_wav=stretched_accomp,
+                f0_fixed_path=f0_fixed_path if (f0_fixed_path and f0_fixed_path.is_file()) else None,
+                sentences_fixed=sentences_fixed,
+                regions=regions,
+                type_counts={"节拍伸缩": 1},
+                pending_duration=pending_duration,
+                extra_meta={
+                    "interval": [round(start, 4), round(end, 4)],
+                    "delta_sec": round(delta_sec, 4),
+                    "delta_beats": delta_beats,
+                    "sync_accompaniment": bool(stretched_accomp is not None),
+                    "protect_consonant": protect_consonant,
+                    "word_text": word_text,
+                },
+            )
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
         job["status"] = "done"
         job["stage"] = "ready"
         job["progress"] = 100
@@ -694,29 +737,12 @@ class StudioActionsMixin:
 
         if action == "beautify":
             cfg = plan.get("beautify") or {}
-            cat = str(cfg.get("category") or "all")
-            revert = bool(cfg.get("revert"))
-            explicit_ids = cfg.get("issue_ids")
-            interval = plan.get("interval")
-            issues = song.get("issues") or []
-            if explicit_ids:
-                target_ids = list(explicit_ids)
-            else:
-                target_ids = []
-                for iss in issues:
-                    if cat != "all" and str(iss.get("category") or "") != cat:
-                        continue
-                    if interval is not None:
-                        a, b = float(interval[0]), float(interval[1])
-                        if float(iss.get("end", 0.0)) < a or float(iss.get("start", 0.0)) > b:
-                            continue
-                    if revert and not iss.get("fixed"):
-                        continue
-                    if (not revert) and iss.get("fixed"):
-                        continue
-                    target_ids.append(str(iss["id"]))
-            if not target_ids:
-                raise RuntimeError("没有符合条件的可修复问题")
+            target_ids, revert = self._select_beautify_issue_ids(
+                song.get("issues") or [],
+                cfg,
+                plan.get("interval"),
+                filter_missing=False,
+            )
             job["issue_ids"] = target_ids
             job["revert"] = revert
             self._do_fix(job)
@@ -744,18 +770,12 @@ class StudioActionsMixin:
             interval = plan.get("interval")
             if not interval or len(interval) != 2:
                 raise RuntimeError("缺少节拍伸缩区间 [start, end]")
-            bpm = float(song.get("bpm") or 120.0)
-            delta_beats = st_cfg.get("delta_beats")
-            delta_sec = st_cfg.get("delta_sec")
-            if delta_sec is None and delta_beats is not None:
-                delta_sec = float(delta_beats) * (60.0 / max(30.0, bpm))
-            if delta_sec is None:
-                raise RuntimeError("缺少节拍伸缩变化量（delta_beats 或 delta_sec）")
+            delta_sec, delta_beats = self._resolve_stretch_delta_sec(song, st_cfg)
             job["stretch_cfg"] = {
                 "start": float(interval[0]),
                 "end": float(interval[1]),
-                "delta_sec": float(delta_sec),
-                "delta_beats": float(delta_beats) if delta_beats is not None else None,
+                "delta_sec": delta_sec,
+                "delta_beats": delta_beats,
                 "sync_accompaniment": bool(st_cfg.get("sync_accompaniment", True)),
                 "protect_consonant": bool(st_cfg.get("protect_consonant", True)),
                 "word_text": st_cfg.get("word_text"),
@@ -806,11 +826,11 @@ class StudioActionsMixin:
                 raise RuntimeError("当前歌曲没有伴奏分轨，无法混音（可先说「分离人声和伴奏」）")
             vg = float(mix_cfg.get("vocal_gain") or 0.0)
             ag = float(mix_cfg.get("accomp_gain") or 0.0)
-            self.set_mix_params(song_id, vg, ag)
             job["stage"] = "fix"
             job["progress"] = 45
             job["message"] = f"按人声 {vg:+.1f}dB / 伴奏 {ag:+.1f}dB 导出混音…"
             exported = self.export_mix(song_id, vocal_gain=vg, accomp_gain=ag)
+            self._check_not_cancelled(job)
             summary = f"混音（人声 {vg:+.1f}dB / 伴奏 {ag:+.1f}dB）"
             self._finalize_version(
                 song,
@@ -818,8 +838,9 @@ class StudioActionsMixin:
                 operation="mix",
                 summary=summary,
                 edited_vocals=self.active_vocals_path(song),
-                f0_fixed_path=(work_dir / "f0_fixed.npy") if (work_dir / "f0_fixed.npy").is_file() else (work_dir / "f0_orig.npy"),
+                f0_fixed_path=self._current_f0_path(work_dir),
                 audio_override=exported,
+                on_commit=lambda: self.set_mix_params(song_id, vg, ag),
                 extra_meta={"mode": "stems", "vocal_gain": vg, "accomp_gain": ag},
             )
             job["status"] = "done"
@@ -891,6 +912,8 @@ class StudioActionsMixin:
             start, end = float(interval[0]), float(interval[1])
             active_vocals = self.active_vocals_path(song)
             tmp_dir = work_dir / f".edit_{uuid.uuid4().hex[:8]}"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            staged_f0 = tmp_dir / "f0_fixed.npy"
 
             try:
                 job["stage"] = "fix"
@@ -900,35 +923,38 @@ class StudioActionsMixin:
                     gen_lines = list(lyr["gen"])
                     ref_lines = list(lyr["ref"])
                     job["message"] = f"改词合成（{start:.2f}–{end:.2f}s）…"
-                    edited_vocals = self.ops.edit_lyric(
-                        active_vocals, start, end, ref_lines, gen_lines, tmp_dir, self.default_gpu
+                    base_sents = song.get("sentencesFixed") or song.get("sentencesOrig") or song.get("sentences") or []
+                    edited_vocals, sentences_fixed, f0_fixed_path = self._step_apply_lyric(
+                        vocals_wav=active_vocals,
+                        work_dir=tmp_dir,
+                        start=start,
+                        end=end,
+                        ref_lines=ref_lines,
+                        gen_lines=gen_lines,
+                        base_sents=base_sents,
+                        target_f0_path=staged_f0,
+                        fallback_orig=work_dir / "f0_orig.npy",
+                        log_tag="f0 refresh fallback",
                     )
                     preview = " / ".join(gen_lines)
                     summary = f"改词：{preview[:22]}{'…' if len(preview) > 22 else ''}（{start:.1f}–{end:.1f}s）"
-                    base_sents = song.get("sentencesFixed") or song.get("sentencesOrig") or song.get("sentences") or []
-                    sentences_fixed = _rewrite_sentences_for_lyric_edit(base_sents, start, end, gen_lines)
                     extra_meta = {"interval": [start, end], "ref": ref_lines, "gen": gen_lines}
                 else:
                     mel_cfg = dict(plan["melody"] or {})
                     mode = str(mel_cfg["mode"])
                     req_backend = str(mel_cfg.get("backend") or pipeline.default_melody_backend(mode)).strip().lower()
-                    f0_cand = work_dir / "f0_fixed.npy"
-                    if not f0_cand.is_file():
-                        f0_cand = work_dir / "f0_orig.npy"
-                    mel_call_cfg = dict(mel_cfg)
-                    if f0_cand.is_file():
-                        mel_call_cfg["_f0_path"] = str(f0_cand)
                     job["message"] = f"改旋律合成（{mode} · {start:.2f}–{end:.2f}s）…"
-                    edited_vocals = self.ops.edit_melody(
-                        active_vocals, start, end, mel_call_cfg, tmp_dir, self.default_gpu
+                    edited_vocals, mel_meta, f0_fixed_path = self._step_apply_melody(
+                        vocals_wav=active_vocals,
+                        work_dir=tmp_dir,
+                        start=start,
+                        end=end,
+                        mel_cfg=mel_cfg,
+                        f0_path=self._current_f0_path(work_dir),
+                        target_f0_path=staged_f0,
+                        fallback_orig=work_dir / "f0_orig.npy",
+                        log_tag="f0 refresh fallback",
                     )
-                    mel_meta: Dict[str, Any] = {}
-                    meta_file = tmp_dir / "melody_meta.json"
-                    if meta_file.is_file():
-                        try:
-                            mel_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                        except Exception:
-                            mel_meta = {}
                     used_backend = str(mel_meta.get("backend") or req_backend)
                     span_str = f"（{start:.1f}–{end:.1f}s）"
                     if mode == "transpose":
@@ -946,29 +972,7 @@ class StudioActionsMixin:
                         "backend": used_backend,
                     }
 
-                # 若 HiFiGAN 已经产出了精确的 f0_fixed.npy 直接复用，省去整曲 RMVPE 重提
-                job["progress"] = 72
-                job["message"] = "更新修改后 F0 与频谱…"
-                f0_fixed_path = work_dir / "f0_fixed.npy"
-                reused_f0 = False
-                if action == "melody":
-                    cand_f0 = mel_meta.get("f0_fixed")
-                    if cand_f0 and Path(cand_f0).is_file():
-                        shutil.copy2(Path(cand_f0), f0_fixed_path)
-                        reused_f0 = True
-                if not reused_f0:
-                    try:
-                        f0_tmp_dir = tmp_dir / "f0_re"
-                        f0_res = self.ops.extract_f0_notes(edited_vocals, f0_tmp_dir, self.default_gpu)
-                        if f0_res.get("f0"):
-                            np.save(f0_fixed_path, np.asarray(f0_res["f0"], dtype=np.float32))
-                    except (ProcessCancelled, _JobCancelled):
-                        raise
-                    except Exception as exc:
-                        print(f"[studio] f0 refresh fallback: {exc}", flush=True)
-                        if not f0_fixed_path.is_file() and (work_dir / "f0_orig.npy").is_file():
-                            shutil.copy2(work_dir / "f0_orig.npy", f0_fixed_path)
-
+                self._check_not_cancelled(job)
                 job["progress"] = 88
                 job["message"] = "混音并保存新版本…"
                 self._finalize_version(
@@ -977,7 +981,7 @@ class StudioActionsMixin:
                     operation=action,
                     summary=summary,
                     edited_vocals=edited_vocals,
-                    f0_fixed_path=f0_fixed_path if f0_fixed_path.is_file() else None,
+                    f0_fixed_path=f0_fixed_path if (f0_fixed_path and f0_fixed_path.is_file()) else None,
                     sentences_fixed=sentences_fixed,
                     regions=[[start, end]],
                     extra_meta=extra_meta,
@@ -1047,26 +1051,18 @@ class StudioActionsMixin:
                     cfg = dict(step.get("technique") or {})
                     iv = step["interval"]
                     s, e = float(iv[0]), float(iv[1])
-                    tech = str(cfg["technique"]).strip().lower()
-                    mode = cfg.get("mode")
-                    res = self.ops.apply_technique(
-                        cur_vocals,
-                        step_dir,
+                    res, t_label = self._step_apply_technique(
+                        vocals_wav=cur_vocals,
+                        work_dir=step_dir,
                         start=s,
                         end=e,
-                        technique=tech,
-                        mode=mode,
-                        strength=float(cfg.get("strength", 0.65)),
-                        rate_hz=float(cfg.get("rate_hz", 5.4)),
-                        semitones=float(cfg.get("semitones", 1.8)),
-                        f0_path=cur_f0 if (cur_f0 and cur_f0.is_file()) else None,
-                        gpu=self.default_gpu,
+                        cfg=cfg,
+                        f0_path=cur_f0,
                     )
                     cur_vocals = Path(res["audio_fixed"])
                     if res.get("f0_fixed") and Path(res["f0_fixed"]).is_file():
                         cur_f0 = Path(res["f0_fixed"])
                     all_regions.extend(res.get("regions") or [[round(s, 4), round(e, 4)]])
-                    t_label = beautify.technique_label(tech, mode)
                     type_counts[t_label] = type_counts.get(t_label, 0) + 1
                     step_summaries.append(label)
 
@@ -1074,33 +1070,17 @@ class StudioActionsMixin:
                     mel_cfg = dict(step.get("melody") or {})
                     iv = step["interval"]
                     s, e = float(iv[0]), float(iv[1])
-                    if cur_f0 is not None and cur_f0.is_file():
-                        mel_cfg["_f0_path"] = str(cur_f0)
-                    cur_vocals = self.ops.edit_melody(
-                        cur_vocals, s, e, mel_cfg, step_dir, self.default_gpu
+                    cur_vocals, _mel_meta, next_f0 = self._step_apply_melody(
+                        vocals_wav=cur_vocals,
+                        work_dir=step_dir,
+                        start=s,
+                        end=e,
+                        mel_cfg=mel_cfg,
+                        f0_path=cur_f0,
+                        log_tag="multi melody f0 refresh",
                     )
-                    reused = False
-                    meta_file = step_dir / "melody_meta.json"
-                    if meta_file.is_file():
-                        try:
-                            mel_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                            cand_f0 = mel_meta.get("f0_fixed")
-                            if cand_f0 and Path(cand_f0).is_file():
-                                cur_f0 = Path(cand_f0)
-                                reused = True
-                        except Exception as exc:
-                            logger.debug("读取多步 melody_meta.json 失败：%s", exc)
-                    if not reused:
-                        try:
-                            f0_res = self.ops.extract_f0_notes(cur_vocals, step_dir / "f0_re", self.default_gpu)
-                            if f0_res.get("f0"):
-                                next_f0 = step_dir / "f0_re.npy"
-                                np.save(next_f0, np.asarray(f0_res["f0"], dtype=np.float32))
-                                cur_f0 = next_f0
-                        except (ProcessCancelled, _JobCancelled):
-                            raise
-                        except Exception as exc:
-                            print(f"[studio] multi melody f0 refresh skipped: {exc}", flush=True)
+                    if next_f0 is not None and next_f0.is_file():
+                        cur_f0 = next_f0
                     all_regions.append([round(s, 4), round(e, 4)])
                     type_counts["改旋律"] = type_counts.get("改旋律", 0) + 1
                     step_summaries.append(label)
@@ -1111,21 +1091,19 @@ class StudioActionsMixin:
                     s, e = float(iv[0]), float(iv[1])
                     gen_lines = list(lyr["gen"])
                     ref_lines = list(lyr["ref"])
-                    cur_vocals = self.ops.edit_lyric(
-                        cur_vocals, s, e, ref_lines, gen_lines, step_dir, self.default_gpu
+                    cur_vocals, cur_sents, next_f0 = self._step_apply_lyric(
+                        vocals_wav=cur_vocals,
+                        work_dir=step_dir,
+                        start=s,
+                        end=e,
+                        ref_lines=ref_lines,
+                        gen_lines=gen_lines,
+                        base_sents=cur_sents or [],
+                        log_tag="multi lyric f0 refresh",
                     )
-                    cur_sents = _rewrite_sentences_for_lyric_edit(cur_sents or [], s, e, gen_lines)
                     sents_changed = True
-                    try:
-                        f0_res = self.ops.extract_f0_notes(cur_vocals, step_dir / "f0_re", self.default_gpu)
-                        if f0_res.get("f0"):
-                            next_f0 = step_dir / "f0_re.npy"
-                            np.save(next_f0, np.asarray(f0_res["f0"], dtype=np.float32))
-                            cur_f0 = next_f0
-                    except (ProcessCancelled, _JobCancelled):
-                        raise
-                    except Exception as exc:
-                        print(f"[studio] multi lyric f0 refresh skipped: {exc}", flush=True)
+                    if next_f0 is not None and next_f0.is_file():
+                        cur_f0 = next_f0
                     all_regions.append([round(s, 4), round(e, 4)])
                     type_counts["改词"] = type_counts.get("改词", 0) + 1
                     step_summaries.append(label)
@@ -1134,23 +1112,17 @@ class StudioActionsMixin:
                     st_cfg = dict(step.get("stretch") or {})
                     iv = step["interval"]
                     s, e = float(iv[0]), float(iv[1])
-                    bpm = float(song.get("bpm") or 120.0)
-                    delta_beats = st_cfg.get("delta_beats")
-                    delta_sec = st_cfg.get("delta_sec")
-                    if delta_sec is None and delta_beats is not None:
-                        delta_sec = float(delta_beats) * (60.0 / max(30.0, bpm))
-                    if delta_sec is None:
-                        raise RuntimeError("缺少节拍伸缩变化量（delta_beats 或 delta_sec）")
-                    res = self.ops.apply_stretch(
-                        cur_vocals,
-                        step_dir,
+                    delta_sec, _delta_beats = self._resolve_stretch_delta_sec(song, st_cfg)
+                    res = self._step_apply_stretch(
+                        vocals_wav=cur_vocals,
+                        work_dir=step_dir,
                         start=s,
                         end=e,
-                        delta_sec=float(delta_sec),
+                        delta_sec=delta_sec,
                         accompaniment_wav=cur_accomp,
                         sync_accompaniment=bool(st_cfg.get("sync_accompaniment", True)),
                         protect_consonant=bool(st_cfg.get("protect_consonant", True)),
-                        f0_path=cur_f0 if (cur_f0 and cur_f0.is_file()) else None,
+                        f0_path=cur_f0,
                         sentences=cur_sents or [],
                     )
                     cur_vocals = Path(res["audio_fixed"])
@@ -1165,36 +1137,20 @@ class StudioActionsMixin:
                     if res.get("duration"):
                         cur_duration = float(res["duration"])
                         duration_changed = True
-                    all_regions.extend(res.get("regions") or [[round(s, 4), round(e + float(delta_sec), 4)]])
+                    all_regions.extend(res.get("regions") or [[round(s, 4), round(e + delta_sec, 4)]])
                     type_counts["节拍伸缩"] = type_counts.get("节拍伸缩", 0) + 1
                     step_summaries.append(label)
 
                 elif act == "beautify":
                     b_cfg = dict(step.get("beautify") or {})
-                    cat = str(b_cfg.get("category") or "all")
-                    revert = bool(b_cfg.get("revert"))
-                    explicit_ids = b_cfg.get("issue_ids")
                     iv = step.get("interval")
+                    target_ids, revert = self._select_beautify_issue_ids(
+                        cur_issues,
+                        b_cfg,
+                        iv,
+                        filter_missing=True,
+                    )
                     by_id = {str(x["id"]): x for x in cur_issues}
-                    if explicit_ids:
-                        target_ids = [str(iid) for iid in explicit_ids if str(iid) in by_id]
-                    else:
-                        target_ids = []
-                        for iss in cur_issues:
-                            if cat != "all" and str(iss.get("category") or "") != cat:
-                                continue
-                            if iv is not None:
-                                a, b = float(iv[0]), float(iv[1])
-                                if float(iss.get("end", 0.0)) < a or float(iss.get("start", 0.0)) > b:
-                                    continue
-                            if revert and not iss.get("fixed"):
-                                continue
-                            if (not revert) and iss.get("fixed"):
-                                continue
-                            target_ids.append(str(iss["id"]))
-                    if not target_ids:
-                        raise RuntimeError("没有符合条件的可修复问题")
-
                     newly_selected: List[str] = []
                     for iid in target_ids:
                         was_fixed = bool(by_id[iid].get("fixed"))
@@ -1204,20 +1160,16 @@ class StudioActionsMixin:
                     if not revert and not newly_selected:
                         raise RuntimeError("选中范围内的问题均已修复")
 
-                    if cur_f0 is not None and cur_f0.is_file():
-                        shutil.copy2(cur_f0, step_dir / "f0_orig.npy")
-                    if (work_dir / "detect_cache.json").is_file():
-                        shutil.copy2(work_dir / "detect_cache.json", step_dir / "detect_cache.json")
-
-                    if not revert:
-                        new_set = set(newly_selected)
-                        issues_for_worker = [dict(x, fixed=(str(x["id"]) in new_set)) for x in cur_issues]
-                    else:
-                        issues_for_worker = cur_issues
-
-                    issues_for_worker = self._prepare_rhythm_fixes(song, issues_for_worker, cur_sents or [])
-                    res = self.ops.apply_fix(
-                        cur_vocals, step_dir, issues_for_worker, cur_sents or [], self.default_gpu
+                    self._seed_beautify_sandbox(work_dir, step_dir, f0_source=cur_f0)
+                    res = self._step_apply_beautify_fix(
+                        song,
+                        vocals_wav=cur_vocals,
+                        work_dir=step_dir,
+                        issues=cur_issues,
+                        newly_selected=newly_selected,
+                        revert=revert,
+                        base_sents=cur_sents or [],
+                        incremental=True,
                     )
                     cur_vocals = Path(res["audio_fixed"])
                     if res.get("f0_fixed") and Path(res["f0_fixed"]).is_file():
@@ -1270,20 +1222,14 @@ class StudioActionsMixin:
                 else:
                     raise RuntimeError(f"复合计划不支持的步骤类型：{act!r}")
 
-            if job.get("cancelled"):
-                raise _JobCancelled()
+            self._check_not_cancelled(job)
 
             job["progress"] = 88
             job["message"] = "混音并保存原子操作快照…"
 
-            f0_commit = work_dir / "f0_fixed.npy"
-            if cur_f0 is not None and cur_f0.is_file() and cur_f0.resolve() != f0_commit.resolve():
-                shutil.copy2(cur_f0, f0_commit)
-
             audio_override: Optional[Path] = None
             if mix_override is not None and cur_accomp is not None:
                 vg, ag = mix_override
-                self.set_mix_params(song_id, vg, ag)
                 audio_override = stage_dir / "mixed_override.wav"
                 orig_mix = Path(song["wav_path"]) if song.get("wav_path") and Path(song["wav_path"]).is_file() else None
                 self.ops.mix_stems(
@@ -1297,15 +1243,14 @@ class StudioActionsMixin:
                     original_mix=orig_mix,
                 )
 
-            if issues_changed:
-                song["issues"] = cur_issues
-            if duration_changed:
-                song["duration"] = cur_duration
-            for sid_p, notes_p, inst_p in pending_stem_midis:
-                try:
-                    self.save_stem_midi(song_id, sid_p, notes_p, instrument=inst_p)
-                except Exception as exc:
-                    print(f"[studio] pending stem midi persist skipped: {exc}", flush=True)
+            def _commit_side_effects() -> None:
+                if mix_override is not None:
+                    self.set_mix_params(song_id, mix_override[0], mix_override[1])
+                for sid_p, notes_p, inst_p in pending_stem_midis:
+                    try:
+                        self.save_stem_midi(song_id, sid_p, notes_p, instrument=inst_p)
+                    except Exception as exc:
+                        print(f"[studio] pending stem midi persist skipped: {exc}", flush=True)
 
             if action == "recipe" and plan.get("recipe"):
                 rec = plan["recipe"]
@@ -1320,7 +1265,8 @@ class StudioActionsMixin:
                     span_tag = f" · {lo:.1f}–{hi:.1f}s"
                 summary = f"复合编辑（{len(steps)} 步{span_tag}）：{joined[:56]}{'…' if len(joined) > 56 else ''}"
 
-            fixed_ids = sorted(str(x["id"]) for x in (song.get("issues") or []) if x.get("fixed"))
+            effective_issues = cur_issues if issues_changed else (song.get("issues") or [])
+            fixed_ids = sorted(str(x["id"]) for x in effective_issues if x.get("fixed"))
             self._finalize_version(
                 song,
                 job,
@@ -1329,12 +1275,15 @@ class StudioActionsMixin:
                 edited_vocals=cur_vocals,
                 accompaniment_wav=cur_accomp if accomp_changed else None,
                 fixed_stems_dir=cur_fixed_stems if fixed_stems_changed else None,
-                f0_fixed_path=f0_commit if f0_commit.is_file() else None,
+                f0_fixed_path=cur_f0 if (cur_f0 is not None and cur_f0.is_file()) else None,
                 sentences_fixed=cur_sents if sents_changed else song.get("sentencesFixed"),
                 regions=all_regions,
                 issue_ids=fixed_ids,
                 type_counts=type_counts,
                 audio_override=audio_override,
+                pending_issues=cur_issues if issues_changed else None,
+                pending_duration=cur_duration if duration_changed else None,
+                on_commit=_commit_side_effects if (mix_override is not None or pending_stem_midis) else None,
                 extra_meta={
                     "steps": steps,
                     "step_summaries": step_summaries,

@@ -7,9 +7,8 @@
 """
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
-from typing import Any, Callable, Dict
+from typing import Any, Callable
 
 from fastapi import FastAPI, Request
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -106,14 +105,12 @@ def create_app(
     del extra_roots  # 兼容旧 cmd_gui 签名；Studio 按 song_id 隔离在 data_dir 内
     gpu_coordinator = GpuCoordinator()
     job_manager = JobManager(max_concurrent=max_concurrent, gpu_coordinator=gpu_coordinator)
-    studio_kwargs: Dict[str, Any] = {
-        "data_dir": Path(data_dir) if data_dir is not None else None,
-        "ops": studio_ops,
-        "default_gpu": default_gpu,
-    }
-    if "gpu_coordinator" in inspect.signature(StudioManager.__init__).parameters:
-        studio_kwargs["gpu_coordinator"] = gpu_coordinator
-    studio = StudioManager(**studio_kwargs)
+    studio = StudioManager(
+        data_dir=Path(data_dir) if data_dir is not None else None,
+        ops=studio_ops,
+        default_gpu=default_gpu,
+        gpu_coordinator=gpu_coordinator,
+    )
     dist_dir = Path(frontend_dist).resolve() if frontend_dist is not None else FRONTEND_DIST
 
     app = FastAPI(
