@@ -2189,6 +2189,21 @@ class StudioManager:
             self._do_arrange_generate(job)
             return
 
+        if action == "arrange_restyle":
+            cfg = dict(plan.get("arrange_restyle") or {})
+            interval = plan.get("interval")
+            job["arrange_cfg"] = {
+                "prompt": str(cfg.get("prompt") or cfg.get("preset") or "cinematic_strings"),
+                "model": str(cfg.get("model") or "medium"),
+                "noise_level": float(cfg.get("noise_level", 0.45)),
+                "start": float(interval[0]) if interval and len(interval) == 2 else None,
+                "end": float(interval[1]) if interval and len(interval) == 2 else None,
+                "snap_to_bars": bool(cfg.get("snap_to_bars", True)),
+                "seed": int(cfg.get("seed") or 42),
+            }
+            self._do_arrange_restyle(job)
+            return
+
         if action in ("lyric", "melody"):
             interval = plan.get("interval")
             if not interval or len(interval) != 2:
@@ -3388,6 +3403,125 @@ class StudioManager:
                     "structure_revision": cfg.get("structure_revision"),
                     "sections": res.receipt.get("sections", []),
                     "windows": res.receipt.get("windows", []),
+                },
+            )
+            job["status"] = "done"
+            job["stage"] = "ready"
+            job["progress"] = 100
+            job["message"] = summary
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def start_arrange_restyle(
+        self,
+        song_id: str,
+        *,
+        prompt: str = "cinematic_strings",
+        model: str = "medium",
+        noise_level: float = 0.45,
+        start: Optional[float] = None,
+        end: Optional[float] = None,
+        snap_to_bars: bool = True,
+        seed: int = 42,
+    ) -> str:
+        job = self._new_job("arrange_restyle", song_id, stage="fix")
+        job["arrange_cfg"] = {
+            "prompt": prompt,
+            "model": model,
+            "noise_level": float(noise_level),
+            "start": start,
+            "end": end,
+            "snap_to_bars": bool(snap_to_bars),
+            "seed": int(seed),
+        }
+        job["_task"] = asyncio.create_task(self._run_locked(job, self._do_arrange_restyle))
+        return job["id"]
+
+    def _do_arrange_restyle(self, job: Dict[str, Any]) -> None:
+        song = self.get_song(job["song_id"])
+        if song is None:
+            raise RuntimeError("歌曲不存在")
+        work = Path(song["work_dir"])
+        cfg = job.get("arrange_cfg") or {}
+        cur_accomp = self.accompaniment_path(song)
+        vocals = self.active_vocals_path(song)
+        start, end = cfg.get("start"), cfg.get("end")
+        snap = bool(cfg.get("snap_to_bars", True))
+        tmp_dir = work / f".sa3_{uuid.uuid4().hex[:8]}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            model_tag = str(cfg.get("model") or "medium")
+            out_wav = tmp_dir / "accompaniment_fixed.wav"
+            bg_path, _ = _arrange_timeline(song, tmp_dir, work / "beat_grid.json")
+            beats = []
+            if snap and bg_path.is_file():
+                beats = json.loads(bg_path.read_text(encoding="utf-8")).get("downbeats", [])
+            generated = not arrange_mod.has_usable_backing(
+                cur_accomp, vocals, start=start, end=end, downbeats=beats,
+            )
+            if generated:
+                cur_accomp = tmp_dir / "initial.wav"
+                initial = self._generate_backing(
+                    song, job, {**cfg, "use_prefix_context": False}, tmp_dir, cur_accomp,
+                )
+                if job.get("cancelled"):
+                    raise _JobCancelled()
+                if start is not None:
+                    start, end = initial.start_s, initial.end_s
+                snap = False  # 两步必须处理同一段，避免重复吸附。
+            job["progress"] = 63 if generated else 30
+            job["message"] = f"运行 Stable Audio 3 ({model_tag}) 伴奏风格润色…"
+            res = arrange_mod.restyle_accompaniment_sa3(
+                cur_accomp,
+                out_wav,
+                prompt=str(cfg.get("prompt") or "cinematic_strings"),
+                model=model_tag,
+                noise_level=float(cfg.get("noise_level", 0.45)),
+                start_s=start,
+                end_s=end,
+                beat_grid_path=bg_path if bg_path.is_file() else None,
+                snap_to_bars=snap,
+                seed=int(cfg.get("seed") or 42),
+                gpu=self.default_gpu,
+            )
+
+            if generated:
+                res.elapsed_s += initial.elapsed_s
+                res.engine = f"{initial.engine}+{res.engine}"
+            preset_label = next(
+                (p["label"] for p in arrange_mod.ARRANGE_STYLE_PRESETS if p["id"] == cfg.get("prompt")),
+                str(cfg.get("prompt") or "")[:24],
+            )
+            is_region = cfg.get("start") is not None and cfg.get("end") is not None
+            span_tag = f"{res.start_s:.1f}–{res.end_s:.1f}s" if is_region else "整曲"
+            summary = f"音色润色（SA3-{model_tag}）：{preset_label}（{span_tag} · 强度 {cfg.get('noise_level', 0.45):.2f}）"
+
+            if generated:
+                summary = "MIDI-SAG 配伴奏 + " + summary
+            f0_cand = work / "f0_fixed.npy"
+            if not f0_cand.is_file():
+                f0_cand = work / "f0_orig.npy"
+
+            job["progress"] = 86
+            job["message"] = "保存伴奏版本快照…"
+            self._finalize_version(
+                song,
+                job,
+                operation="restyle",
+                summary=summary,
+                edited_vocals=vocals,
+                accompaniment_wav=res.output_wav,
+                f0_fixed_path=f0_cand if f0_cand.is_file() else None,
+                sentences_fixed=song.get("sentencesFixed"),
+                regions=[[res.start_s, res.end_s]] if is_region else (),
+                type_counts={"音色润色": 1},
+                extra_meta={
+                    "engine": res.engine,
+                    "prompt": cfg.get("prompt"),
+                    "noise_level": cfg.get("noise_level"),
+                    "interval": [res.start_s, res.end_s],
+                    "elapsed_s": res.elapsed_s,
+                    "seed": cfg.get("seed"),
                 },
             )
             job["status"] = "done"

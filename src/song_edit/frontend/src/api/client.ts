@@ -909,7 +909,7 @@ export function stemMidiDownloadUrl(
 }
 
 // ------------------------------------------------------------------
-// 端到端伴奏编辑（Beat This! + 可编辑和弦轨 + MIDI-SAG）
+// 端到端伴奏编辑（Beat This! + 可编辑和弦轨 + MIDI-SAG / Stable Audio 3）
 // ------------------------------------------------------------------
 export interface BeatGridInfo {
   source: string
@@ -998,6 +998,16 @@ export interface ArrangeGenerateRequest {
   seed?: number
 }
 
+export interface ArrangeRestyleRequest {
+  prompt: string
+  model?: 'small-music' | 'medium'
+  noise_level?: number
+  start?: number | null
+  end?: number | null
+  snap_to_bars?: boolean
+  seed?: number
+}
+
 export async function fetchArrangeState(songId: string): Promise<ArrangeState> {
   return request<ArrangeState>(songUrl(songId, '/arrange/state'))
 }
@@ -1049,6 +1059,20 @@ export async function startArrangeGenerate(
   signal?: AbortSignal,
 ): Promise<string> {
   const data = await request<{ job_id: string }>(songUrl(songId, '/arrange/generate'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return data.job_id
+}
+
+export async function startArrangeRestyle(
+  songId: string,
+  payload: ArrangeRestyleRequest,
+  signal?: AbortSignal,
+): Promise<string> {
+  const data = await request<{ job_id: string }>(songUrl(songId, '/arrange/restyle'), {
     method: 'POST',
     headers: jsonHeaders,
     body: JSON.stringify(payload),

@@ -5,6 +5,7 @@ import type { StructureEditor } from '@/composables/structureEditor'
 import type {
   StructureSegment,
   ArrangeGenerateRequest,
+  ArrangeRestyleRequest,
   ArrangeState,
   ChordSegment,
 } from '@/api/client'
@@ -29,12 +30,13 @@ const emit = defineEmits<{
   harmonize: [payload: { chord_style: string; chords_per_bar: number }]
   'save-chords': [segments: ChordSegment[]]
   generate: [payload: ArrangeGenerateRequest]
+  restyle: [payload: ArrangeRestyleRequest]
   seek: [time: number]
   stop: []
   close: []
 }>()
 
-type EngineTab = 'sag'
+type EngineTab = 'sag' | 'sa3'
 const activeTab = ref<EngineTab>('sag')
 const { showStructure, dirty: structureDirty } = props.editor
 const guide = ref(false)
@@ -61,10 +63,21 @@ const sagUsePrefix = ref(true)
 const sagSnapBars = ref(true)
 const sagSeed = ref(42)
 
+// Stable Audio 3 restyle controls
+const sa3Model = ref<'medium' | 'small-music'>('medium')
+const sa3Preset = ref('cinematic_strings')
+const sa3CustomPrompt = ref('')
+const sa3Noise = ref(0.45)
+const sa3SnapBars = ref(true)
+const sa3Seed = ref(42)
+
 function choosePreset(id: string) {
   if (activeTab.value === 'sag') {
     sagPreset.value = id
     sagCustomPrompt.value = ''
+  } else {
+    sa3Preset.value = id
+    sa3CustomPrompt.value = ''
   }
 }
 
@@ -72,6 +85,7 @@ function useEditRange() {
   // The selected range already contains the reviewed cuts.
   showStructure.value = false
   sagSnapBars.value = false
+  sa3SnapBars.value = false
 }
 
 const QUICK_CHORDS = [
@@ -133,6 +147,7 @@ const scopeLabel = computed(() => {
   return `当前选区 ${props.selection.start.toFixed(1)} – ${props.selection.end.toFixed(1)}s（${len.toFixed(1)}s）`
 })
 
+const sa3Risky = computed(() => sa3Noise.value > 0.55)
 
 function formatSec(sec: number): string {
   const m = Math.floor(sec / 60)
@@ -191,6 +206,18 @@ function onGenerateSag() {
   })
 }
 
+function onRestyleSa3() {
+  const prompt = sa3CustomPrompt.value.trim() || sa3Preset.value
+  emit('restyle', {
+    prompt,
+    model: sa3Model.value,
+    noise_level: Number(sa3Noise.value),
+    start: props.selection ? props.selection.start : null,
+    end: props.selection ? props.selection.end : null,
+    snap_to_bars: sa3SnapBars.value,
+    seed: Number(sa3Seed.value) || 42,
+  })
+}
 </script>
 
 <template>
@@ -355,6 +382,15 @@ function onGenerateSag() {
         >
           智能重编 / 改和弦
         </button>
+        <button
+          type="button"
+          class="arr-tab"
+          :class="{ active: activeTab === 'sa3' }"
+          title="润色已有伴奏，清唱会先自动配器"
+          @click="activeTab = 'sa3'"
+        >
+          伴奏风格润色
+        </button>
         <span class="arr-scope">{{ scopeLabel }}</span>
       </div>
 
@@ -422,6 +458,83 @@ function onGenerateSag() {
               @click="onGenerateSag"
             >
               ✦ 生成伴奏
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Stable Audio 3 音色风格润色 -->
+      <div v-else class="arr-body">
+        <div class="arr-route">
+          {{ hasAccomp ? '直接润色已有伴奏。选区内缺少伴奏时，会先自动配器。' : '检测到清唱或伴奏过弱，将先配伴奏，再润色。' }}
+        </div>
+        <div class="preset-row">
+          <button
+            v-for="p in stylePresets"
+            :key="p.id"
+            type="button"
+            class="preset-chip"
+            :class="{ active: !sa3CustomPrompt.trim() && sa3Preset === p.id }"
+            :title="p.desc"
+            @click="choosePreset(p.id)"
+          >
+            <strong>{{ p.label }}</strong>
+            <span>{{ p.desc }}</span>
+          </button>
+        </div>
+        <div class="arr-controls">
+          <input
+            v-model="sa3CustomPrompt"
+            class="arr-prompt"
+            placeholder="可选：自定义润色提示词（留空则使用上方预设）"
+            :disabled="disabled || busy"
+          />
+          <select
+            v-model="sa3Model"
+            class="arr-select"
+            :disabled="disabled || busy"
+            aria-label="润色质量"
+          >
+            <option value="medium">高音质</option>
+            <option value="small-music">快速</option>
+          </select>
+          <label class="arr-slider">
+            改写强度 <strong>{{ sa3Noise.toFixed(2) }}</strong>
+            <input
+              v-model.number="sa3Noise"
+              type="range"
+              min="0.20"
+              max="0.80"
+              step="0.05"
+              :disabled="disabled || busy"
+            />
+            <span v-if="sa3Risky" class="arr-warn">⚠ 高于 0.55 可能拍点偏移</span>
+            <span v-else class="arr-safe">✓ 锁拍安全区</span>
+          </label>
+          <label class="arr-check">
+            <input v-model="sa3SnapBars" type="checkbox" :disabled="!selection" />
+            吸附强拍
+          </label>
+          <label class="arr-seed">
+            种子
+            <input
+              v-model.number="sa3Seed"
+              type="number"
+              min="0"
+              max="999999"
+              :disabled="disabled || busy"
+            />
+          </label>
+          <div class="arr-actions">
+            <button v-if="busy" type="button" class="arr-stop" @click="emit('stop')">停止</button>
+            <button
+              v-else
+              type="button"
+              class="arr-apply"
+              :disabled="disabled || !state"
+              @click="onRestyleSa3"
+            >
+              ✦ {{ hasAccomp ? '风格润色' : '配伴奏并润色' }}
             </button>
           </div>
         </div>

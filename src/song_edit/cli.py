@@ -514,6 +514,23 @@ def cmd_arrange(args: argparse.Namespace) -> int:
         )
         print(json.dumps(r.receipt, ensure_ascii=False, indent=2) if args.json else f"OK ({r.engine}): {r.start_s}–{r.end_s}s in {r.elapsed_s}s -> {r.output_wav}")
         return 0
+    if action == "restyle":
+        r = arrange.restyle_accompaniment_sa3(
+            Path(args.accomp),
+            Path(args.out),
+            prompt=args.prompt,
+            model=args.model,
+            noise_level=args.noise,
+            start_s=args.start,
+            end_s=args.end,
+            beat_grid_path=Path(args.beat_grid) if args.beat_grid else None,
+            snap_to_bars=not args.no_snap,
+            steps=args.steps,
+            seed=args.seed,
+            gpu=args.gpu,
+        )
+        print(json.dumps(r.receipt, ensure_ascii=False, indent=2) if args.json else f"OK ({r.engine}): {r.start_s}–{r.end_s}s in {r.elapsed_s}s -> {r.output_wav}")
+        return 0
     raise SystemExit(f"未知 arrange 子动作: {action}")
 
 
@@ -826,7 +843,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ---- arrange ----
     p = sub.add_parser(
         "arrange",
-        help="端到端伴奏编辑（Beat This! 拍点 / AccoMontage2 和弦 / MIDI-SAG 重编）",
+        help="端到端伴奏编辑（Beat This! 拍点 / AccoMontage2 和弦 / MIDI-SAG 重编 / Stable Audio 3 润色）",
     )
     arr_sub = p.add_subparsers(dest="action", required=True)
 
@@ -866,6 +883,22 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--gpu", type=int, default=None)
     pg.add_argument("--json", action="store_true")
     pg.set_defaults(func=cmd_arrange)
+
+    pr = arr_sub.add_parser("restyle", help="用 Stable Audio 3 对已有伴奏风格润色")
+    pr.add_argument("--accomp", required=True)
+    pr.add_argument("--out", required=True)
+    pr.add_argument("--prompt", default="cinematic_strings")
+    pr.add_argument("--model", default="medium", choices=["small-music", "medium"])
+    pr.add_argument("--noise", type=float, default=0.45)
+    pr.add_argument("--start", type=float, default=None)
+    pr.add_argument("--end", type=float, default=None)
+    pr.add_argument("--beat-grid", default=None)
+    pr.add_argument("--no-snap", action="store_true")
+    pr.add_argument("--steps", type=int, default=8)
+    pr.add_argument("--seed", type=int, default=42)
+    pr.add_argument("--gpu", type=int, default=None)
+    pr.add_argument("--json", action="store_true")
+    pr.set_defaults(func=cmd_arrange)
 
     # ---- gui ----
     p = sub.add_parser(

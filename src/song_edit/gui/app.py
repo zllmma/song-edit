@@ -186,6 +186,14 @@ class ArrangeGenerateBody(BaseModel):
     seed: int = 42
 
 
+class ArrangeRestyleBody(BaseModel):
+    prompt: str = "cinematic_strings"
+    model: str = "medium"
+    noise_level: float = Field(default=0.45, ge=0.10, le=0.85)
+    start: Optional[float] = Field(default=None, ge=0.0)
+    end: Optional[float] = None
+    snap_to_bars: bool = True
+    seed: int = 42
 
 
 class ChatBody(BaseModel):
@@ -794,7 +802,7 @@ def create_app(
         return FileResponse(path, media_type="audio/midi", filename=fname)
 
     # ------------------------------------------------------------------
-    # 端到端伴奏编辑（Beat This! + 可编辑和弦轨 + MIDI-SAG）
+    # 端到端伴奏编辑（Beat This! + 可编辑和弦轨 + MIDI-SAG / Stable Audio 3）
     # ------------------------------------------------------------------
     @app.get("/api/songs/{song_id}/arrange/state")
     async def get_arrange_state_endpoint(song_id: str) -> Dict[str, Any]:
@@ -861,6 +869,25 @@ def create_app(
             structure_revision=body.structure_revision,
             snap_to_bars=body.snap_to_bars,
             steps=body.steps,
+            seed=body.seed,
+        )
+        return {"job_id": job_id}
+
+    @app.post("/api/songs/{song_id}/arrange/restyle")
+    async def arrange_restyle_endpoint(song_id: str, body: ArrangeRestyleBody) -> Dict[str, str]:
+        _song_or_404(song_id)
+        if body.model not in ("small-music", "medium"):
+            raise HTTPException(400, f"不支持的模型版本：{body.model}")
+        if body.start is not None and body.end is not None and body.end <= body.start + 0.5:
+            raise HTTPException(400, "选区长度过短，请至少选择 0.5 秒以上")
+        job_id = studio.start_arrange_restyle(
+            song_id,
+            prompt=body.prompt,
+            model=body.model,
+            noise_level=body.noise_level,
+            start=body.start,
+            end=body.end,
+            snap_to_bars=body.snap_to_bars,
             seed=body.seed,
         )
         return {"job_id": job_id}
@@ -1038,7 +1065,7 @@ def create_app(
         elif (
             action in (
                 "lyric", "melody", "beautify", "technique", "stretch", "midi",
-                "arrange_generate", "arrange_chords",
+                "arrange_generate", "arrange_restyle", "arrange_chords",
                 "recipe", "multi", "separate", "mix",
             )
             and plan.get("execute", True)

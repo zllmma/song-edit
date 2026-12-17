@@ -8,6 +8,12 @@
       "path": "libs/MIDI-SAG",
       "purpose": "人声转 MIDI、和弦与伴奏生成"
     },
+    "stable-audio-3": {
+      "url": "https://github.com/Stability-AI/stable-audio-3.git",
+      "commit": "4007b6f2987bcb760626c2b4ae3e3541753984e9",
+      "path": "libs/stable-audio-3",
+      "purpose": "伴奏风格润色"
+    },
     "FireRedASR2S": {
       "url": "https://github.com/FireRedTeam/FireRedASR2S.git",
       "commit": "4e7d9aaf4482a47cec1724807026b9b151926eb5",

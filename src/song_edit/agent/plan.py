@@ -21,7 +21,7 @@ from .recipes import RecipeError, expand_recipe, recipe_label
 
 ACTIONS = (
     "lyric", "melody", "beautify", "technique", "stretch", "midi",
-    "arrange_generate", "arrange_chords",
+    "arrange_generate", "arrange_restyle", "arrange_chords",
     "recipe", "multi", "select", "trim", "separate", "mix", "none",
 )
 # 多步计划里允许出现的动作；recipe 会在校验时展开成若干 technique
@@ -524,6 +524,46 @@ def _normalize_arrange_generate(raw: dict) -> dict[str, Any]:
     }
 
 
+def _normalize_arrange_restyle(raw: dict, can_mix: bool) -> tuple[dict[str, Any], list[str]]:
+    cfg = raw.get("arrange_restyle")
+    if cfg is None:
+        cfg = {}
+    if not isinstance(cfg, dict):
+        raise PlanError(
+            "arrange_restyle 要给对象：{preset?, prompt?, model?: 'medium'|'small-music', noise_level?: 0.3..0.6, snap_to_bars?, seed?}"
+        )
+    preset = str(cfg.get("preset") or "").strip() or None
+    prompt_text = str(cfg.get("prompt") or "").strip()
+    if preset and preset not in _ARRANGE_PRESET_MAP:
+        raise PlanError(f"arrange_restyle.preset 必须是 {tuple(_ARRANGE_PRESET_MAP)} 之一，收到 {preset!r}")
+    if not prompt_text:
+        preset = preset or "cinematic_strings"
+        prompt_text = _ARRANGE_PRESET_MAP[preset]
+    model = str(cfg.get("model") or "medium").strip().lower()
+    if model not in ("medium", "small-music"):
+        raise PlanError(f"arrange_restyle.model 必须是 ('medium', 'small-music') 之一，收到 {model!r}")
+    noise_level = _as_float(cfg.get("noise_level", 0.45), "arrange_restyle.noise_level")
+    if noise_level < 0.15 or noise_level > 0.75:
+        raise PlanError(f"arrange_restyle.noise_level 必须在 0.15..0.75 之间，收到 {noise_level}")
+    warnings: list[str] = []
+    if not can_mix:
+        warnings.append("没有现成伴奏，将先用 MIDI-SAG 配伴奏，再用 Stable Audio 3 润色")
+    if noise_level > 0.55:
+        warnings.append(f"改色强度 {noise_level:.2f} 高于安全锁拍区（0.30–0.50），可能出现轻微节拍偏移")
+    snap_to_bars = cfg.get("snap_to_bars", True)
+    if not isinstance(snap_to_bars, bool):
+        raise PlanError("arrange_restyle.snap_to_bars 必须是布尔值")
+    seed = _as_int(cfg.get("seed", 42), "arrange_restyle.seed")
+    return {
+        "preset": preset,
+        "prompt": prompt_text,
+        "model": model,
+        "noise_level": round(noise_level, 3),
+        "snap_to_bars": snap_to_bars,
+        "seed": seed,
+    }, warnings
+
+
 def _normalize_arrange_chords(raw: dict) -> dict[str, Any]:
     cfg = raw.get("arrange_chords")
     if cfg is None:
@@ -807,6 +847,7 @@ def normalize(
         "stretch": None,
         "midi": None,
         "arrange_generate": None,
+        "arrange_restyle": None,
         "arrange_chords": None,
         "recipe": None,
         "steps": [],
@@ -905,6 +946,13 @@ def normalize(
         if resolved_interval is not None and (resolved_interval[1] - resolved_interval[0]) < 1.0:
             raise PlanError("action=arrange_generate 局部重编区间至少需要 1.0 秒（推荐 2–4 小节以上）")
         plan["arrange_generate"] = _normalize_arrange_generate(raw)
+
+    elif action == "arrange_restyle":
+        if resolved_interval is not None and (resolved_interval[1] - resolved_interval[0]) < 1.0:
+            raise PlanError("action=arrange_restyle 局部改色区间至少需要 1.0 秒")
+        restyle_cfg, restyle_warnings = _normalize_arrange_restyle(raw, can_mix)
+        plan["arrange_restyle"] = restyle_cfg
+        plan["warnings"].extend(restyle_warnings)
 
     elif action == "arrange_chords":
         plan["arrange_chords"] = _normalize_arrange_chords(raw)

@@ -121,10 +121,39 @@ def test_silent_edge_and_short_edit():
     assert arrange._edit_range(None, None, 3, []) == (False, 0, 3)
 
 
+def test_restyle_outside_exact():
+    sr = arrange.SR
+    rng = np.random.default_rng(7)
+    original = rng.uniform(-0.15, 0.15, (sr * 3, 2))
+    original[0, 0] = 0.995
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+
+        def worker(python, cmd, **kwargs):
+            sf.write(
+                cmd[cmd.index("--out-wav") + 1], np.full(sr, 0.2), sr, subtype="FLOAT"
+            )
+            return {}
+
+        for subtype in ("PCM_24", "PCM_32", "FLOAT", "DOUBLE"):
+            sf.write(d / "base.wav", original, sr, subtype=subtype)
+            with patch.object(arrange, "_run_worker", worker):
+                arrange.restyle_accompaniment_sa3(
+                    d / "base.wav", d / "out.wav", start_s=1, end_s=2
+                )
+            a, _ = sf.read(d / "base.wav")
+            b, _ = sf.read(d / "out.wav")
+            assert np.array_equal(a[:sr], b[:sr]) and np.array_equal(
+                a[2 * sr :], b[2 * sr :]
+            )
+            assert np.allclose(b[sr + sr // 2], 0.2)
+
+
 TESTS = [
     ("边缘匹配与段内动态", test_edge_dynamics),
     ("局部峰值保护与声道联动", test_local_peak),
     ("静音边缘及无效选区", test_silent_edge_and_short_edit),
+    ("SA3 高位深选区外逐采样一致", test_restyle_outside_exact),
     ("全曲伴奏响度参照", test_whole_track),
     ("局部清唱拼接", test_partial),
     ("拒绝静音结果", test_silent),

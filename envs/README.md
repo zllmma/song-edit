@@ -1,7 +1,6 @@
 # envs —— 每个上游库一个独立虚拟环境
 
-**原则：`libs/` 里的上游依赖清单原样使用，`envs/` 只做「建环境 + 安装 + 记录」。**
-不在本目录重写版本号，不把上游 requirements 复制过来改，出现冲突时先把结论写进对应 `NOTES.md`。
+完整安装上游库时沿用上游清单。只调用部分推理接口时，在对应环境下记录直接依赖、版本锁及兼容性说明。
 
 ## 为什么这样分
 
@@ -23,6 +22,45 @@ Python 版本诉求也不同（torch 2.2 时代的老包在 3.12 上基本没有
 | `asr` | `libs/FireRedASR2S` | **3.11** | **2.10.0** | **5.1.0** | pyproject 与 requirements 矛盾，取 pyproject；补 2 个漏声明包 |
 | `separate` | `demucs` + `basic-pitch` | 3.10 | **2.6.0** | — | `htdemucs_6s` 多轨乐器分离 + ONNX 非人声转 MIDI |
 | `stars` | `libs/huawei_beautify_project` | 3.10 | **2.1.0+cu118** | 4.51.3 | 歌声美化（RMVPE / 技巧检测 / FireRedVAD / NSF-HiFiGAN，一并复用 VAD） |
+| `beat` | Beat This! + madmom | 3.10 | 2.6.0 | — | 拍点与强拍 |
+| `arrange` | `libs/MIDI-SAG` | 3.10 | 2.6.0 | 4.47.1 | 人声转 MIDI、配和弦、重编 |
+| `sa3` | `libs/stable-audio-3` | 3.10 | 2.6.0 | 5.20.2 | 两档伴奏风格润色 |
+
+## 伴奏编辑与结构识别
+
+以下命令在仓库根目录执行。验证平台为 Linux x86_64、Python 3.10、PyTorch 2.6.0 cu124 和 RTX 3090。需要 Git、curl、uv（含 uvx，验证版本 0.13.7）、hf、C 编译器和 Python 开发头文件。生成和结构识别需要 CUDA。分轨和乐器 MIDI 沿用工作台的 `yingmusic`、`separate` 环境和对应权重。
+
+### 安装伴奏编辑
+
+使用有访问权限的账号，先在 [Stable Audio Open](https://huggingface.co/stabilityai/stable-audio-open-1.0)、[Small Music](https://huggingface.co/stabilityai/stable-audio-3-small-music)、[Medium](https://huggingface.co/stabilityai/stable-audio-3-medium) 仓库按需申请访问并登录。下载阶段还需访问 GitHub、Google Drive 和 JKU。仅模型文件约 19 GiB，另需为虚拟环境和下载缓存预留空间。
+
+```bash
+hf auth login
+python3 scripts/libs.py sync MIDI-SAG stable-audio-3 --write
+bash envs/install-all.sh beat arrange sa3
+python3 scripts/arrange_models.py download
+```
+
+- 只需拍点时，运行 `bash envs/install.sh beat` 和 `python3 scripts/arrange_models.py download beat` 即可。清唱自动配器再润色需要全部三个环境。
+- `requirements.txt` 声明推理依赖，安装时用同目录的 `requirements.lock.txt` 约束间接依赖。拍点环境的 `uv.toml` 为 madmom 单独提供编译依赖。伴奏生成使用固定提交的 diffusers 分支。
+- 润色进程从锁定的源码目录导入推理接口。上游完整包声明 torch 2.7.1，本项目单独验证了 torch 2.6.0 下的推理路径。无需安装上游 Web UI 或训练依赖。
+- `arrange-models.lock.json` 记录来源、文件名与 SHA-256。拍点权重位于 `pretrained/beat_this/`，和弦模型位于 `libs/MIDI-SAG/GAME/GAME-1.0-medium/`，生成权重位于 `pretrained/{midi_sag,stable_audio_open_1}/`，润色权重位于 `pretrained/stable_audio_3/`。两档润色共享 `small-music/t5gemma-b-b-ul2/` 文本编码器。
+- 下载脚本跳过已校验的文件。若校验失败，先移走报错文件再重试。离线部署可按清单从已授权机器复制上述文件及锁定版本的源码，在目标机执行下方检查。
+- 已有 `.venv` 软链接时，安装器会阻止直接改写链接目标。若要改用独立环境，先确认路径是软链接，再移走链接并重新安装。普通目录使用 `--force` 会删除原环境。
+
+### 安装结构识别
+
+先装好 `yingmusic`，再运行 `bash scripts/setup-songformer.sh`。脚本校验主权重，把专用 Python 依赖放在 `envs/yingmusic/.venv/songformer/`。安装和启动工作台时保持相同的 Hugging Face 缓存目录，供离线推理读取编码器配置。
+
+### 验证
+
+```bash
+python3 scripts/libs.py status MIDI-SAG stable-audio-3
+bash envs/verify.sh beat arrange sa3
+python3 scripts/arrange_models.py check
+```
+
+三项检查分别验证源码提交、Python 导入与权重内容。检查输出中还应能看到预期 GPU。安装后可用一段有明显节奏的清唱，在「伴奏编辑」里依次运行拍点检测、配和弦、智能重编和伴奏风格润色。在「修复结果」检查乐器轨及 MIDI，并切换历史版本确认恢复。
 
 ## 能力 → 环境 → 上游库
 
@@ -41,8 +79,7 @@ Python 版本诉求也不同（torch 2.2 时代的老包在 3.12 上基本没有
 
 ## 模型权重放哪
 
-**在仓库根的 `pretrained/`（约 44G，11 个目录，已全部就位）**，由根目录 `models.lock.json`
-声明、`scripts/models.py` 管理：
+基础模型放在仓库根目录的 `pretrained/`，由 `models.lock.json` 和 `scripts/models.py` 管理。伴奏模型另见[伴奏编辑与结构识别](#伴奏编辑与结构识别)。
 
 ```bash
 scripts/models.py            # 状态表：就位情况、大小、软链
@@ -51,9 +88,9 @@ scripts/models.py link       # 建立软链（可重复执行）
 scripts/models.py doctor     # 体检：权限 / 余量 / 悬空软链
 ```
 
-`pretrained/.gitignore` 是 `*`，所以这 43G **不会进 git**。
+根目录的 `.gitignore` 排除 `pretrained/` 和 `libs/`。
 
-仓库里**只有两处软链**，都是为了让上游代码里写死的相对路径能用（`link` 生成，可重复执行）：
+`link` 为上游代码所需的相对路径创建软链接。
 
 ```
 libs/SoulX-Singer/pretrained_models/SoulX-Singer -> pretrained/SoulX-Singer
@@ -134,25 +171,3 @@ envs/install.sh <name>
 
 `/data/local` 当前只剩约 110G。四个 env 的 torch 版本互不相同，**无法跨 env 硬链接共享**，
 预计占 15–25G。装之前先 `df -h /data/local` 确认。
-
-## 伴奏编辑与结构识别
-
-在仓库根目录运行以下命令安装并检查实测拍点环境。
-
-```bash
-bash envs/install.sh beat
-python3 scripts/arrange_models.py download beat
-bash envs/verify.sh beat
-```
-
-智能重编还需安装伴奏生成环境，并使用已获得权重访问权限的账号登录。
-
-```bash
-hf auth login
-python3 scripts/libs.py sync MIDI-SAG --write
-bash envs/install.sh arrange
-python3 scripts/arrange_models.py download arrange
-bash envs/verify.sh arrange
-```
-
-结构识别需要先安装 yingmusic 环境，再运行 `bash scripts/setup-songformer.sh`。

@@ -113,6 +113,13 @@ SYSTEM_TEMPLATE = """\
 - `arrange_generate.snap_to_bars`：是否自动对齐到 Beat This! 强拍小节边界（默认 `true`）。
 - `arrange_generate.chord_edits`：可选，同步修改局部和弦再生成，数组项 `{{start, end, chord}}`（如 `"C#m"`, `"A#m7"`, `"G#7"`）。
 
+**14. 伴奏风格改色 / 音色润色（Stable Audio 3）** `action=arrange_restyle`（清唱或选区缺少有效伴奏时会先用 MIDI-SAG 配伴奏，再润色）
+当用户想**保留原有编曲骨架与节拍，但换一种音色质感/风格润色**（如「把这段伴奏改色成温暖爵士风」「给伴奏叠加电影弦乐质感」「让伴奏更有模拟合成器氛围」）时使用：
+- `arrange_restyle.preset` / `arrange_restyle.prompt`：目标风格预设或英文描述。
+- `arrange_restyle.model`：`"medium"`（质量最高，默认，安全锁拍）或 `"small-music"`（极速预览）。
+- `arrange_restyle.noise_level`：改色幅度 `0.15–0.75`，**默认 `0.45`**（`0.30–0.50` 为安全锁拍区，高于 `0.55` 可能导致轻微节拍偏移）。
+- `arrange_restyle.snap_to_bars`：是否对齐强拍小节边界（默认 `true`）。
+
 **15. 编辑和弦轨 / 自动配和弦（AccoMontage2）** `action=arrange_chords`
 当用户只想**修改和弦走向或按人声自动重新配一套和弦**（暂不立刻合成音频）时使用：
 - `arrange_chords.mode`：`"harmonize"`（按人声自动重配全曲和弦）或 `"edit"`（按 `segments: [{{start, end, chord}}]` 修改指定时间段的和弦）。
@@ -121,7 +128,7 @@ SYSTEM_TEMPLATE = """\
 （提示：若用户要求「改和弦并且重编伴奏」，直接用 `action=arrange_generate` 并传入 `chord_edits` 一步完成。）
 
 **16. 传统符号加轨（仅兜底，不优先）** `action=midi`
-仅当用户明确要求「写自定义 MIDI 音符数组」时才使用；日常伴奏重编、换乐器、换风格一律优先用 `arrange_generate`。
+仅当用户明确要求「写自定义 MIDI 音符数组」时才使用；日常伴奏重编、换乐器、换风格一律优先用 `arrange_generate` 或 `arrange_restyle`。
 
 ## 规则
 - 移调或逐音改旋律时注意参考上面的调性与和弦，尽量贴合调内音或告知可能离调。
@@ -276,7 +283,7 @@ TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "enum": [
                             "lyric", "melody", "beautify", "technique", "stretch",
-                            "arrange_generate", "arrange_chords",
+                            "arrange_generate", "arrange_restyle", "arrange_chords",
                             "midi", "recipe", "multi", "select", "trim", "separate", "mix", "none",
                         ],
                         "description": "要执行的操作；none = 不操作，只在 say 里回答/反问",
@@ -486,6 +493,38 @@ TOOLS: list[dict[str, Any]] = [
                             },
                         },
                     },
+                    "arrange_restyle": {
+                        "type": "object",
+                        "description": "action=arrange_restyle 时必填：Stable Audio 3 伴奏风格改色/音色润色（缺少伴奏时自动先配伴奏）",
+                        "properties": {
+                            "preset": {
+                                "type": "string",
+                                "enum": [p["id"] for p in arrange_mod.ARRANGE_STYLE_PRESETS],
+                                "description": "目标风格预设 ID",
+                            },
+                            "prompt": {
+                                "type": "string",
+                                "description": "自定义英文风格描述",
+                            },
+                            "model": {
+                                "type": "string",
+                                "enum": ["medium", "small-music"],
+                                "description": "medium（质量最高，默认）或 small-music（极速）",
+                            },
+                            "noise_level": {
+                                "type": "number",
+                                "description": "改色幅度 0.15..0.75，默认 0.45（0.30..0.50 安全锁拍）",
+                            },
+                            "snap_to_bars": {
+                                "type": "boolean",
+                                "description": "是否自动对齐强拍小节边界，默认 true",
+                            },
+                            "seed": {
+                                "type": "integer",
+                                "description": "随机种子，默认 42",
+                            },
+                        },
+                    },
                     "arrange_chords": {
                         "type": "object",
                         "description": "action=arrange_chords 时必填：编辑和弦轨或按人声自动配和弦",
@@ -633,6 +672,38 @@ TOOLS: list[dict[str, Any]] = [
                                     },
                                     "required": ["start", "end", "chord"],
                                 },
+                            },
+                        },
+                    },
+                    "arrange_restyle": {
+                        "type": "object",
+                        "description": "action=arrange_restyle 时必填：Stable Audio 3 伴奏风格改色/音色润色（缺少伴奏时自动先配伴奏）",
+                        "properties": {
+                            "preset": {
+                                "type": "string",
+                                "enum": [p["id"] for p in arrange_mod.ARRANGE_STYLE_PRESETS],
+                                "description": "目标风格预设 ID",
+                            },
+                            "prompt": {
+                                "type": "string",
+                                "description": "自定义英文风格描述",
+                            },
+                            "model": {
+                                "type": "string",
+                                "enum": ["medium", "small-music"],
+                                "description": "medium（质量最高，默认）或 small-music（极速）",
+                            },
+                            "noise_level": {
+                                "type": "number",
+                                "description": "改色幅度 0.15..0.75，默认 0.45（0.30..0.50 安全锁拍）",
+                            },
+                            "snap_to_bars": {
+                                "type": "boolean",
+                                "description": "是否自动对齐强拍小节边界，默认 true",
+                            },
+                            "seed": {
+                                "type": "integer",
+                                "description": "随机种子，默认 42",
                             },
                         },
                     },

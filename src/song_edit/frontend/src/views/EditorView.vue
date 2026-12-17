@@ -36,11 +36,13 @@ import {
   type StructureSegment,
   startArrangeGenerate,
   startArrangeHarmonize,
+  startArrangeRestyle,
   startMelody,
   startStretch,
   startTechnique,
   toAppError,
   type ArrangeGenerateRequest,
+  type ArrangeRestyleRequest,
   type ArrangeState,
   type BeatGridInfo,
   type ChatStreamEvent,
@@ -860,7 +862,7 @@ async function handleArrangeHarmonize(payload: { chord_style: string; chords_per
 }
 
 // Both generation workers operate on the active (possibly time-stretched) audio.
-function activeRange<T extends ArrangeGenerateRequest>(payload: T): T {
+function activeRange<T extends ArrangeGenerateRequest | ArrangeRestyleRequest>(payload: T): T {
   const data = song.song
   if (player.variant === 'fixed' || !data?.sentencesFixed?.length || payload.start == null || payload.end == null) return payload
   const map = makeTimeMapper(data.sentences, data.sentencesFixed)
@@ -871,6 +873,14 @@ async function handleArrangeGenerate(payload: ArrangeGenerateRequest) {
   await runArrangeJob(
     '生成伴奏',
     (id, signal) => startArrangeGenerate(id, activeRange(payload), signal),
+    { refreshAudio: true },
+  )
+}
+
+async function handleArrangeRestyle(payload: ArrangeRestyleRequest) {
+  await runArrangeJob(
+    '润色伴奏',
+    (id, signal) => startArrangeRestyle(id, activeRange(payload), signal),
     { refreshAudio: true },
   )
 }
@@ -1326,6 +1336,7 @@ const assistantQuickPrompts: ReadonlyArray<{ label: string; prompt: string }> = 
   { label: '干声净化', prompt: '把这段呼吸声和齿音清理干净' },
   { label: '副歌提气', prompt: '把这段唱得更有爆发力' },
   { label: '流行钢琴伴奏', prompt: '用流行抒情钢琴弦乐风格重新编配这段伴奏' },
+  { label: '伴奏改色·爵士', prompt: '把这段伴奏改色成温暖爵士风，保持节拍对齐' },
   { label: '摇滚重编', prompt: '把这段伴奏重编成更有张力的摇滚乐队风格' },
 ]
 
@@ -1464,7 +1475,7 @@ onUnmounted(() => {
                 class="arrange-trigger"
                 :class="{ active: showArrangePanel }"
                 :disabled="!song.usingBackend"
-                title="编辑歌曲结构、拍点和和弦，生成伴奏"
+                title="编辑歌曲结构、拍点和和弦，生成或润色伴奏"
                 @click="toggleArrangePanel"
               >♫ 伴奏编辑</button>
               <button
@@ -1519,6 +1530,7 @@ onUnmounted(() => {
             @harmonize="handleArrangeHarmonize"
             @save-chords="handleArrangeSaveChords"
             @generate="handleArrangeGenerate"
+            @restyle="handleArrangeRestyle"
             @seek="handleArrangeSeek"
             @stop="stopRequest"
             @close="showArrangePanel = false"
@@ -1618,7 +1630,7 @@ onUnmounted(() => {
                   ref="promptInput"
                   v-model="prompt"
                   aria-label="输入编辑指令"
-                  placeholder="试试：这段唱得更抒情一些 / 先去齿音再升两个半音并拉长尾音 / 加一轨清音电吉他分解…"
+                  placeholder="试试：把这段唱得更抒情 / 用流行钢琴重编这段伴奏 / 把副歌伴奏改色成电影弦乐风…"
                   maxlength="400"
                   :disabled="restoring"
                 />

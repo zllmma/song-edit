@@ -1,0 +1,13 @@
+# Inference only, imported from the source revision in libs.lock.json.
+torch==2.6.0
+torchaudio==2.6.0
+numpy==2.2.6
+scipy==1.15.3
+soundfile==0.14.0
+einops==0.8.2
+einops-exts==0.0.4
+safetensors==0.8.0
+huggingface-hub==2.7.0
+transformers==5.20.2
+packaging==26.4
+tqdm==4.70.1
