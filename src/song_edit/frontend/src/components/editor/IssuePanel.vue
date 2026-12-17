@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { displayText } from '@/utils/displayText'
 import { computed, ref, watch } from 'vue'
 import type { Issue, IssueCategory } from '@/api/types'
 import {
@@ -302,7 +303,7 @@ function rhythmInfo(iss: Issue): RhythmIssueDetails | null {
           <div class="sev" :style="{ background: iss.fixed ? '#34d399' : issueColor(iss) }" />
           <div class="body">
             <h4>
-              {{ (iss.title ?? '') }}
+              {{ displayText(iss.title) }}
               <template v-if="rhythmInfo(iss)">
                 <span
                   class="src-tag"
@@ -314,7 +315,7 @@ function rhythmInfo(iss: Issue): RhythmIssueDetails | null {
               </template>
               <span v-if="iss.category === 'rhythm' && iss.meta?.decoding === 'model_argmax'" class="raw-tag">原始判断</span>
             </h4>
-            <p>{{ (iss.detail ?? '') }}</p>
+            <p>{{ displayText(iss.detail) }}</p>
             <p v-if="rhythmInfo(iss)?.targetStartView != null" class="target-line">
               {{ rhythmInfo(iss)!.isEstimated ? '估计落点' : '建议落点' }}：{{ formatRhythmClock(rhythmInfo(iss)!.targetStartView!) }}
               <span v-if="rhythmInfo(iss)!.targetRemapped && rhythmInfo(iss)!.targetStartOrig != null" class="target-note">
@@ -325,7 +326,7 @@ function rhythmInfo(iss: Issue): RhythmIssueDetails | null {
             <p v-if="rhythmInfo(iss)?.disclaimer" class="est-note">
               {{ rhythmInfo(iss)!.disclaimer }}
             </p>
-            <p class="sug">建议：{{ (iss.suggestion ?? '') }}</p>
+            <p class="sug">建议：{{ displayText(iss.suggestion) }}</p>
             <div class="ops">
               <button @click.stop="locate(iss.id)">定位</button>
               <button

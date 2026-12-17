@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { displayText } from '@/utils/displayText'
 import { useRouter } from 'vue-router'
 import { computed, onMounted, ref, watch } from 'vue'
 import { deleteSong, listSongs, type SongListItem } from '@/api/client'
@@ -238,7 +239,7 @@ onMounted(() => {
               </select>
             </label>
           </div>
-          <p v-if="error" class="err" role="alert">{{ error }}</p>
+          <p v-if="error" class="err" role="alert">{{ displayText(error) }}</p>
         </div>
       </section>
 

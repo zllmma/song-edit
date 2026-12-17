@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { displayText } from '@/utils/displayText'
 import { computed } from 'vue'
 import { useSongStore } from '@/stores/song'
 import type { AppErrorKind } from '@/api/client'
@@ -24,11 +25,11 @@ function dismiss() {
     <div v-if="err" class="mask" role="dialog" aria-modal="true" @click.self="dismiss">
       <div class="box">
         <h3>{{ title }}</h3>
-        <p>{{ err.message }}</p>
+        <p>{{ displayText(err.message) }}</p>
         <dl v-if="err.kind === 'gpu_busy' && (err.gpuIndex != null || err.freeMib != null || err.holder)" class="facts">
           <div v-if="err.gpuIndex != null"><dt>显卡</dt><dd>GPU{{ err.gpuIndex }}</dd></div>
           <div v-if="err.freeMib != null"><dt>剩余显存</dt><dd>{{ err.freeMib }} MiB</dd></div>
-          <div v-if="err.holder"><dt>占用进程</dt><dd>{{ err.holder }}</dd></div>
+          <div v-if="err.holder"><dt>占用进程</dt><dd>{{ displayText(err.holder) }}</dd></div>
         </dl>
         <button class="primary" type="button" @click="dismiss">知道了</button>
       </div>

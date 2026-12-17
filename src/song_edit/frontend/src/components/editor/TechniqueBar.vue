@@ -185,18 +185,18 @@ const melodyError = computed(() => {
   if (span < 0.08) return '选区过短（至少 0.08s）'
   if (melodyMode.value === 'transpose' && melodyTranspose.value === 0) return '请选择非 0 移调半音数'
   if (melodyBackend.value === 'soulx' && (span < 2.0 || span > 60.0)) {
-    return `SoulX 引擎支持 2–60s 选区（当前 ${span.toFixed(1)}s）`
+    return `重新演唱支持 2–60 秒的选区（当前 ${span.toFixed(1)}s）`
   }
   return ''
 })
 
 const melodyHint = computed(() => {
   if (melodyBackend.value === 'soulx') {
-    return 'SoulX-SVS 重唱引擎（适合大幅改旋律，支持 2–60s）'
+    return '适合大幅修改旋律，选区时长为 2–60 秒'
   }
   return Math.abs(melodyTranspose.value) > 4 && melodyMode.value === 'transpose'
-    ? 'NSF-HiFiGAN 快速合成（>±4 半音可按需切 SoulX 重唱）'
-    : 'NSF-HiFiGAN 快速合成（不限时长，44.1kHz 保原唱）'
+    ? '移调超过 4 个半音，可尝试「重新演唱」'
+    : '保留原唱音色，选区时长不限'
 })
 
 const activeError = computed(() => stretchError.value || melodyError.value)
@@ -265,7 +265,7 @@ function submit() {
           type="button"
           class="pill stretch-pill"
           :class="{ active: selectedTab === 'stretch' }"
-          title="使用 WSOLA 对选中单字或片段多唱/少唱几拍，并同步伸缩伴奏"
+          title="调整选中字词或片段的时长，可同步调整伴奏"
           :disabled="busy"
           @click="selectedTab = 'stretch'"
         >
@@ -275,7 +275,7 @@ function submit() {
           type="button"
           class="pill stretch-pill"
           :class="{ active: selectedTab === 'melody' }"
-          title="改旋律（默认快速 NSF-HiFiGAN，可选 SoulX 重唱）"
+          title="调整旋律，可选快速合成或重新演唱"
           :disabled="busy"
           @click="selectedTab = 'melody'"
         >
@@ -357,9 +357,9 @@ function submit() {
         </label>
       </template>
 
-      <div class="mode-group" aria-label="合成引擎">
-        <button type="button" class="mode-btn" :class="{ active: melodyBackend === 'hifigan' }" :disabled="busy" @click="melodyBackend = 'hifigan'">NSF-HiFiGAN</button>
-        <button type="button" class="mode-btn" :class="{ active: melodyBackend === 'soulx' }" :disabled="busy" @click="melodyBackend = 'soulx'">SoulX 重唱</button>
+      <div class="mode-group" aria-label="旋律处理方式">
+        <button type="button" class="mode-btn" :class="{ active: melodyBackend === 'hifigan' }" :disabled="busy" @click="melodyBackend = 'hifigan'">快速合成</button>
+        <button type="button" class="mode-btn" :class="{ active: melodyBackend === 'soulx' }" :disabled="busy" @click="melodyBackend = 'soulx'">重新演唱</button>
       </div>
       <span v-if="melodyError" class="stretch-err">{{ melodyError }}</span>
       <span v-else class="sub-label">{{ melodyHint }}</span>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { displayText } from '@/utils/displayText'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { stemMidiDownloadUrl, type BeatGridInfo, type WordTimingPatch } from '@/api/client'
 import { hexAlpha, issueBucket, issueColor, issueMatchesChip, type MidiNote, type StemMidiData } from '@/api/types'
@@ -238,9 +239,9 @@ const visibleRhythmCaptions = computed<VisibleRhythmCaption[]>(() => {
       id: iss.id,
       sentenceIndex: iss.sentenceIndex,
       type: iss.type,
-      title: (iss.title ?? ''),
+      title: displayText(iss.title),
       detail: iss.detail,
-      suggestion: (iss.suggestion ?? ''),
+      suggestion: displayText(iss.suggestion),
       value: iss.value,
       start: r.start,
       end: r.end,
@@ -397,7 +398,7 @@ const activeRhythmPopover = computed(() => {
     cap,
     leftPx,
     offsetText,
-    detailText: (cap.detail ?? '').trim() || fallbackDetail,
+    detailText: displayText(cap.detail).trim() || fallbackDetail,
     startClock: formatRhythmClock(cap.start),
     targetClock: cap.details.targetStartView != null ? formatRhythmClock(cap.details.targetStartView) : null,
     targetOrigClock: cap.details.targetStartOrig != null ? formatRhythmClock(cap.details.targetStartOrig) : null,
@@ -714,7 +715,7 @@ function drawMidiPianoRoll(
   const midiData = activeStemMidi.value
   const midiKey = `${player.variant}:${stem.id}`
   const isLoading = Boolean(song.stemMidiLoading[midiKey])
-  const errMsg = (song.stemMidiError[midiKey] ?? '')
+  const errMsg = displayText(song.stemMidiError[midiKey])
   const now = -1
   const accent = STEM_COLORS[stem.kind.toLowerCase()] ?? '#514dc1'
 

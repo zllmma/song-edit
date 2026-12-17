@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { displayText } from '@/utils/displayText'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 const props = defineProps<{
@@ -40,7 +41,7 @@ const hint = computed(() => {
     <div class="bar" role="progressbar" :aria-valuenow="pct" aria-valuemin="0" aria-valuemax="100">
       <i :style="{ width: waiting ? '40%' : pct + '%' }" />
     </div>
-    <strong>{{ message || (waiting ? '排队等待…' : '处理中…') }}</strong>
+    <strong>{{ displayText(message) || (waiting ? '排队等待…' : '处理中…') }}</strong>
     <span>{{ hint }}</span>
   </div>
 </template>

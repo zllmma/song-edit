@@ -440,7 +440,7 @@ export const useSongStore = defineStore('song', () => {
     progress.value = 20
     waitingGpu.value = false
     lastError.value = null
-    message.value = detect === 'model' ? '模型检测音高节奏…' : '算法检测音高节奏…'
+    message.value = detect === 'model' ? '正在智能检测音高和节奏…' : '正在按规则检测音高和节奏…'
     if (usingBackend.value) {
       try {
         const jobId = await startAnalyze(id, detect)

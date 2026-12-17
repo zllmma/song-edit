@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { displayText } from '@/utils/displayText'
 import { computed, nextTick, ref, watch, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useSongStore } from '@/stores/song'
@@ -306,7 +307,7 @@ async function previewMidiNotes(payload: { instrument: MidiInstrument; reverb: n
   } catch (e) {
     if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
     stopMidiPreviewPlay()
-    reply('assistant', `MIDI SFZ 预听失败：${toAppError(e).message}`)
+    reply('assistant', `MIDI 预听失败：${toAppError(e).message}`)
   }
 }
 
@@ -414,7 +415,7 @@ async function applyRegionStretch(payload: StretchRequest) {
   try {
     song.stage = 'fix'
     song.progress = 12
-    song.message = '正在执行 WSOLA 节拍伸缩…'
+    song.message = '正在调整节拍时长…'
     const jobId = await startStretch(id, payload, controller.signal)
     if (controller.signal.aborted || !editorActive || song.songId !== id) return
     activeChatJobId.value = jobId
@@ -1022,7 +1023,7 @@ watch(() => song.stage, (stage) => {
 
 function operationTitle(run: RepairRunSummary & { number: number }) {
   const raw = (run.summary || '').trim() || `${run.issue_ids.length} 处修复`
-  const cleaned = raw.replace(/\s*·\s*(?:NSF-)?(?:HiFiGAN|SoulX(?:-SVS)?|WSOLA)\b/gi, '').trim()
+  const cleaned = displayText(raw).trim()
   const hasInterval = /\d+(?:\.\d+)?\s*[–-]\s*\d+(?:\.\d+)?s/.test(cleaned)
   if (!hasInterval && run.regions?.length) {
     let lo = Number.POSITIVE_INFINITY
@@ -1614,16 +1615,16 @@ onUnmounted(() => {
                 <div v-for="entry in conversation" :key="entry.id" class="chat-item" :class="entry.role">
                   <div v-if="entry.trace?.length" class="chat-trace">
                     <span v-for="(item, i) in entry.trace" :key="i" class="trace-chip" :class="item.state">
-                      {{ item.state === 'running' ? '⏳' : item.state === 'error' ? '⚠' : '✓' }} {{ item.text }}
+                      {{ item.state === 'running' ? '⏳' : item.state === 'error' ? '⚠' : '✓' }} {{ displayText(item.text) }}
                     </span>
                   </div>
-                  <p v-if="entry.text">{{ entry.text }}</p>
-                  <p v-else-if="entry.statusText" class="chat-status">{{ entry.statusText }}</p>
+                  <p v-if="entry.text">{{ entry.role === 'user' ? entry.text : displayText(entry.text) }}</p>
+                  <p v-else-if="entry.statusText" class="chat-status">{{ displayText(entry.statusText) }}</p>
                   <ol v-if="entry.steps?.length" class="chat-steps">
-                    <li v-for="(step, idx) in entry.steps" :key="idx">{{ idx + 1 }}. {{ step.label }}</li>
+                    <li v-for="(step, idx) in entry.steps" :key="idx">{{ idx + 1 }}. {{ displayText(step.label) }}</li>
                   </ol>
                   <ul v-if="entry.warnings?.length" class="chat-warnings">
-                    <li v-for="(w, idx) in entry.warnings" :key="idx">⚠ {{ w }}</li>
+                    <li v-for="(w, idx) in entry.warnings" :key="idx">⚠ {{ displayText(w) }}</li>
                   </ul>
                 </div>
               </div>
@@ -1733,7 +1734,7 @@ onUnmounted(() => {
     <PipelineStatusBar />
   </div>
   <div v-else-if="loading" class="boot">正在打开歌曲…</div>
-  <div v-else-if="loadError" class="boot">{{ loadError }}</div>
+  <div v-else-if="loadError" class="boot">{{ displayText(loadError) }}</div>
 </template>
 
 <style scoped>
