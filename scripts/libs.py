@@ -61,10 +61,17 @@ def inspect(name: str, meta: dict) -> dict:
     return state
 
 
-def cmd_status(_args) -> int:
+def selected(args) -> list[dict]:
     libs = load()["libs"]
+    unknown = set(args.names) - libs.keys()
+    if unknown:
+        sys.exit("未知源码库: " + ", ".join(sorted(unknown)))
+    return [inspect(name, libs[name]) for name in args.names or libs]
+
+
+def cmd_status(args) -> int:
     print()
-    rows = [inspect(n, m) for n, m in libs.items()]
+    rows = selected(args)
     bad = 0
     for r in rows:
         want = r["meta"]["commit"]
@@ -86,11 +93,11 @@ def cmd_status(_args) -> int:
         print(f"{WARN} {bad} 个库与锁不一致，跑 {c('1', 'scripts/libs.py sync')} 看还原命令。")
     else:
         print(f"{OK} 全部与锁一致。")
-    return 0
+    return int(bool(bad))
 
 
 def cmd_sync(args) -> int:
-    rows = [inspect(n, m) for n, m in load()["libs"].items()]
+    rows = selected(args)
     todo = [r for r in rows if not r["exists"] or r["head"] != r["meta"]["commit"]]
     if not todo:
         print(f"{OK} 无需操作。")
@@ -124,8 +131,10 @@ def main() -> int:
     p = argparse.ArgumentParser(description="libs/ 第三方源码库管理")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("status", help="检查每个库是否就位、commit 是否与锁一致")
+    s.add_argument("names", nargs="*", help="只检查指定的库")
     s.set_defaults(func=cmd_status)
     s = sub.add_parser("sync", help="按锁还原缺失或版本不符的库")
+    s.add_argument("names", nargs="*", help="只还原指定的库")
     s.add_argument("--write", action="store_true", help="真的执行（默认只打印）")
     s.set_defaults(func=cmd_sync)
     args = p.parse_args()

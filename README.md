@@ -7,6 +7,7 @@
 - 改**歌词**（保旋律）→ YingMusic-Singer-Plus
 - 改**旋律**（保歌词）→ SoulX-Singer（SVS，谱驱动）
 - **歌声美化 / 选区技巧 / 节拍伸缩** → RMVPE + FireRedVAD + NSF-HiFiGAN / 纯 CPU WSOLA（人声与立体声伴奏同步拉伸）
+- **伴奏编辑** → 实测拍点、和弦编辑、智能重编
 - **实时混听与导出** → 工作台双轨流式实时混音，点击「导出」按需合成成品（统一 `stems` 模式，CLI 亦保留可选 `delta`）
 
 主包保持 **torch-free**：所有模型推理都在 `envs/<env>` 的子进程里跑，
@@ -56,6 +57,8 @@ envs/install.sh stars        # 歌声美化（RMVPE / 技巧检测 / FireRedVAD 
 envs/verify.sh               # 验收：版本 / CUDA / smoke imports
 ```
 
+节拍跟踪和伴奏编辑有独立的[安装与验证步骤](envs/README.md#伴奏编辑与结构识别)，包括源码版本、访问授权、推理环境及权重校验。
+
 ### 3. 前端构建（Web 工作台必需）
 
 Web 工作台采用 Vue 3 + TypeScript + Vite（位于 `src/song_edit/frontend/`），构建产物 `dist/` 不入库，首次启动或修改前端代码前先编译：
@@ -67,7 +70,7 @@ npm --prefix src/song_edit/frontend run build
 
 ### 4. 权重
 
-权重放在仓库根的 `pretrained/`（约 44G，已被 `.gitignore` 排除）：
+基础模型权重放在仓库根的 `pretrained/`，由以下命令管理。
 
 ```bash
 scripts/models.py status     # 哪些模型就位、多大、软链是否正常
@@ -77,7 +80,7 @@ scripts/models.py link       # 建立上游期望的相对路径软链
 
 ### 5. 上游源码
 
-`libs/` 下是 5 个 git clone，按 commit 钉版本：
+`libs/` 下各库的提交版本记录在 `libs.lock.json`。
 
 ```bash
 scripts/libs.py status       # 各库 commit 是否与锁一致

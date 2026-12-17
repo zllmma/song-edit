@@ -1,7 +1,13 @@
 {
   "$comment": "第三方源码库的版本锁：只记录「从哪来、要哪个 commit」，源码本身不进本仓库（libs/.gitignore 是 *）。和假的路径无关，路径只是约定。",
-  "updated_at": "2026-11-16",
+  "updated_at": "2026-12-17",
   "libs": {
+    "MIDI-SAG": {
+      "url": "https://github.com/fundwotsai2001/MIDI-SAG.git",
+      "commit": "b79839ed0cdd0b5e5f39d4cc4a80fcc90002d32f",
+      "path": "libs/MIDI-SAG",
+      "purpose": "人声转 MIDI、和弦与伴奏生成"
+    },
     "FireRedASR2S": {
       "url": "https://github.com/FireRedTeam/FireRedASR2S.git",
       "commit": "4e7d9aaf4482a47cec1724807026b9b151926eb5",

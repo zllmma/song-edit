@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 import traceback
 import unicodedata
@@ -1607,9 +1608,14 @@ class StudioManager:
         song.pop("sentencesFixed", None)
         song.pop("melFixed", None)
         try:
-            self.get_music_profile(song, rebuild=True)
+            prof = self.get_music_profile(song, rebuild=True)
+            chords_path = work_dir / "chords.json"
+            if not chords_path.is_file():
+                bg_loaded = json.loads(beat_grid_path.read_text(encoding="utf-8")) if beat_grid_path.is_file() else None
+                init_chords = arrange_mod.init_chords_from_profile(prof, bg_loaded, float(song["duration"]))
+                chords_path.write_text(json.dumps(init_chords, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         except Exception as exc:
-            print(f"[studio] music_profile build skipped: {exc}", flush=True)
+            print(f"[studio] music_profile / chords init skipped: {exc}", flush=True)
         self._save_song(song)
 
         job["status"] = "done"
@@ -2133,6 +2139,43 @@ class StudioManager:
 
         if action == "midi":
             self._do_midi_edit(job, song, plan)
+            return
+
+        if action == "arrange_chords":
+            cfg = dict(plan.get("arrange_chords") or {})
+            mode = str(cfg.get("mode") or "harmonize")
+            if mode == "edit":
+                edits = list(cfg.get("segments") or [])
+                saved = self._apply_partial_chord_edits(song_id, edits)
+                job["status"] = "done"
+                job["stage"] = "ready"
+                job["progress"] = 100
+                job["message"] = f"已更新和弦轨（修改 {len(edits)} 段，共 {len(saved.get('segments') or [])} 段）"
+                return
+            job["arrange_cfg"] = {
+                "chord_style": str(cfg.get("chord_style") or "POP_STANDARD"),
+                "chords_per_bar": int(cfg.get("chords_per_bar") or 1),
+                "key": "auto",
+                "mode": "major",
+            }
+            self._do_arrange_harmonize(job)
+            return
+
+        if action == "arrange_generate":
+            cfg = dict(plan.get("arrange_generate") or {})
+            chord_edits = list(cfg.get("chord_edits") or [])
+            if chord_edits:
+                self._apply_partial_chord_edits(song_id, chord_edits)
+            interval = plan.get("interval")
+            job["arrange_cfg"] = {
+                "prompt": str(cfg.get("prompt") or cfg.get("preset") or "pop_ballad"),
+                "start": float(interval[0]) if interval and len(interval) == 2 else None,
+                "end": float(interval[1]) if interval and len(interval) == 2 else None,
+                "use_prefix_context": bool(cfg.get("use_prefix", True)),
+                "snap_to_bars": bool(cfg.get("snap_to_bars", True)),
+                "seed": int(cfg.get("seed") or 42),
+            }
+            self._do_arrange_generate(job)
             return
 
         if action in ("lyric", "melody"):
@@ -2937,11 +2980,359 @@ class StudioManager:
                 return None
         return None
 
+    def _load_or_init_chords(self, song: Dict[str, Any]) -> Dict[str, Any]:
+        work = Path(song.get("work_dir") or (self.data_dir / song["id"]))
+        p = work / "chords.json"
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("segments"), list):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
+        dur = float(song.get("duration") or 0.0)
+        if dur <= 0.0:
+            v = self.active_vocals_path(song)
+            if v.is_file():
+                dur = float(sf.info(str(v)).duration)
+        prof = self.get_music_profile(song)
+        bg = self._load_beat_grid(song)
+        chords = arrange_mod.init_chords_from_profile(prof, bg, max(dur, 1.0))
+        if work.is_dir():
+            tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(chords, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, p)
+        return chords
+
     def get_arrange_state(self, song_id: str) -> Dict[str, Any]:
         song = self.get_song(song_id)
         if song is None:
             raise FileNotFoundError("song not found")
-        return {"beatGrid": self._load_beat_grid(song)}
+        bg = self._load_beat_grid(song)
+        chords = self._load_or_init_chords(song)
+        for seg in chords.get("segments") or []:
+            seg["display"] = arrange_mod.display_chord_label(str(seg.get("chord") or "N"))
+        return {
+            "beatGrid": bg,
+            "chords": chords,
+            "hasAccompaniment": arrange_mod.has_usable_backing(
+                self.accompaniment_path(song), self.active_vocals_path(song)
+            ),
+            "stylePresets": arrange_mod.ARRANGE_STYLE_PRESETS,
+            "chordStylePresets": arrange_mod.CHORD_STYLE_PRESETS,
+        }
+
+    def _apply_partial_chord_edits(
+        self,
+        song_id: str,
+        edits: Sequence[Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        """将局部 [{start, end, chord}] 覆盖合并进现有 chords.json 并落盘。"""
+        song = self.get_song(song_id)
+        if song is None:
+            raise FileNotFoundError("song not found")
+        existing = self._load_or_init_chords(song)
+        base_segs = [dict(s) for s in (existing.get("segments") or [])]
+        if not edits:
+            return existing
+        for ed in edits:
+            es = float(ed.get("start", 0.0))
+            ee = float(ed.get("end", es))
+            if ee <= es + 1e-3:
+                continue
+            btc = arrange_mod.normalize_chord_label(str(ed.get("chord") or "N"))
+            matched = False
+            for seg in base_segs:
+                ss = float(seg.get("start", 0.0))
+                se = float(seg.get("end", ss))
+                ov = min(se, ee) - max(ss, es)
+                dur = max(1e-6, se - ss)
+                if ov >= 0.45 * dur or (es <= (ss + se) * 0.5 <= ee):
+                    seg["chord"] = btc
+                    seg["display"] = arrange_mod.display_chord_label(btc)
+                    matched = True
+            if not matched:
+                base_segs.append({
+                    "bar": len(base_segs) + 1,
+                    "start": round(es, 4),
+                    "end": round(ee, 4),
+                    "chord": btc,
+                    "display": arrange_mod.display_chord_label(btc),
+                })
+        return self.save_arrange_chords(song_id, base_segs)
+
+    def save_arrange_chords(
+        self,
+        song_id: str,
+        segments: Sequence[Mapping[str, Any]],
+        *,
+        key: Optional[str] = None,
+        mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        song = self.get_song(song_id)
+        if song is None:
+            raise FileNotFoundError("song not found")
+        work = Path(song["work_dir"])
+        existing = self._load_or_init_chords(song)
+        cleaned = []
+        for idx, s in enumerate(segments):
+            a = max(0.0, float(s.get("start", 0.0)))
+            b = max(a, float(s.get("end", a)))
+            if b <= a + 1e-3:
+                continue
+            btc = arrange_mod.normalize_chord_label(str(s.get("chord") or "N"))
+            cleaned.append({
+                "bar": int(s.get("bar", idx + 1)),
+                "start": round(a, 4),
+                "end": round(b, 4),
+                "chord": btc,
+                "display": arrange_mod.display_chord_label(btc),
+            })
+        cleaned.sort(key=lambda x: x["start"])
+        payload = {
+            "key": key or existing.get("key") or "C",
+            "mode": mode or existing.get("mode") or "major",
+            "source": "user_edited",
+            "segments": cleaned,
+        }
+        p = work / "chords.json"
+        tmp = p.with_name(f".{p.name}.{uuid.uuid4().hex[:6]}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+        return payload
+
+    def start_arrange_beats(self, song_id: str, *, input_kind: str = "auto") -> str:
+        job = self._new_job("arrange_beats", song_id, stage="analyze")
+        job["arrange_cfg"] = {"input_kind": input_kind}
+        job["_task"] = asyncio.create_task(self._run_locked(job, self._do_arrange_beats))
+        return job["id"]
+
+    def _do_arrange_beats(self, job: Dict[str, Any]) -> None:
+        song = self.get_song(job["song_id"])
+        if song is None:
+            raise RuntimeError("歌曲不存在")
+        work = Path(song["work_dir"])
+        kind = str((job.get("arrange_cfg") or {}).get("input_kind") or "auto")
+        orig_mix = work / "audio.wav"
+        # beat_grid.json 与检测、画布均使用原始时间轴，不能对已伸缩的人声二次映射。
+        vocals = self.orig_vocals_path(song)
+        if kind == "vocals" or not (self.orig_accompaniment_path(song) and orig_mix.is_file()):
+            src, actual_kind = vocals, "vocals"
+        else:
+            src, actual_kind = orig_mix, "mix"
+
+        job["progress"] = 30
+        job["message"] = "运行 Beat This! (DBN) 提取拍点与强拍…"
+        bg_path = work / "beat_grid.json"
+        bg = arrange_mod.detect_beats(src, bg_path, input_kind=actual_kind, gpu=self.default_gpu)
+        if bg.get("bpm") and not song.get("bpm_user_set"):
+            song["bpm"] = float(bg["bpm"])
+        prof = self.get_music_profile(song, rebuild=True)
+
+        # If user hasn't manually edited chords yet, re-align initial chords to new downbeats
+        chords_path = work / "chords.json"
+        existing_src = ""
+        if chords_path.is_file():
+            try:
+                existing_src = str(json.loads(chords_path.read_text(encoding="utf-8")).get("source") or "")
+            except Exception:
+                pass
+        if existing_src != "user_edited":
+            dur = float(song.get("duration") or bg.get("duration_s") or 1.0)
+            init_chords = arrange_mod.init_chords_from_profile(prof, bg, dur)
+            chords_path.write_text(json.dumps(init_chords, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        self._save_song(song)
+        job["status"] = "done"
+        job["stage"] = "ready"
+        job["progress"] = 100
+        job["message"] = f"已识别 {bg.get('bpm')} BPM · {len(bg.get('downbeats') or [])} 个小节强拍"
+
+    def start_arrange_harmonize(
+        self,
+        song_id: str,
+        *,
+        chord_style: str = "POP_STANDARD",
+        key: str = "auto",
+        mode: str = "major",
+        chords_per_bar: int = 1,
+    ) -> str:
+        job = self._new_job("arrange_harmonize", song_id, stage="analyze")
+        job["arrange_cfg"] = {
+            "chord_style": chord_style,
+            "key": key,
+            "mode": mode,
+            "chords_per_bar": int(chords_per_bar),
+        }
+        job["_task"] = asyncio.create_task(self._run_locked(job, self._do_arrange_harmonize))
+        return job["id"]
+
+    def _do_arrange_harmonize(self, job: Dict[str, Any]) -> None:
+        song = self.get_song(job["song_id"])
+        if song is None:
+            raise RuntimeError("歌曲不存在")
+        work = Path(song["work_dir"])
+        cfg = job.get("arrange_cfg") or {}
+        vocals = self.active_vocals_path(song)
+        bg_path = work / "beat_grid.json"
+        if not bg_path.is_file():
+            job["progress"] = 18
+            job["message"] = "先运行 Beat This! 提取拍点…"
+            src = (work / "audio.wav") if (self.orig_accompaniment_path(song) and (work / "audio.wav").is_file()) else self.orig_vocals_path(song)
+            arrange_mod.detect_beats(src, bg_path, input_kind="mix" if src.name == "audio.wav" else "vocals", gpu=self.default_gpu)
+
+        key_val = str(cfg.get("key") or "auto")
+        mode_val = str(cfg.get("mode") or "major")
+        if key_val == "auto":
+            prof = self.get_music_profile(song) or {}
+            k_obj = prof.get("key") or {}
+            if k_obj.get("tonic"):
+                key_val = str(k_obj["tonic"])
+                mode_val = str(k_obj.get("mode") or "major")
+
+        job["progress"] = 45
+        job["message"] = f"运行 GAME + AccoMontage2 生成和弦（{cfg.get('chord_style')}）…"
+        chords_path = work / "chords.json"
+        with tempfile.TemporaryDirectory(dir=work, prefix=".harm_") as td:
+            mapped_grid, _ = _arrange_timeline(song, Path(td), bg_path)
+            result_path = Path(td) / "chords.json"
+            res = arrange_mod.harmonize_chords(
+                vocals,
+                mapped_grid,
+                result_path,
+                key=key_val,
+                mode=mode_val,
+                chord_style=str(cfg.get("chord_style") or "POP_STANDARD"),
+                chords_per_bar=int(cfg.get("chords_per_bar") or 1),
+                gpu=self.default_gpu,
+            )
+            if mapped_grid != bg_path:
+                inverse = _word_time_mapper(song, song["sentencesFixed"], inverse=True)
+                _map_chord_times(res, inverse)
+                result_path.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+            result_path.replace(chords_path)
+        job["status"] = "done"
+        job["stage"] = "ready"
+        job["progress"] = 100
+        job["message"] = f"已生成 {len(res.get('segments') or [])} 段新和弦进行"
+
+    def start_arrange_generate(
+        self,
+        song_id: str,
+        *,
+        prompt: str = "pop_ballad",
+        start: Optional[float] = None,
+        end: Optional[float] = None,
+        use_prefix_context: bool = True,
+        snap_to_bars: bool = True,
+        steps: int = 50,
+        seed: int = 42,
+    ) -> str:
+        job = self._new_job("arrange_generate", song_id, stage="fix")
+        job["arrange_cfg"] = {
+            "prompt": prompt,
+            "start": start,
+            "end": end,
+            "use_prefix_context": bool(use_prefix_context),
+            "snap_to_bars": bool(snap_to_bars),
+            "steps": int(steps),
+            "seed": int(seed),
+        }
+        job["_task"] = asyncio.create_task(self._run_locked(job, self._do_arrange_generate))
+        return job["id"]
+
+    def _generate_backing(
+        self, song: Dict[str, Any], job: Dict[str, Any], cfg: Dict[str, Any],
+        tmp_dir: Path, out_wav: Path,
+    ) -> arrange_mod.ArrangeResult:
+        """只生成临时伴奏，调用方在全部处理完成后发布一个版本。"""
+        work = Path(song["work_dir"])
+        vocals = self.active_vocals_path(song)
+        cur_accomp = self.accompaniment_path(song)
+        bg_path = work / "beat_grid.json"
+        if not bg_path.is_file():
+            job["progress"] = 15
+            job["message"] = "自动提取 Beat This! 拍点网格…"
+            src = (work / "audio.wav") if (self.orig_accompaniment_path(song) and (work / "audio.wav").is_file()) else self.orig_vocals_path(song)
+            arrange_mod.detect_beats(src, bg_path, input_kind="mix" if src.name == "audio.wav" else "vocals", gpu=self.default_gpu)
+
+        self._load_or_init_chords(song)
+        chords_path = work / "chords.json"
+
+        job["progress"] = 32
+        job["message"] = "运行 MIDI-SAG 生成高保真伴奏…"
+        bg_path, chords_path = _arrange_timeline(song, tmp_dir, bg_path, chords_path)
+        return arrange_mod.generate_accompaniment_sag(
+            vocals,
+            bg_path,
+            chords_path,
+            out_wav,
+            prompt=str(cfg.get("prompt") or "pop_ballad"),
+            base_accomp_path=cur_accomp,
+            start_s=cfg.get("start"),
+            end_s=cfg.get("end"),
+            use_prefix_context=bool(cfg.get("use_prefix_context", True)),
+            snap_to_bars=bool(cfg.get("snap_to_bars", True)),
+            steps=int(cfg.get("steps") or 50),
+            seed=int(cfg.get("seed") or 42),
+            gpu=self.default_gpu,
+        )
+
+    def _do_arrange_generate(self, job: Dict[str, Any]) -> None:
+        song = self.get_song(job["song_id"])
+        if song is None:
+            raise RuntimeError("歌曲不存在")
+        work = Path(song["work_dir"])
+        cfg = job.get("arrange_cfg") or {}
+        vocals = self.active_vocals_path(song)
+
+        tmp_dir = work / f".arr_{uuid.uuid4().hex[:8]}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            out_wav = tmp_dir / "accompaniment_fixed.wav"
+            res = self._generate_backing(song, job, cfg, tmp_dir, out_wav)
+
+            preset_label = next(
+                (p["label"] for p in arrange_mod.ARRANGE_STYLE_PRESETS if p["id"] == cfg.get("prompt")),
+                str(cfg.get("prompt") or "")[:24],
+            )
+            is_region = cfg.get("start") is not None and cfg.get("end") is not None
+            span_tag = f"{res.start_s:.1f}–{res.end_s:.1f}s" if is_region else "整曲"
+            summary = f"智能重编（MIDI-SAG）：{preset_label}（{span_tag}）"
+
+            f0_cand = work / "f0_fixed.npy"
+            if not f0_cand.is_file():
+                f0_cand = work / "f0_orig.npy"
+
+            job["progress"] = 86
+            job["message"] = "保存伴奏版本快照…"
+            self._finalize_version(
+                song,
+                job,
+                operation="arrange",
+                summary=summary,
+                edited_vocals=vocals,
+                accompaniment_wav=res.output_wav,
+                f0_fixed_path=f0_cand if f0_cand.is_file() else None,
+                sentences_fixed=song.get("sentencesFixed"),
+                regions=[[res.start_s, res.end_s]] if is_region else (),
+                type_counts={"智能重编": 1},
+                extra_meta={
+                    "engine": res.engine,
+                    "prompt": cfg.get("prompt"),
+                    "interval": [res.start_s, res.end_s],
+                    "elapsed_s": res.elapsed_s,
+                    "seed": cfg.get("seed"),
+                    "use_prefix_context": cfg.get("use_prefix_context"),
+                    "windows": res.receipt.get("windows", []),
+                },
+            )
+            job["status"] = "done"
+            job["stage"] = "ready"
+            job["progress"] = 100
+            job["message"] = summary
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def activate_version(self, song_id: str, run_id: str) -> Dict[str, Any]:
         song = self.get_song(song_id)

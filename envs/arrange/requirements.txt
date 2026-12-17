@@ -1,0 +1,30 @@
+torch==2.6.0
+torchaudio==2.6.0
+numpy==1.26.4
+scipy==1.15.3
+soundfile==0.14.0
+librosa==0.11.0
+# MuseControlLite uses the MIDI-SAG fork of diffusers.
+diffusers @ https://github.com/fundwotsai2001/diffusers/archive/005980c6ef4830b746caf1b4a42bf9facb3cf092.tar.gz#sha256=867e216e7e7a666fb4dd9dd685af7132858f067ce129a12cdd0c4d0387d13dc5
+transformers==4.47.1
+huggingface-hub==0.36.2
+accelerate==1.15.0
+sentencepiece==0.2.3
+matplotlib==3.10.9
+torchsde==0.2.6
+einops==0.8.2
+# Vocal MIDI transcription and chord inference
+click==8.5.1
+colorednoise==2.2.0
+h5py==3.16.0
+loguru==0.8.0
+lightning==2.6.6
+pydantic==2.14.4
+mido==1.3.3
+pretty-midi==0.2.11.post0
+pandas==2.3.3
+chorder==0.1.4
+miditok==3.1.1
+setuptools==80.10.2
+omegaconf==2.4.0
+tensorboard==2.22.0

@@ -144,3 +144,13 @@ bash envs/install.sh beat
 python3 scripts/arrange_models.py download beat
 bash envs/verify.sh beat
 ```
+
+智能重编还需安装伴奏生成环境，并使用已获得权重访问权限的账号登录。
+
+```bash
+hf auth login
+python3 scripts/libs.py sync MIDI-SAG --write
+bash envs/install.sh arrange
+python3 scripts/arrange_models.py download arrange
+bash envs/verify.sh arrange
+```

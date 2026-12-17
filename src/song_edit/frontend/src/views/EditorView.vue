@@ -8,8 +8,9 @@ import OverviewMinimap from '@/components/editor/OverviewMinimap.vue'
 import SentenceSidebar from '@/components/editor/SentenceSidebar.vue'
 import TrackCanvas from '@/components/editor/TrackCanvas.vue'
 import TechniqueBar, { type SelectionWord } from '@/components/editor/TechniqueBar.vue'
-import MidiToolbar from '@/components/editor/MidiToolbar.vue'
+import ArrangePanel from '@/components/editor/ArrangePanel.vue'
 import type { AudioStem, MidiNote } from '@/api/types'
+import { makeTimeMapper } from '@/utils/timeMap'
 import { playMidiSequence, stopMidiPreview } from '@/utils/midiAudioPreview'
 import {
   activateRepairRun,
@@ -22,16 +23,23 @@ import {
   pollJob,
   renderMidiAccompaniment,
   resetToOriginal,
+  saveArrangeChords,
   saveMixParams,
   saveStemMidi,
   sendChatStream,
+  startAnalyze,
+  startArrangeBeats,
+  startArrangeGenerate,
+  startArrangeHarmonize,
   startMelody,
   startStretch,
   startTechnique,
   toAppError,
+  type ArrangeGenerateRequest,
   type ArrangeState,
   type BeatGridInfo,
   type ChatStreamEvent,
+  type ChordSegment,
   type MelodyRequest,
   type MidiInstrument,
   type RenderMidiRequest,
@@ -125,6 +133,7 @@ const conversation = ref<ChatEntry[]>([])
 const conversationBox = ref<HTMLDivElement | null>(null)
 const restoring = ref(false)
 const showTechniqueBar = ref(false)
+const showArrangePanel = ref(false)
 const showBeatGrid = ref(true)
 const arrangeState = ref<ArrangeState | null>(null)
 const arrangeLoading = ref(false)
@@ -630,6 +639,217 @@ async function loadArrangeState(id: string, opts: { detectBeatChange?: boolean }
   }
 }
 
+function toggleArrangePanel() {
+  showArrangePanel.value = !showArrangePanel.value
+  if (showArrangePanel.value) {
+    showTechniqueBar.value = false
+    if (song.songId && !arrangeState.value && !arrangeLoading.value) {
+      void loadArrangeState(song.songId)
+    }
+  }
+}
+
+function toggleTechniqueBar() {
+  showTechniqueBar.value = !showTechniqueBar.value
+  if (showTechniqueBar.value) {
+    showArrangePanel.value = false
+  }
+}
+
+async function handleArrangeSaveChords(segments: ChordSegment[]) {
+  const id = song.songId
+  if (!id || !song.usingBackend || restoring.value || running.value) return
+  try {
+    const saved = await saveArrangeChords(id, segments)
+    if (!editorActive || song.songId !== id) return
+    if (arrangeState.value) {
+      arrangeState.value = { ...arrangeState.value, chords: saved }
+    } else {
+      void loadArrangeState(id)
+    }
+    reply('assistant', `已保存和弦轨（共 ${saved.segments.length} 个小节段），可直接点击「生成伴奏」按新和弦重编。`)
+  } catch (e) {
+    reply('assistant', `保存和弦失败：${toAppError(e).message}`)
+  }
+}
+
+async function runArrangeJob(
+  label: string,
+  submitFn: (id: string, signal: AbortSignal) => Promise<string>,
+  opts: { refreshAudio?: boolean } = {},
+): Promise<boolean> {
+  const id = song.songId
+  if (!id || !song.usingBackend || restoring.value || running.value) return false
+  restoring.value = true
+  const controller = new AbortController()
+  activeAbort = controller
+  activeChatJobId.value = null
+  const position = player.currentTime
+  const layer = player.viewLayer
+  try {
+    song.stage = 'fix'
+    song.progress = 10
+    song.message = `正在${label}…`
+    const jobId = await submitFn(id, controller.signal)
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return false
+    activeChatJobId.value = jobId
+    const completed = await pollJob(
+      jobId,
+      (job) => {
+        if (controller.signal.aborted || !editorActive || song.songId !== id) return
+        song.stage = (job.stage === 'ready' ? 'ready' : job.stage) as typeof song.stage
+        song.progress = job.progress
+        song.message = job.message
+        song.waitingGpu = Boolean(job.waiting)
+      },
+      400,
+      15 * 60 * 1000,
+      controller.signal,
+    )
+    activeChatJobId.value = null
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return false
+    if (completed.status === 'cancelled') {
+      song.stage = 'ready'
+      song.waitingGpu = false
+      return false
+    }
+    await song.openExisting(id)
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return false
+    await loadArrangeState(id)
+    if (opts.refreshAudio) {
+      await refreshVersions(id)
+      player.bindAudio(
+        song.audioOrigUrl,
+        hasFixedAudio.value ? song.audioFixedUrl : null,
+        hasFixedAudio.value ? song.audioFixedAccompUrl : null,
+      )
+      player.viewLayer = layer
+      if (completed.repair_run_id && hasFixedAudio.value) {
+        player.selectMix('fixed')
+      }
+      await nextTick()
+      player.seek(Math.min(position, song.song?.duration ?? position))
+      const msg = `已完成：${completed.message || label}（已记录到右侧操作历史）。`
+      reply('assistant', msg)
+    } else {
+      song.stage = 'ready'
+      song.waitingGpu = false
+      const msg = `已完成：${completed.message || label}。`
+      reply('assistant', msg)
+    }
+    return true
+  } catch (e) {
+    if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return false
+    song.stage = 'ready'
+    song.waitingGpu = false
+    reply('assistant', `${label}失败：${toAppError(e).message}`)
+    return false
+  } finally {
+    if (activeAbort === controller) activeAbort = null
+    activeChatJobId.value = null
+    restoring.value = false
+  }
+}
+
+async function handleArrangeDetectBeats() {
+  await runArrangeJob('检测拍点', (id, signal) => startArrangeBeats(id, 'auto', signal))
+}
+
+async function handleReanalyzeIssues() {
+  const id = song.songId
+  if (!id || !song.usingBackend || restoring.value || running.value) return
+  restoring.value = true
+  const controller = new AbortController()
+  activeAbort = controller
+  activeChatJobId.value = null
+  const position = player.currentTime
+  const layer = player.viewLayer
+  const prevVariant = player.variant
+  try {
+    song.stage = 'analyze'
+    song.progress = 15
+    song.waitingGpu = false
+    song.message = '按当前拍点重新检测音高与节奏…'
+    const jobId = await startAnalyze(id, player.detectMode)
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return
+    activeChatJobId.value = jobId
+    const completed = await pollJob(
+      jobId,
+      (job) => {
+        if (controller.signal.aborted || !editorActive || song.songId !== id) return
+        song.stage = (job.stage === 'ready' ? 'ready' : job.stage) as typeof song.stage
+        song.progress = job.progress
+        song.message = job.message
+        song.waitingGpu = Boolean(job.waiting)
+      },
+      400,
+      10 * 60 * 1000,
+      controller.signal,
+    )
+    activeChatJobId.value = null
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return
+    if (completed.status === 'cancelled') {
+      song.stage = 'ready'
+      song.waitingGpu = false
+      return
+    }
+    song.clearBeatsRecomputed()
+    staleBannerDismissed.value = false
+    await song.openExisting(id)
+    if (controller.signal.aborted || !editorActive || song.songId !== id) return
+    if (player.selectedIssueId && !song.issues.some((i) => i.id === player.selectedIssueId)) {
+      player.selectedIssueId = null
+    }
+    await loadArrangeState(id)
+    await refreshVersions(id)
+    player.bindAudio(
+      song.audioOrigUrl,
+      hasFixedAudio.value ? song.audioFixedUrl : null,
+      hasFixedAudio.value ? song.audioFixedAccompUrl : null,
+    )
+    player.viewLayer = layer
+    if (prevVariant === 'fixed' && hasFixedAudio.value) {
+      player.selectMix('fixed')
+    }
+    await nextTick()
+    player.seek(Math.min(position, song.song?.duration ?? position))
+    reply('assistant', `已完成重新检测：共 ${song.issues.length} 处标注。`)
+  } catch (e) {
+    if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+    song.stage = 'ready'
+    song.waitingGpu = false
+    reply('assistant', `重新检测失败：${toAppError(e).message}`)
+  } finally {
+    if (activeAbort === controller) activeAbort = null
+    activeChatJobId.value = null
+    restoring.value = false
+  }
+}
+
+async function handleArrangeHarmonize(payload: { chord_style: string; chords_per_bar: number }) {
+  await runArrangeJob('自动配和弦', (id, signal) => startArrangeHarmonize(id, payload, signal))
+}
+
+// Both generation workers operate on the active (possibly time-stretched) audio.
+function activeRange<T extends ArrangeGenerateRequest>(payload: T): T {
+  const data = song.song
+  if (player.variant === 'fixed' || !data?.sentencesFixed?.length || payload.start == null || payload.end == null) return payload
+  const map = makeTimeMapper(data.sentences, data.sentencesFixed)
+  return { ...payload, start: Math.max(0, map(payload.start)), end: map(payload.end) }
+}
+
+async function handleArrangeGenerate(payload: ArrangeGenerateRequest) {
+  await runArrangeJob(
+    '生成伴奏',
+    (id, signal) => startArrangeGenerate(id, activeRange(payload), signal),
+    { refreshAudio: true },
+  )
+}
+
+function handleArrangeSeek(time: number) {
+  player.seek(Math.max(0, Math.min(time, song.song?.duration ?? time)))
+}
+
 function stopRequest() {
   const jid = activeChatJobId.value
   activeChatJobId.value = null
@@ -1067,9 +1287,8 @@ const assistantQuickPrompts: ReadonlyArray<{ label: string; prompt: string }> = 
   { label: '抒情柔化', prompt: '把这段唱得更抒情柔和一些' },
   { label: '干声净化', prompt: '把这段呼吸声和齿音清理干净' },
   { label: '副歌提气', prompt: '把这段唱得更有爆发力' },
-  { label: '加弦乐铺底', prompt: '给这段叠加一层温暖的弦乐长音铺底' },
-  { label: '清音电吉他', prompt: '给这段加一轨清音电吉他分解' },
-  { label: '失真电吉他', prompt: '给这段加一轨失真电吉他强力和弦' },
+  { label: '流行钢琴伴奏', prompt: '用流行抒情钢琴弦乐风格重新编配这段伴奏' },
+  { label: '摇滚重编', prompt: '把这段伴奏重编成更有张力的摇滚乐队风格' },
 ]
 
 async function useQuickPrompt(text: string) {
@@ -1204,6 +1423,14 @@ onUnmounted(() => {
               <h2>谱面分析</h2>
               <button
                 type="button"
+                class="arrange-trigger"
+                :class="{ active: showArrangePanel }"
+                :disabled="!song.usingBackend"
+                title="编辑拍点和和弦，生成伴奏"
+                @click="toggleArrangePanel"
+              >♫ 伴奏编辑</button>
+              <button
+                type="button"
                 class="grid-trigger"
                 :class="{ active: showBeatGrid }"
                 :title="arrangeState?.beatGrid ? `显示/隐藏节拍网格（${arrangeState.beatGrid.bpm.toFixed(1)} BPM · ${arrangeState.beatGrid.downbeats?.length ?? 0} 小节强拍）` : '显示/隐藏节拍与小节强拍网格'"
@@ -1218,7 +1445,7 @@ onUnmounted(() => {
                   :class="{ active: showTechniqueBar }"
                   :disabled="!song.usingBackend || onNonVocalStem"
                   :title="onNonVocalStem ? '请切换回人声或原曲轨进行选区处理' : '对当前选区施加歌唱技巧、节拍伸缩或快速改旋律'"
-                  @click="showTechniqueBar = !showTechniqueBar"
+                  @click="toggleTechniqueBar"
                 >✦ 选区处理</button>
                 <button type="button" aria-label="试听选区" title="试听选区" @click="player.playTimeRange()">▶</button>
                 <button type="button" aria-label="清除选区" title="清除选区" @click="player.clearTimeRange()">×</button>
@@ -1235,8 +1462,49 @@ onUnmounted(() => {
               <span v-if="showBeatGrid"><i class="legend-beat"></i>小节/拍点</span>
             </div>
           </header>
+          <ArrangePanel
+            v-show="showArrangePanel"
+            :key="song.songId ?? undefined"
+            :state="arrangeState"
+            :loading="arrangeLoading"
+            :busy="restoring"
+            :disabled="!song.usingBackend || running"
+            :selection="player.timelineSelection"
+            :duration="song.song?.duration || 0"
+            :rhythm-stale="Boolean(song.rhythmStaleReason)"
+            :rhythm-stale-message="song.rhythmStaleMessage"
+            @detect-beats="handleArrangeDetectBeats"
+            @reanalyze-issues="handleReanalyzeIssues"
+            @harmonize="handleArrangeHarmonize"
+            @save-chords="handleArrangeSaveChords"
+            @generate="handleArrangeGenerate"
+            @seek="handleArrangeSeek"
+            @stop="stopRequest"
+            @close="showArrangePanel = false"
+          />
+          <div
+            v-if="!showArrangePanel && song.rhythmStaleReason && !staleBannerDismissed"
+            class="rhythm-stale-banner"
+            role="status"
+          >
+            <span>⚠ {{ song.rhythmStaleMessage }}</span>
+            <div class="rhythm-stale-actions">
+              <button
+                type="button"
+                class="rhythm-stale-btn"
+                :disabled="!song.usingBackend || running || restoring"
+                @click="handleReanalyzeIssues"
+              >↻ 重新检测</button>
+              <button
+                type="button"
+                class="rhythm-stale-close"
+                title="暂时收起提示"
+                @click="staleBannerDismissed = true"
+              >×</button>
+            </div>
+          </div>
           <TechniqueBar
-            v-if="showTechniqueBar && player.timelineSelection && !onNonVocalStem"
+            v-else-if="showTechniqueBar && player.timelineSelection && !onNonVocalStem"
             :start="player.timelineSelection.start"
             :end="player.timelineSelection.end"
             :words="selectionWords"
@@ -1250,31 +1518,8 @@ onUnmounted(() => {
             @stop="stopRequest"
             @close="showTechniqueBar = false"
           />
-          <MidiToolbar
-            v-else-if="onNonVocalStem && activeStemObj"
-            v-model:edit-mode="midiEditMode"
-            :stem-id="activeStemObj.id"
-            :stem-label="stemLabel(activeStemObj)"
-            :stem-kind="activeStemObj.kind"
-            :note-count="activeStemMidiNotes.length"
-            :dirty="activeMidiDirty"
-            :can-undo="activeMidiCanUndo"
-            :preview-playing="midiPreviewPlaying"
-            :preview-loading="midiPreviewLoading"
-            :busy="restoring"
-            :disabled="!song.usingBackend || running"
-            :selection="player.timelineSelection"
-            @update:instrument="midiInstrument = $event"
-            @undo="undoMidiNotes"
-            @reset="resetMidiNotes"
-            @preview="previewMidiNotes"
-            @stop-preview="stopMidiPreviewPlay"
-            @render="applyMidiRender"
-            @generate-pattern="applyMidiRender"
-            @stop="stopRequest"
-          />
           <TrackCanvas
-            :midi-edit-mode="midiEditMode && onNonVocalStem"
+            :midi-edit-mode="false"
             :midi-instrument="midiInstrument"
             :beat-grid="arrangeState?.beatGrid ?? null"
             :show-beat-grid="showBeatGrid"
@@ -1287,7 +1532,7 @@ onUnmounted(() => {
             <div class="assistant-title-wrap">
               <span class="assistant-icon" aria-hidden="true">✦</span>
               <h2>编辑助手</h2>
-              <span class="assistant-sub">改词 · 改旋律 · 修音 · 伴奏加轨 · 混音</span>
+              <span class="assistant-sub">改词 · 改旋律 · 修音 · 伴奏重编 · 混音</span>
             </div>
             <span class="assistant-scope">
               {{
@@ -1479,9 +1724,20 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .active-dot { flex: none; width: 6px; height: 6px; background: var(--accent); border-radius: 50%; margin-left: auto; }
 .lyrics, .analysis { display: flex; flex-direction: column; }
 .analysis-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 11px; min-width: 0; }
+.arrange-trigger { padding: 2px 9px; min-height: 24px; border-radius: 6px; border: 1px solid #c9bdf4; background: #f4f0ff; color: #4a3bb8; font-size: 11px; font-weight: 660; white-space: nowrap; }
+.arrange-trigger:hover:not(:disabled) { background: #e8e0ff; border-color: #9e8ef0; color: #362598; }
+.arrange-trigger.active { background: #5144cc; border-color: #5144cc; color: #fff; }
+.arrange-trigger:disabled { opacity: 0.45; cursor: not-allowed; }
 .grid-trigger { padding: 2px 8px; min-height: 24px; border-radius: 6px; border: 1px solid #d5ccf5; background: #fff; color: #5b5290; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .grid-trigger:hover { background: #f2eeff; border-color: #b4a6f0; color: #3d2ea3; }
 .grid-trigger.active { background: #ebe5ff; border-color: #9e8ef0; color: #4332a8; }
+.rhythm-stale-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 12px; border-bottom: 1px dashed #e2b857; background: #fffbeb; color: #8a4b08; font-size: 11px; line-height: 1.4; }
+.rhythm-stale-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.rhythm-stale-btn { padding: 2px 8px; min-height: 22px; border-radius: 5px; border: 1px solid #d99b26; background: #fff; color: #92400e; font-size: 11px; font-weight: 650; cursor: pointer; white-space: nowrap; }
+.rhythm-stale-btn:hover:not(:disabled) { background: #b45309; border-color: #b45309; color: #fff; }
+.rhythm-stale-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.rhythm-stale-close { border: 0; background: transparent; color: #a16207; font-size: 15px; line-height: 1; padding: 0 3px; cursor: pointer; }
+.rhythm-stale-close:hover { color: #713f12; }
 .gesture-hint { color: var(--text-dim); font-size: 11px; }
 .selection-readout { display: inline-flex; align-items: center; gap: 5px; padding-left: 7px; border: 1px solid #c1b3f1; border-radius: 5px; color: #433090; background: #eee9fd; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .selection-readout button { color: inherit; background: transparent; border: 0; border-radius: 0; padding: 0 6px; font-size: 15px; line-height: 20px; }

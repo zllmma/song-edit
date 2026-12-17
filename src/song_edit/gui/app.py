@@ -135,6 +135,42 @@ class PreviewMidiBody(BaseModel):
     reverb: float = Field(default=0.2, ge=0.0, le=1.0)
 
 
+class ChordSegmentItem(BaseModel):
+    bar: int = 1
+    start: float = Field(ge=0.0)
+    end: float
+    chord: str = "N"
+
+
+class SaveArrangeChordsBody(BaseModel):
+    segments: List[ChordSegmentItem] = Field(default_factory=list)
+    key: Optional[str] = None
+    mode: Optional[str] = None
+
+
+class ArrangeBeatsBody(BaseModel):
+    input_kind: str = "auto"
+
+
+class ArrangeHarmonizeBody(BaseModel):
+    chord_style: str = "POP_STANDARD"
+    key: str = "auto"
+    mode: str = "major"
+    chords_per_bar: int = Field(default=1, ge=1, le=2)
+
+
+class ArrangeGenerateBody(BaseModel):
+    prompt: str = "pop_ballad"
+    start: Optional[float] = Field(default=None, ge=0.0)
+    end: Optional[float] = None
+    use_prefix_context: bool = True
+    snap_to_bars: bool = True
+    steps: int = Field(default=50, ge=10, le=100)
+    seed: int = 42
+
+
+
+
 class ChatBody(BaseModel):
     message: str
     history: List[Dict[str, Any]] = Field(default_factory=list)
@@ -748,6 +784,52 @@ def create_app(
         _song_or_404(song_id)
         return await asyncio.to_thread(studio.get_arrange_state, song_id)
 
+    @app.put("/api/songs/{song_id}/arrange/chords")
+    async def save_arrange_chords_endpoint(song_id: str, body: SaveArrangeChordsBody) -> Dict[str, Any]:
+        _song_or_404(song_id)
+        segs = [s.model_dump() for s in body.segments]
+        return await asyncio.to_thread(
+            studio.save_arrange_chords, song_id, segs, key=body.key, mode=body.mode
+        )
+
+    @app.post("/api/songs/{song_id}/arrange/beats")
+    async def arrange_beats_endpoint(song_id: str, body: Optional[ArrangeBeatsBody] = None) -> Dict[str, str]:
+        _song_or_404(song_id)
+        kind = body.input_kind if body else "auto"
+        job_id = studio.start_arrange_beats(song_id, input_kind=kind)
+        return {"job_id": job_id}
+
+    @app.post("/api/songs/{song_id}/arrange/harmonize")
+    async def arrange_harmonize_endpoint(song_id: str, body: Optional[ArrangeHarmonizeBody] = None) -> Dict[str, str]:
+        _song_or_404(song_id)
+        b = body or ArrangeHarmonizeBody()
+        job_id = studio.start_arrange_harmonize(
+            song_id,
+            chord_style=b.chord_style,
+            key=b.key,
+            mode=b.mode,
+            chords_per_bar=b.chords_per_bar,
+        )
+        return {"job_id": job_id}
+
+    @app.post("/api/songs/{song_id}/arrange/generate")
+    async def arrange_generate_endpoint(song_id: str, body: ArrangeGenerateBody) -> Dict[str, str]:
+        _song_or_404(song_id)
+        if body.start is not None and body.end is not None and body.end <= body.start + 0.5:
+            raise HTTPException(400, "选区长度过短，请至少选择 0.5 秒以上")
+        job_id = studio.start_arrange_generate(
+            song_id,
+            prompt=body.prompt,
+            start=body.start,
+            end=body.end,
+            use_prefix_context=body.use_prefix_context,
+            snap_to_bars=body.snap_to_bars,
+            steps=body.steps,
+            seed=body.seed,
+        )
+        return {"job_id": job_id}
+
+    # ------------------------------------------------------------------
     # 版本历史（repair-runs）
     # ------------------------------------------------------------------
     @app.get("/api/songs/{song_id}/repair-runs")
@@ -853,6 +935,23 @@ def create_app(
         sents = song.get("sentencesFixed") or song.get("sentencesOrig") or song.get("sentences") or []
         timeline = sentences_to_timeline(sents, duration_s)
         music_profile = studio.get_music_profile(song)
+        try:
+            arr_state = studio.get_arrange_state(song_id)
+            arr_chords = (arr_state.get("chords") or {}).get("segments")
+            if isinstance(music_profile, dict) and arr_chords:
+                music_profile = dict(music_profile)
+                music_profile["chords"] = [
+                    {
+                        "start": float(c["start"]),
+                        "end": float(c["end"]),
+                        "chord": str(c.get("display") or c.get("chord") or "N"),
+                    }
+                    for c in arr_chords
+                ]
+                if arr_state.get("beatGrid") and arr_state["beatGrid"].get("bpm"):
+                    music_profile["bpm"] = float(arr_state["beatGrid"]["bpm"])
+        except Exception:
+            pass
 
         req_payload: Dict[str, Any] = {
             "song_id": song_id,
@@ -901,7 +1000,11 @@ def create_app(
                 except Exception as exc:
                     raise HTTPException(400, f"去首尾静音失败：{exc}") from exc
         elif (
-            action in ("lyric", "melody", "beautify", "technique", "stretch", "midi", "recipe", "multi", "separate", "mix")
+            action in (
+                "lyric", "melody", "beautify", "technique", "stretch", "midi",
+                "arrange_generate", "arrange_chords",
+                "recipe", "multi", "separate", "mix",
+            )
             and plan.get("execute", True)
         ):
             job_id = studio.start_agent_action(song_id, plan)

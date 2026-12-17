@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .. import arrange as arrange_mod
 from .. import midi_synth
 from .plan import STEP_ACTIONS
 from . import profile as profile_mod
@@ -104,12 +105,23 @@ SYSTEM_TEMPLATE = """\
 **12. 复合多步编辑** `action=multi`
 传入 `steps: [...]`（1–6 步），原子完成一串编辑并记为一条操作历史。
 
-**13. 伴奏 MIDI 编配 / 加轨 / 局部换音** `action=midi`（需已有伴奏分轨，即混音条件可用）
-按当前歌曲的调性/和弦或指定音符渲染真实乐器（CPU 秒级完成，支持放进 `multi`）：
-- `midi.pattern`（推荐按和弦自动编配）：`piano_chords`（钢琴柱式）、`piano_arp`（钢琴琶音）、`strings_pad`（弦乐铺底）、`bass_root`（贝斯根音）、`guitar_strum`（木吉他扫弦）、`eguitar_arp`（清音电吉他分解）、`eguitar_power`（失真电吉他强力和弦）、`drums_pop`（流行鼓组）。
-- `midi.instrument`：`"piano"` / `"epiano"` / `"strings"` / `"bass"` / `"guitar"` / `"eguitar_clean"` / `"eguitar_dist"` / `"drums"`（给 `pattern` 时可省略自动推断）。
-- `midi.notes`：可选自定义音符数组 `[{{start, end, midi, velocity?}}, ...]`。
-- `midi.blend_mode`：`"layer"`（叠加新轨，默认）/ `"replace_region"`（局部替换）/ `"replace_stem"`（整轨替换）；可选 `gain_db`（-24..12，默认 -3）、`reverb`（0..1，默认 0.2）、`stem_id`（**仅**在替换某条特定原分轨并保留其他伴奏时填写被替换的原分轨名如 `"piano"`；若是「把这段伴奏换成木吉他」这种替换整段伴奏的需求，**不要填 `stem_id`**，系统会自动把选区原伴奏淡出并完全替换为新乐器）。
+**13. 端到端伴奏生成 / 局部重编（MIDI-SAG，主力推荐）** `action=arrange_generate`（支持选区局部重编或全曲生成，>47s 自动分段续写）
+当用户想**重新编配伴奏、给纯人声/清唱配伴奏、按修改后的和弦重新生成伴奏、或做大幅风格改写**（如「用流行抒情钢琴弦乐重编这段伴奏」「把副歌改成摇滚乐队风」「把这几小节和弦改成暗黑小调并重新编曲」）时，**优先使用此操作**：
+- `arrange_generate.preset`：可选风格预设 `pop_ballad`（流行抒情）/ `jazz_lounge`（爵士抒情）/ `pop_rock`（流行摇滚）/ `cinematic_strings`（电影管弦）/ `acoustic_folk`（清新民谣）/ `synth_pop`（梦幻电子）。
+- `arrange_generate.prompt`：英文编曲风格与乐器描述（结尾带 `instrumental only, no vocals`）；留空时自动用 `preset` 对应描述。
+- `arrange_generate.use_prefix`：局部重编时是否参考选区前段伴奏保证音色连贯（默认 `true`）。
+- `arrange_generate.snap_to_bars`：是否自动对齐到 Beat This! 强拍小节边界（默认 `true`）。
+- `arrange_generate.chord_edits`：可选，同步修改局部和弦再生成，数组项 `{{start, end, chord}}`（如 `"C#m"`, `"A#m7"`, `"G#7"`）。
+
+**15. 编辑和弦轨 / 自动配和弦（AccoMontage2）** `action=arrange_chords`
+当用户只想**修改和弦走向或按人声自动重新配一套和弦**（暂不立刻合成音频）时使用：
+- `arrange_chords.mode`：`"harmonize"`（按人声自动重配全曲和弦）或 `"edit"`（按 `segments: [{{start, end, chord}}]` 修改指定时间段的和弦）。
+- `arrange_chords.chord_style`：`POP_STANDARD` / `POP_COMPLEX` / `DARK` / `RANDB`（`harmonize` 时使用）。
+- `arrange_chords.chords_per_bar`：`1` 或 `2`（每小节和弦数，默认 `1`）。
+（提示：若用户要求「改和弦并且重编伴奏」，直接用 `action=arrange_generate` 并传入 `chord_edits` 一步完成。）
+
+**16. 传统符号加轨（仅兜底，不优先）** `action=midi`
+仅当用户明确要求「写自定义 MIDI 音符数组」时才使用；日常伴奏重编、换乐器、换风格一律优先用 `arrange_generate`。
 
 ## 规则
 - 移调或逐音改旋律时注意参考上面的调性与和弦，尽量贴合调内音或告知可能离调。
@@ -264,6 +276,7 @@ TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "enum": [
                             "lyric", "melody", "beautify", "technique", "stretch",
+                            "arrange_generate", "arrange_chords",
                             "midi", "recipe", "multi", "select", "trim", "separate", "mix", "none",
                         ],
                         "description": "要执行的操作；none = 不操作，只在 say 里回答/反问",
@@ -433,6 +446,80 @@ TOOLS: list[dict[str, Any]] = [
                             },
                         },
                     },
+                    "arrange_generate": {
+                        "type": "object",
+                        "description": "action=arrange_generate 时必填：MIDI-SAG 端到端伴奏生成/局部重编（人声+和弦+拍点驱动，支持全曲与局部）",
+                        "properties": {
+                            "preset": {
+                                "type": "string",
+                                "enum": [p["id"] for p in arrange_mod.ARRANGE_STYLE_PRESETS],
+                                "description": "预设编曲风格 ID",
+                            },
+                            "prompt": {
+                                "type": "string",
+                                "description": "自定义英文编曲描述（建议以 instrumental only, no vocals 结尾）",
+                            },
+                            "use_prefix": {
+                                "type": "boolean",
+                                "description": "局部重编时是否参考左侧前段伴奏保持音色连贯，默认 true",
+                            },
+                            "snap_to_bars": {
+                                "type": "boolean",
+                                "description": "是否自动对齐强拍小节边界，默认 true",
+                            },
+                            "seed": {
+                                "type": "integer",
+                                "description": "随机种子，默认 42",
+                            },
+                            "chord_edits": {
+                                "type": "array",
+                                "description": "可选：生成前先修改指定时间段的和弦 [{start, end, chord}]",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "start": {"type": "number"},
+                                        "end": {"type": "number"},
+                                        "chord": {"type": "string"},
+                                    },
+                                    "required": ["start", "end", "chord"],
+                                },
+                            },
+                        },
+                    },
+                    "arrange_chords": {
+                        "type": "object",
+                        "description": "action=arrange_chords 时必填：编辑和弦轨或按人声自动配和弦",
+                        "properties": {
+                            "mode": {
+                                "type": "string",
+                                "enum": ["harmonize", "edit"],
+                                "description": "harmonize=按人声自动配和弦，edit=修改指定区间和弦",
+                            },
+                            "chord_style": {
+                                "type": "string",
+                                "enum": [p["id"] for p in arrange_mod.CHORD_STYLE_PRESETS],
+                                "description": "自动配和弦风格（harmonize 时使用）",
+                            },
+                            "chords_per_bar": {
+                                "type": "integer",
+                                "enum": [1, 2],
+                                "description": "每小节和弦数，1 或 2",
+                            },
+                            "segments": {
+                                "type": "array",
+                                "description": "mode=edit 时必填：[{start, end, chord}]",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "start": {"type": "number"},
+                                        "end": {"type": "number"},
+                                        "chord": {"type": "string"},
+                                    },
+                                    "required": ["start", "end", "chord"],
+                                },
+                            },
+                        },
+                    },
                     "midi": {
                         "type": "object",
                         "description": "action=midi 时必填：符号级伴奏 MIDI 编配与渲染融合",
@@ -509,7 +596,81 @@ TOOLS: list[dict[str, Any]] = [
                                 "melody": {"type": "object"},
                                 "technique": {"type": "object"},
                                 "stretch": {"type": "object"},
-                                "midi": {"type": "object"},
+                                "arrange_generate": {
+                        "type": "object",
+                        "description": "action=arrange_generate 时必填：MIDI-SAG 端到端伴奏生成/局部重编（人声+和弦+拍点驱动，支持全曲与局部）",
+                        "properties": {
+                            "preset": {
+                                "type": "string",
+                                "enum": [p["id"] for p in arrange_mod.ARRANGE_STYLE_PRESETS],
+                                "description": "预设编曲风格 ID",
+                            },
+                            "prompt": {
+                                "type": "string",
+                                "description": "自定义英文编曲描述（建议以 instrumental only, no vocals 结尾）",
+                            },
+                            "use_prefix": {
+                                "type": "boolean",
+                                "description": "局部重编时是否参考左侧前段伴奏保持音色连贯，默认 true",
+                            },
+                            "snap_to_bars": {
+                                "type": "boolean",
+                                "description": "是否自动对齐强拍小节边界，默认 true",
+                            },
+                            "seed": {
+                                "type": "integer",
+                                "description": "随机种子，默认 42",
+                            },
+                            "chord_edits": {
+                                "type": "array",
+                                "description": "可选：生成前先修改指定时间段的和弦 [{start, end, chord}]",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "start": {"type": "number"},
+                                        "end": {"type": "number"},
+                                        "chord": {"type": "string"},
+                                    },
+                                    "required": ["start", "end", "chord"],
+                                },
+                            },
+                        },
+                    },
+                    "arrange_chords": {
+                        "type": "object",
+                        "description": "action=arrange_chords 时必填：编辑和弦轨或按人声自动配和弦",
+                        "properties": {
+                            "mode": {
+                                "type": "string",
+                                "enum": ["harmonize", "edit"],
+                                "description": "harmonize=按人声自动配和弦，edit=修改指定区间和弦",
+                            },
+                            "chord_style": {
+                                "type": "string",
+                                "enum": [p["id"] for p in arrange_mod.CHORD_STYLE_PRESETS],
+                                "description": "自动配和弦风格（harmonize 时使用）",
+                            },
+                            "chords_per_bar": {
+                                "type": "integer",
+                                "enum": [1, 2],
+                                "description": "每小节和弦数，1 或 2",
+                            },
+                            "segments": {
+                                "type": "array",
+                                "description": "mode=edit 时必填：[{start, end, chord}]",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "start": {"type": "number"},
+                                        "end": {"type": "number"},
+                                        "chord": {"type": "string"},
+                                    },
+                                    "required": ["start", "end", "chord"],
+                                },
+                            },
+                        },
+                    },
+                    "midi": {"type": "object"},
                                 "beautify": {"type": "object"},
                                 "recipe": {"type": "object"},
                                 "mix": {"type": "object"},

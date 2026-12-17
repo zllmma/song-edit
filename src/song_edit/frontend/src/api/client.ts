@@ -921,12 +921,103 @@ export interface BeatGridInfo {
   elapsed_s?: number
 }
 
+export interface ChordSegment {
+  bar: number
+  start: number
+  end: number
+  chord: string
+  display?: string
+}
+
+export interface ChordsData {
+  key: string
+  mode: string
+  source: string
+  segments: ChordSegment[]
+}
+
+export interface ArrangePreset {
+  id: string
+  label: string
+  desc: string
+  prompt?: string
+}
+
 export interface ArrangeState {
   beatGrid: BeatGridInfo | null
+  chords: ChordsData
+  hasAccompaniment: boolean
+  stylePresets: ArrangePreset[]
+  chordStylePresets: ArrangePreset[]
+}
+
+export interface ArrangeGenerateRequest {
+  prompt: string
+  start?: number | null
+  end?: number | null
+  use_prefix_context?: boolean
+  snap_to_bars?: boolean
+  steps?: number
+  seed?: number
 }
 
 export async function fetchArrangeState(songId: string): Promise<ArrangeState> {
   return request<ArrangeState>(songUrl(songId, '/arrange/state'))
+}
+
+export async function saveArrangeChords(
+  songId: string,
+  segments: ChordSegment[],
+  key?: string,
+  mode?: string,
+): Promise<ChordsData> {
+  return request<ChordsData>(songUrl(songId, '/arrange/chords'), {
+    method: 'PUT',
+    headers: jsonHeaders,
+    body: JSON.stringify({ segments, key, mode }),
+  })
+}
+
+export async function startArrangeBeats(
+  songId: string,
+  inputKind: 'auto' | 'mix' | 'vocals' = 'auto',
+  signal?: AbortSignal,
+): Promise<string> {
+  const data = await request<{ job_id: string }>(songUrl(songId, '/arrange/beats'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ input_kind: inputKind }),
+    signal,
+  })
+  return data.job_id
+}
+
+export async function startArrangeHarmonize(
+  songId: string,
+  payload: { chord_style?: string; key?: string; mode?: string; chords_per_bar?: number },
+  signal?: AbortSignal,
+): Promise<string> {
+  const data = await request<{ job_id: string }>(songUrl(songId, '/arrange/harmonize'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return data.job_id
+}
+
+export async function startArrangeGenerate(
+  songId: string,
+  payload: ArrangeGenerateRequest,
+  signal?: AbortSignal,
+): Promise<string> {
+  const data = await request<{ job_id: string }>(songUrl(songId, '/arrange/generate'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return data.job_id
 }
 
 export function sendChat(

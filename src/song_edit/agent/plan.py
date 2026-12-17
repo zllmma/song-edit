@@ -14,13 +14,15 @@ from __future__ import annotations
 import math
 from typing import Any, Callable
 
+from .. import arrange as arrange_mod
 from .. import midi_synth
 from . import profile as profile_mod
 from .recipes import RecipeError, expand_recipe, recipe_label
 
 ACTIONS = (
-    "lyric", "melody", "beautify", "technique", "stretch", "midi", "recipe", "multi",
-    "select", "trim", "separate", "mix", "none",
+    "lyric", "melody", "beautify", "technique", "stretch", "midi",
+    "arrange_generate", "arrange_chords",
+    "recipe", "multi", "select", "trim", "separate", "mix", "none",
 )
 # 多步计划里允许出现的动作；recipe 会在校验时展开成若干 technique
 STEP_ACTIONS = ("lyric", "melody", "technique", "stretch", "midi", "beautify", "recipe", "mix")
@@ -459,6 +461,96 @@ def _normalize_recipe(raw: dict) -> dict[str, Any]:
     }
 
 
+_ARRANGE_PRESET_MAP = {p["id"]: p["prompt"] for p in arrange_mod.ARRANGE_STYLE_PRESETS}
+_CHORD_STYLE_IDS = tuple(p["id"] for p in arrange_mod.CHORD_STYLE_PRESETS)
+
+
+def _normalize_chord_edits(raw_edits: Any) -> list[dict[str, Any]]:
+    if raw_edits is None:
+        return []
+    if not isinstance(raw_edits, list):
+        raise PlanError("chord_edits 必须是数组：[{start, end, chord}, ...]")
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw_edits):
+        if not isinstance(item, dict):
+            raise PlanError(f"chord_edits[{i}] 必须是对象")
+        s = _as_float(item.get("start"), f"chord_edits[{i}].start")
+        e = _as_float(item.get("end"), f"chord_edits[{i}].end")
+        if s < 0 or e <= s:
+            raise PlanError(f"chord_edits[{i}] 时间区间不合法：start={s}, end={e}")
+        raw_chord = str(item.get("chord") or "").strip()
+        if not raw_chord:
+            raise PlanError(f"chord_edits[{i}].chord 不能为空")
+        norm = arrange_mod.normalize_chord_label(raw_chord)
+        out.append({
+            "start": round(s, 3),
+            "end": round(e, 3),
+            "chord": norm,
+            "label": arrange_mod.display_chord_label(norm),
+        })
+    return out
+
+
+def _normalize_arrange_generate(raw: dict) -> dict[str, Any]:
+    cfg = raw.get("arrange_generate")
+    if cfg is None:
+        cfg = {}
+    if not isinstance(cfg, dict):
+        raise PlanError(
+            "arrange_generate 要给对象：{preset?, prompt?, use_prefix?, snap_to_bars?, seed?, chord_edits?}"
+        )
+    preset = str(cfg.get("preset") or "").strip() or None
+    prompt_text = str(cfg.get("prompt") or "").strip()
+    if preset and preset not in _ARRANGE_PRESET_MAP:
+        raise PlanError(f"arrange_generate.preset 必须是 {tuple(_ARRANGE_PRESET_MAP)} 之一，收到 {preset!r}")
+    if not prompt_text:
+        preset = preset or "pop_ballad"
+        prompt_text = _ARRANGE_PRESET_MAP[preset]
+    use_prefix = cfg.get("use_prefix", True)
+    if not isinstance(use_prefix, bool):
+        raise PlanError("arrange_generate.use_prefix 必须是布尔值")
+    snap_to_bars = cfg.get("snap_to_bars", True)
+    if not isinstance(snap_to_bars, bool):
+        raise PlanError("arrange_generate.snap_to_bars 必须是布尔值")
+    seed = _as_int(cfg.get("seed", 42), "arrange_generate.seed")
+    chord_edits = _normalize_chord_edits(cfg.get("chord_edits"))
+    return {
+        "preset": preset,
+        "prompt": prompt_text,
+        "use_prefix": use_prefix,
+        "snap_to_bars": snap_to_bars,
+        "seed": seed,
+        "chord_edits": chord_edits,
+    }
+
+
+def _normalize_arrange_chords(raw: dict) -> dict[str, Any]:
+    cfg = raw.get("arrange_chords")
+    if cfg is None:
+        cfg = {}
+    if not isinstance(cfg, dict):
+        raise PlanError("arrange_chords 要给对象：{mode: 'harmonize'|'edit', chord_style?, chords_per_bar?, segments?}")
+    segments = _normalize_chord_edits(cfg.get("segments"))
+    default_mode = "edit" if segments else "harmonize"
+    mode = str(cfg.get("mode") or default_mode).strip().lower()
+    if mode not in ("harmonize", "edit"):
+        raise PlanError(f"arrange_chords.mode 必须是 ('harmonize', 'edit') 之一，收到 {mode!r}")
+    if mode == "edit" and not segments:
+        raise PlanError("arrange_chords.mode='edit' 必须提供非空 segments 数组")
+    chord_style = str(cfg.get("chord_style") or "POP_STANDARD").strip().upper()
+    if chord_style not in _CHORD_STYLE_IDS:
+        raise PlanError(f"arrange_chords.chord_style 必须是 {_CHORD_STYLE_IDS} 之一，收到 {chord_style!r}")
+    chords_per_bar = _as_int(cfg.get("chords_per_bar", 1), "arrange_chords.chords_per_bar")
+    if chords_per_bar not in (1, 2):
+        raise PlanError(f"arrange_chords.chords_per_bar 必须是 1 或 2，收到 {chords_per_bar}")
+    return {
+        "mode": mode,
+        "chord_style": chord_style,
+        "chords_per_bar": chords_per_bar,
+        "segments": segments,
+    }
+
+
 def _step_label(step: dict[str, Any]) -> str:
     act = str(step.get("action") or "")
     iv = step.get("interval")
@@ -714,6 +806,8 @@ def normalize(
         "technique": None,
         "stretch": None,
         "midi": None,
+        "arrange_generate": None,
+        "arrange_chords": None,
         "recipe": None,
         "steps": [],
         "trim": None,
@@ -806,6 +900,14 @@ def normalize(
         elif (resolved_interval[1] - resolved_interval[0]) < 0.05:
             raise PlanError("action=midi 区间至少需要 0.05 秒")
         plan["midi"] = m
+
+    elif action == "arrange_generate":
+        if resolved_interval is not None and (resolved_interval[1] - resolved_interval[0]) < 1.0:
+            raise PlanError("action=arrange_generate 局部重编区间至少需要 1.0 秒（推荐 2–4 小节以上）")
+        plan["arrange_generate"] = _normalize_arrange_generate(raw)
+
+    elif action == "arrange_chords":
+        plan["arrange_chords"] = _normalize_arrange_chords(raw)
 
     elif action == "recipe":
         if resolved_interval is None or (resolved_interval[1] - resolved_interval[0]) < 0.05:

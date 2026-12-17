@@ -7,5 +7,61 @@
         "beat_this-final0.ckpt": "8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331"
       }
     }
+  ],
+  "arrange": [
+    {
+      "path": "libs/MIDI-SAG/GAME/GAME-1.0-medium",
+      "url": "https://github.com/openvpi/GAME/releases/download/v1.0.0/GAME-1.0-medium.zip",
+      "zip_dir": "GAME-1.0-medium",
+      "sha256": {
+        "config.yaml": "c4cca41410bfce49859db5544e1a0820749f9795d4e3f97e5283917ceeeea813",
+        "lang_map.json": "cf7ca24d93682464c5d57d1cd7d238d29d565f7e5774575dbcdff7034852ca37",
+        "model.pt": "e9904159fb0646e1a352b9d2bc74615547cfa3e32d45c7464d440ac142846d93"
+      }
+    },
+    {
+      "path": "pretrained/midi_sag",
+      "drive": {
+        "MuseControlLite_checkpoint/attn1_qkv.safetensors": "11P91TjOskCLAgxCuxDzracOiOGZAbeO_",
+        "MuseControlLite_checkpoint/attn_procs.safetensors": "1smxqKVmmYaWT3Uvw9sdZ4ReCBsU9HsHQ",
+        "MuseControlLite_checkpoint/chord_cnn.safetensors": "159uHl4aXgNFN-5mj9Alv6jW3ea5293ET",
+        "MuseControlLite_checkpoint/melody_emb.safetensors": "1aDXB4euUss7G5TXqMDnN6ZGNmnVHu_9r",
+        "MuseControlLite_checkpoint/rhythm_cnn.safetensors": "1pQAVj7kZhc_Zn5Cmfx58rIh5PBnkpRLD",
+        "MuseControlLite_checkpoint/struct_emb.safetensors": "1EofxzTPQrT99e4zTH2WLB74JHLfvRyb1",
+        "melody_encoder.pt": "1_GLd9dqJQ1aZhvYrpntrgluMxO_80ySD",
+        "rmvpe_model.pt": "1nmGaxFxpd0sp7X63V0IHA01DMFnCRwmw"
+      },
+      "sha256": {
+        "MuseControlLite_checkpoint/attn1_qkv.safetensors": "680b0d8c169dba399ee8a0b253c360000d63546d4bd9fa198175779492e43e44",
+        "MuseControlLite_checkpoint/attn_procs.safetensors": "7dd64e8d6e2e4e71d0774cf7e4545e4ad9e6a8af7ba6264caac1eff5b770146d",
+        "MuseControlLite_checkpoint/chord_cnn.safetensors": "f169af014ef3ff2734f43d7c5a8164684c9a6a5212e4df007d9a4be2542d51ab",
+        "MuseControlLite_checkpoint/melody_emb.safetensors": "fcc8c0b4209073bcb65f71704e5b0f564794d30ecb4d19335ec5178f5b64c689",
+        "MuseControlLite_checkpoint/rhythm_cnn.safetensors": "2c9bc9e18e5180291e8b758f4ea8883ee13ebf59a9d6aec8acd209021fe7db47",
+        "MuseControlLite_checkpoint/struct_emb.safetensors": "4f2e13dfb020165d2c018dbaf0d97d2dc61c2ed20f706a1b7f5a27eac51d4a64",
+        "melody_encoder.pt": "e237f5791657458275b3ad8d4fc73b0fe6f8dc15963a4e15edb12b0b576defa2",
+        "rmvpe_model.pt": "19dc1809cf4cdb0a18db93441816bc327e14e5644b72eeaae5220560c6736fe2"
+      }
+    },
+    {
+      "path": "pretrained/stable_audio_open_1",
+      "repo": "stabilityai/stable-audio-open-1.0",
+      "revision": "f21265c1e2710b3bd2386596943f0007f55f802e",
+      "sha256": {
+        "model_index.json": "80b5bfb4f4ed10f56f27846377f000541d341eed6db17041b820606c548be6a9",
+        "projection_model/config.json": "a83ff2e87d709803d7702bdadb705e72b22ced16ad0fd929a8af1d11ed57b2a1",
+        "projection_model/diffusion_pytorch_model.safetensors": "032102e2b0e4b9b9e19c648dc476345157b97906752a7b4b7a0133900f340926",
+        "scheduler/scheduler_config.json": "7d476d3ad984693c144169ae7e7fd978cf2cd6bb3b9b224db3ee944d83a5ad41",
+        "text_encoder/config.json": "491696a2ea20e9f5e78b4f150fab241a42d9d64d75b8031cab5b91d2da62a535",
+        "text_encoder/model.safetensors": "095878c81d21f17d235e1b4aa20e9595289177e2658ef4dcec69fa5aa3b07ca2",
+        "tokenizer/special_tokens_map.json": "5c87151ef0f72a99d1f766a4c418bd2a1f90aaa30a8e22fe5eca9641daebb64f",
+        "tokenizer/spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+        "tokenizer/tokenizer.json": "71c33c3bf57bf2e19b4f8ac686ad8d182a79f7cd1a4921889437c453420223f1",
+        "tokenizer/tokenizer_config.json": "63c92e838e62d98bf80514739be8eba70707aedf656a1faf113d5d4ae585045c",
+        "transformer/config.json": "b5dd7f337bdcb51f68d414d619710d9fe5b9d18a3c1056afcb9ae6e020478414",
+        "transformer/diffusion_pytorch_model.safetensors": "65ae9715febfeb2dc9f33aa506c2bda69fd2ddf8ebc483fb2df090df4ca506fd",
+        "vae/config.json": "858b6cce27aa1b2d1e8d331734d2d9690d9ea1dad2fb1e6bd23ee67a61058ad9",
+        "vae/diffusion_pytorch_model.safetensors": "2131cdb52020b2473707465449d8bdb4f6cca61c93150a947baca02bc58ffd7b"
+      }
+    }
   ]
 }

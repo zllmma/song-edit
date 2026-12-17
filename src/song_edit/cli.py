@@ -470,6 +470,53 @@ def cmd_cache(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_arrange(args: argparse.Namespace) -> int:
+    from . import arrange
+
+    action = args.action
+    if action == "beats":
+        res = arrange.detect_beats(
+            Path(args.audio),
+            Path(args.out),
+            input_kind=args.input_kind,
+            gpu=args.gpu,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"OK: {res['bpm']} BPM, {len(res['beats'])} beats, {len(res['downbeats'])} downbeats -> {args.out}")
+        return 0
+    if action == "harmonize":
+        res = arrange.harmonize_chords(
+            Path(args.vocal),
+            Path(args.beat_grid),
+            Path(args.out),
+            key=args.key,
+            mode=args.mode,
+            chord_style=args.chord_style,
+            chords_per_bar=args.chords_per_bar,
+            gpu=args.gpu,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"OK: {len(res['segments'])} chord segments -> {args.out}")
+        return 0
+    if action == "generate":
+        r = arrange.generate_accompaniment_sag(
+            Path(args.vocal),
+            Path(args.beat_grid),
+            Path(args.chords),
+            Path(args.out),
+            prompt=args.prompt,
+            base_accomp_path=Path(args.base_accomp) if args.base_accomp else None,
+            start_s=args.start,
+            end_s=args.end,
+            use_prefix_context=not args.no_prefix,
+            snap_to_bars=not args.no_snap,
+            steps=args.steps,
+            seed=args.seed,
+            gpu=args.gpu,
+        )
+        print(json.dumps(r.receipt, ensure_ascii=False, indent=2) if args.json else f"OK ({r.engine}): {r.start_s}–{r.end_s}s in {r.elapsed_s}s -> {r.output_wav}")
+        return 0
+    raise SystemExit(f"未知 arrange 子动作: {action}")
+
+
 def cmd_gui(args: argparse.Namespace) -> int:
     try:
         import uvicorn
@@ -775,6 +822,50 @@ def build_parser() -> argparse.ArgumentParser:
                    help="删掉没有被任何运行引用的缓存条目")
     p.add_argument("--dry-run", action="store_true", help="只报告，不真删")
     p.set_defaults(func=cmd_cache)
+
+    # ---- arrange ----
+    p = sub.add_parser(
+        "arrange",
+        help="端到端伴奏编辑（Beat This! 拍点 / AccoMontage2 和弦 / MIDI-SAG 重编）",
+    )
+    arr_sub = p.add_subparsers(dest="action", required=True)
+
+    pb = arr_sub.add_parser("beats", help="提取精准拍点与强拍网格（Beat This! DBN）")
+    pb.add_argument("--audio", required=True)
+    pb.add_argument("--out", required=True)
+    pb.add_argument("--input-kind", default="mix", choices=["mix", "vocals"])
+    pb.add_argument("--gpu", type=int, default=None)
+    pb.add_argument("--json", action="store_true")
+    pb.set_defaults(func=cmd_arrange)
+
+    ph = arr_sub.add_parser("harmonize", help="根据人声与拍点自动配和弦（GAME + AccoMontage2）")
+    ph.add_argument("--vocal", required=True)
+    ph.add_argument("--beat-grid", required=True)
+    ph.add_argument("--out", required=True)
+    ph.add_argument("--key", default="auto")
+    ph.add_argument("--mode", default="major")
+    ph.add_argument("--chord-style", default="POP_STANDARD")
+    ph.add_argument("--chords-per-bar", type=int, default=1)
+    ph.add_argument("--gpu", type=int, default=None)
+    ph.add_argument("--json", action="store_true")
+    ph.set_defaults(func=cmd_arrange)
+
+    pg = arr_sub.add_parser("generate", help="用 MIDI-SAG 生成或局部重编伴奏")
+    pg.add_argument("--vocal", required=True)
+    pg.add_argument("--beat-grid", required=True)
+    pg.add_argument("--chords", required=True)
+    pg.add_argument("--out", required=True)
+    pg.add_argument("--prompt", default="pop_ballad")
+    pg.add_argument("--base-accomp", default=None)
+    pg.add_argument("--start", type=float, default=None)
+    pg.add_argument("--end", type=float, default=None)
+    pg.add_argument("--no-prefix", action="store_true")
+    pg.add_argument("--no-snap", action="store_true")
+    pg.add_argument("--steps", type=int, default=50)
+    pg.add_argument("--seed", type=int, default=42)
+    pg.add_argument("--gpu", type=int, default=None)
+    pg.add_argument("--json", action="store_true")
+    pg.set_defaults(func=cmd_arrange)
 
     # ---- gui ----
     p = sub.add_parser(

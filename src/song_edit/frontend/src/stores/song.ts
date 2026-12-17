@@ -31,6 +31,12 @@ import {
   type WordTimingPatch,
 } from '@/api/client'
 
+function hasBacking(data: SongData | null) {
+  return [data?.stemsFixed, data?.stems].some((list) =>
+    list?.some((stem) => stem.kind.toLowerCase() === 'accompaniment'),
+  )
+}
+
 export type PipelineStage = 'idle' | 'align' | 'detect' | 'analyze' | 'fix' | 'ready'
 export type RhythmStaleReason = 'beats_recomputed' | 'legacy_ioi' | null
 
@@ -329,7 +335,7 @@ export const useSongStore = defineStore('song', () => {
         editedRegions.value = []
         hasVocalEdits.value = list.some((i) => i.fixed)
       }
-      const hasAcc = (data.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
+      const hasAcc = hasBacking(data)
       const accVer = data.accompVersion || 'orig'
       audioOrigUrl.value = audioUrl(id, 'orig')
       audioFixedUrl.value = currentRunId ? audioUrl(id, 'vocals_fixed', currentRunId) : audioUrl(id, 'vocals_fixed')
@@ -368,7 +374,7 @@ export const useSongStore = defineStore('song', () => {
     beatsRecomputedAfterAnalyze.value = false
     measuredBeats.value = []
     if (hasFile) {
-      const hasAcc = (song.value?.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
+      const hasAcc = hasBacking(song.value)
       audioOrigUrl.value = audioUrl(id, 'orig')
       audioFixedUrl.value = audioUrl(id, 'vocals_fixed')
       audioFixedAccompUrl.value = hasAcc ? audioUrl(id, 'accomp_fixed') : null
@@ -522,7 +528,7 @@ export const useSongStore = defineStore('song', () => {
           editedRegions.value = mergeTimeRanges([...editedRegions.value, ...nextMel.regions])
         }
         hasVocalEdits.value = hasVocalEdits.value || nextIssues.some((i) => i.fixed)
-        const hasAcc = (song.value?.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
+        const hasAcc = hasBacking(song.value)
         const accVer = song.value?.accompVersion || 'orig'
         audioFixedUrl.value = audioUrl(id, 'vocals_fixed', completedRunId)
         audioFixedAccompUrl.value = hasAcc ? `${audioUrl(id, 'accomp_fixed')}&v=${encodeURIComponent(accVer)}` : null
@@ -579,7 +585,7 @@ export const useSongStore = defineStore('song', () => {
         attachIssues(nextIssues)
         applyFixedView(nextF0, nextMel, fixedSent)
         hasVocalEdits.value = nextIssues.some((i) => i.fixed) || editedRegions.value.length > 0
-        const hasAcc = (song.value?.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
+        const hasAcc = hasBacking(song.value)
         const accVer = song.value?.accompVersion || 'orig'
         audioFixedUrl.value = audioUrl(id, 'vocals_fixed', completedRunId)
         audioFixedAccompUrl.value = hasAcc ? `${audioUrl(id, 'accomp_fixed')}&v=${encodeURIComponent(accVer)}` : null
