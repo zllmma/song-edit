@@ -17,6 +17,10 @@ outputs/
 
 # 运行日志
 *.log
+nohup.out
+
+# 本地智能体任务与交接记录
+/.team/
 
 # 本地资源、缓存和评估产物
 /experiments/
@@ -24,3 +28,4 @@ outputs/
 /.codex/
 /libs/
 /pretrained/
+/arch*.png
