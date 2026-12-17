@@ -32,6 +32,31 @@ WIN_SAMPLES = 2097152
 WIN_SEC = WIN_SAMPLES / SR  # ~47.554467s
 
 
+# Native MuseControlLite IDs. The checkpoint's intro embedding is zero.
+STRUCTURE_IDS = {"intro": 0, "outro": 1, "break": 2, "bridge": 3, "inst": 4,
+                 "solo": 5, "verse": 6, "chorus": 7}
+
+
+def structure_ids(sections, win_start):
+    """1024 positions cover the entire model window including any audio prefix."""
+    import numpy as np
+
+    times = win_start + np.arange(1024) * (WIN_SEC / 1024)
+    starts = [row["start"] for row in sections]
+    codes = np.array([0] + [STRUCTURE_IDS.get(row["label"], 0) for row in sections])
+    return codes[np.searchsorted(starts, times, side="right")]
+
+
+def structure_window(sections, start, usable, end):
+    """Prefer a section seam for continuation, never change the requested outer range."""
+    stop = min(start + usable, end)
+    if stop < end - 1e-3:
+        cuts = [r["start"] for r in sections if start + 0.5 * usable <= r["start"] <= stop]
+        if cuts:
+            return max(cuts) - start
+    return usable
+
+
 def _strip_module(sd: dict) -> dict:
     return {k[len("module.") :] if k.startswith("module.") else k: v for k, v in sd.items()}
 
@@ -221,6 +246,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     chords_data = json.loads(Path(chords_path).read_text(encoding="utf-8"))
     chord_segs = chords_data.get("segments", [])
+    sections = chords_data.get("sections", [])
 
     # Determine generation timeline [gen_start, gen_end]
     gen_start = max(0.0, float(args.start))
@@ -247,6 +273,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
     ckpt_dir = str(SAG_CKPTS / "MuseControlLite_checkpoint")
     weight_dtype = torch.float16 if cfg["weight_dtype"] == "fp16" else torch.bfloat16
 
+    struct = None
+    if sections:
+        struct = mcl.Structure_extractor().cuda().float().eval()
+        struct.load_state_dict(_strip_module(load_file(os.path.join(ckpt_dir, "struct_emb.safetensors"))))
     chord_ext = mcl.Chord_extractor().cuda().float().eval()
     chord_ext.load_state_dict(_strip_module(load_file(os.path.join(ckpt_dir, "chord_cnn.safetensors"))))
     rhythm_ext = mcl.Rhythm_extractor().cuda().float().eval()
@@ -328,7 +358,11 @@ def cmd_generate(args: argparse.Namespace) -> int:
             cc, _ = extract_chords_lab(str(btc_path), segment_starts=win_start)
             c_emb = F.interpolate(chord_ext(cc), size=1024, mode="linear", align_corners=False)
 
-            s_emb = torch.zeros((1, 176, 1024), device="cuda")
+            if struct is None:
+                s_emb = torch.zeros((1, 176, 1024), device="cuda")
+            else:
+                ids = torch.as_tensor(structure_ids(sections, win_start), device="cuda")
+                s_emb = struct(ids[None]).transpose(1, 2)
 
             # Optional left-side prefix audio condition
             a_emb = torch.zeros((1, 64, 1024), device="cuda", dtype=torch.float32)
@@ -375,6 +409,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         actual_pre_dur = cur_pos - win_start
         # Usable new audio in this window (leave 2s margin from 47.55s edge)
         usable_new_sec = min(gen_end - cur_pos, max(5.0, WIN_SEC - actual_pre_dur - 2.0))
+        usable_new_sec = structure_window(sections, cur_pos, usable_new_sec, gen_end)
         windows.append({"start": cur_pos, "end": cur_pos + usable_new_sec})
         wf = run_window(win_start, cur_prefix, args.prompt, int(args.seed) + chunk_idx)
 
@@ -427,6 +462,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         "duration_s": round(target_len / SR, 4),
         "chunks": chunk_idx,
         "windows": windows,
+        "sections": sections,
         "used_prefix_s": round(prefix_dur, 3),
         "load_s": load_s,
         "total_s": round(time.perf_counter() - t_all, 3),

@@ -943,7 +943,43 @@ export interface ArrangePreset {
   prompt?: string
 }
 
+export interface StructureSegment {
+  start: number
+  editStart: number
+  label: string
+  confidence: string
+  reason: string
+  source: string
+  alignment: string
+  cue: number | null
+  labels?: string[]
+}
+
+export interface StructureTrack {
+  duration: number
+  revision: string
+  mode: 'fusion' | 'audio'
+  manual: boolean
+  segments: StructureSegment[]
+}
+
+export async function startStructure(songId: string, revision: string | null, audioOnly: boolean, signal?: AbortSignal) {
+  const data = await request<{ job_id: string }>(songUrl(songId, '/arrange/structure'), {
+    method: 'POST', headers: jsonHeaders, signal,
+    body: JSON.stringify({ revision, audio_only: audioOnly }),
+  })
+  return data.job_id
+}
+
+export function saveStructure(songId: string, revision: string, rows: StructureSegment[]) {
+  return request<StructureTrack>(songUrl(songId, '/arrange/structure'), {
+    method: 'PUT', headers: jsonHeaders,
+    body: JSON.stringify({ revision, segments: rows.map(({start, editStart, label}) => ({start, editStart, label})) }),
+  })
+}
+
 export interface ArrangeState {
+  structure: StructureTrack | null
   beatGrid: BeatGridInfo | null
   chords: ChordsData
   hasAccompaniment: boolean
@@ -952,6 +988,7 @@ export interface ArrangeState {
 }
 
 export interface ArrangeGenerateRequest {
+  structure_revision?: string
   prompt: string
   start?: number | null
   end?: number | null

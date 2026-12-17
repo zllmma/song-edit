@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
 
-from .. import audio as audio_mod, beautify, midi_synth, pipeline
+from .. import audio as audio_mod, beautify, midi_synth, pipeline, structure
 from ..agent import AgentError, DeepSeekLLM, SegmentTools, describe as agent_describe, run_chat
 from . import versions
 from .jobs import REPO, JobManager
@@ -148,6 +148,22 @@ class SaveArrangeChordsBody(BaseModel):
     mode: Optional[str] = None
 
 
+class AnalyzeStructureBody(BaseModel):
+    revision: Optional[str] = None
+    audio_only: bool = False
+
+
+class StructureItem(BaseModel):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    editStart: float = Field(ge=0, allow_inf_nan=False)
+    label: str
+
+
+class SaveStructureBody(BaseModel):
+    revision: str
+    segments: List[StructureItem]
+
+
 class ArrangeBeatsBody(BaseModel):
     input_kind: str = "auto"
 
@@ -160,6 +176,7 @@ class ArrangeHarmonizeBody(BaseModel):
 
 
 class ArrangeGenerateBody(BaseModel):
+    structure_revision: Optional[str] = None
     prompt: str = "pop_ballad"
     start: Optional[float] = Field(default=None, ge=0.0)
     end: Optional[float] = None
@@ -784,6 +801,24 @@ def create_app(
         _song_or_404(song_id)
         return await asyncio.to_thread(studio.get_arrange_state, song_id)
 
+    @app.post("/api/songs/{song_id}/arrange/structure")
+    async def analyze_structure(song_id: str, body: AnalyzeStructureBody) -> Dict[str, str]:
+        _song_or_404(song_id)
+        return {"job_id": studio.start_structure(song_id, body.revision, body.audio_only)}
+
+    @app.put("/api/songs/{song_id}/arrange/structure")
+    async def save_structure(song_id: str, body: SaveStructureBody) -> Dict[str, Any]:
+        song = _song_or_404(song_id)
+        try:
+            return await asyncio.to_thread(
+                structure.save_edits, Path(song["work_dir"]), body.revision,
+                [s.model_dump() for s in body.segments],
+            )
+        except structure.RevisionConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.put("/api/songs/{song_id}/arrange/chords")
     async def save_arrange_chords_endpoint(song_id: str, body: SaveArrangeChordsBody) -> Dict[str, Any]:
         _song_or_404(song_id)
@@ -823,6 +858,7 @@ def create_app(
             start=body.start,
             end=body.end,
             use_prefix_context=body.use_prefix_context,
+            structure_revision=body.structure_revision,
             snap_to_bars=body.snap_to_bars,
             steps=body.steps,
             seed=body.seed,

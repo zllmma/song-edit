@@ -6,6 +6,8 @@ import { usePlayerStore } from '@/stores/player'
 import TransportBar from '@/components/editor/TransportBar.vue'
 import OverviewMinimap from '@/components/editor/OverviewMinimap.vue'
 import SentenceSidebar from '@/components/editor/SentenceSidebar.vue'
+import StructureTimeline from '@/components/editor/StructureTimeline.vue'
+import { useStructureEditor } from '@/composables/structureEditor'
 import TrackCanvas from '@/components/editor/TrackCanvas.vue'
 import TechniqueBar, { type SelectionWord } from '@/components/editor/TechniqueBar.vue'
 import ArrangePanel from '@/components/editor/ArrangePanel.vue'
@@ -29,6 +31,9 @@ import {
   sendChatStream,
   startAnalyze,
   startArrangeBeats,
+  startStructure,
+  saveStructure,
+  type StructureSegment,
   startArrangeGenerate,
   startArrangeHarmonize,
   startMelody,
@@ -751,6 +756,30 @@ async function runArrangeJob(
   }
 }
 
+async function detectStructure(audioOnly: boolean) {
+  const revision = arrangeState.value?.structure?.revision ?? null
+  await runArrangeJob('识别歌曲结构', (id, signal) => startStructure(id, revision, audioOnly, signal))
+}
+
+async function persistStructure(revision: string, rows: StructureSegment[]) {
+  const id = song.songId
+  if (!id || !arrangeState.value || restoring.value) return
+  restoring.value = true
+  try {
+    const saved = await saveStructure(id, revision, rows)
+    if (song.songId !== id || !arrangeState.value) return
+    arrangeState.value.structure = saved
+    if (song.song) song.song.sections = saved.segments.map((r, i) => ({
+      start: r.start, label: r.label, end: saved.segments[i + 1]?.start ?? saved.duration,
+    }))
+    reply('assistant', '已保存歌曲结构和伴奏切点。')
+  } catch (e) {
+    if (song.songId === id) reply('assistant', '结构保存失败，草稿已保留。' + toAppError(e).message)
+  } finally {
+    if (song.songId === id) restoring.value = false
+  }
+}
+
 async function handleArrangeDetectBeats() {
   await runArrangeJob('检测拍点', (id, signal) => startArrangeBeats(id, 'auto', signal))
 }
@@ -917,6 +946,15 @@ function formatDb(v: number) {
 
 const hasFixedAudio = computed(() => (Boolean(currentRun.value) || song.fixedCount > 0) && Boolean(song.audioFixedUrl))
 const running = computed(() => ['align', 'detect', 'analyze', 'fix'].includes(song.stage))
+const structureEditor = useStructureEditor(
+  computed(() => arrangeState.value?.structure ?? null),
+  computed(() => !song.usingBackend || running.value || restoring.value || arrangeLoading.value || !arrangeState.value),
+)
+
+function openStructureEditor() {
+  structureEditor.showStructure.value = true
+  if (!showArrangePanel.value) toggleArrangePanel()
+}
 
 async function refreshVersions(id: string) {
   const seq = ++versionRequest
@@ -1426,7 +1464,7 @@ onUnmounted(() => {
                 class="arrange-trigger"
                 :class="{ active: showArrangePanel }"
                 :disabled="!song.usingBackend"
-                title="编辑拍点和和弦，生成伴奏"
+                title="编辑歌曲结构、拍点和和弦，生成伴奏"
                 @click="toggleArrangePanel"
               >♫ 伴奏编辑</button>
               <button
@@ -1466,6 +1504,7 @@ onUnmounted(() => {
             v-show="showArrangePanel"
             :key="song.songId ?? undefined"
             :state="arrangeState"
+            :editor="structureEditor"
             :loading="arrangeLoading"
             :busy="restoring"
             :disabled="!song.usingBackend || running"
@@ -1474,6 +1513,8 @@ onUnmounted(() => {
             :rhythm-stale="Boolean(song.rhythmStaleReason)"
             :rhythm-stale-message="song.rhythmStaleMessage"
             @detect-beats="handleArrangeDetectBeats"
+            @detect-structure="detectStructure"
+            @save-structure="persistStructure"
             @reanalyze-issues="handleReanalyzeIssues"
             @harmonize="handleArrangeHarmonize"
             @save-chords="handleArrangeSaveChords"
@@ -1524,7 +1565,15 @@ onUnmounted(() => {
             :beat-grid="arrangeState?.beatGrid ?? null"
             :show-beat-grid="showBeatGrid"
             @midi-notes-commit="onMidiNotesCommit"
-          />
+          >
+            <StructureTimeline
+              v-if="song.usingBackend"
+              :key="song.songId ?? undefined"
+              :editor="structureEditor"
+              @edit="openStructureEditor"
+              @detect="detectStructure(false)"
+            />
+          </TrackCanvas>
         </section>
 
         <section class="panel assistant" aria-label="编辑助手">

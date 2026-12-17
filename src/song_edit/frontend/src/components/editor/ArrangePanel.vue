@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import StructureLane from './StructureLane.vue'
+import type { StructureEditor } from '@/composables/structureEditor'
 import type {
+  StructureSegment,
   ArrangeGenerateRequest,
   ArrangeState,
   ChordSegment,
@@ -8,6 +11,7 @@ import type {
 
 const props = defineProps<{
   state: ArrangeState | null
+  editor: StructureEditor
   loading: boolean
   busy: boolean
   disabled?: boolean
@@ -19,6 +23,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'detect-beats': []
+  'detect-structure': [audioOnly: boolean]
+  'save-structure': [revision: string, rows: StructureSegment[]]
   'reanalyze-issues': []
   harmonize: [payload: { chord_style: string; chords_per_bar: number }]
   'save-chords': [segments: ChordSegment[]]
@@ -30,6 +36,17 @@ const emit = defineEmits<{
 
 type EngineTab = 'sag'
 const activeTab = ref<EngineTab>('sag')
+const { showStructure, dirty: structureDirty } = props.editor
+const guide = ref(false)
+watch(
+  () => props.state?.structure?.revision,
+  () => {
+    const track = props.state?.structure
+    guide.value = Boolean(track && (track.mode === 'fusion' || track.manual))
+  },
+  { immediate: true },
+)
+
 // Chord lane editing state
 const localSegments = ref<ChordSegment[]>([])
 const chordsDirty = ref(false)
@@ -49,6 +66,12 @@ function choosePreset(id: string) {
     sagPreset.value = id
     sagCustomPrompt.value = ''
   }
+}
+
+function useEditRange() {
+  // The selected range already contains the reviewed cuts.
+  showStructure.value = false
+  sagSnapBars.value = false
 }
 
 const QUICK_CHORDS = [
@@ -160,6 +183,8 @@ function onGenerateSag() {
     start: props.selection ? props.selection.start : null,
     end: props.selection ? props.selection.end : null,
     use_prefix_context: sagUsePrefix.value,
+    structure_revision:
+      guide.value && !structureDirty.value ? props.state?.structure?.revision : undefined,
     snap_to_bars: sagSnapBars.value,
     steps: 50,
     seed: Number(sagSeed.value) || 42,
@@ -173,11 +198,17 @@ function onGenerateSag() {
     <!-- 顶部状态条：拍点 + 和弦自动重配 + 关闭 -->
     <div class="arr-header">
       <div class="arr-title-group">
+        <button class="arr-tab" :class="{ active: showStructure }" @click="showStructure = true">
+          结构与切点{{ structureDirty ? ' *' : '' }}
+        </button>
+        <button class="arr-tab" :class="{ active: !showStructure }" @click="showStructure = false">
+          和弦与生成
+        </button>
         <span class="arr-meta">{{ beatSummary }}</span>
         <button
           type="button"
           class="arr-mini-btn"
-          :disabled="disabled || busy"
+          :disabled="disabled || busy || structureDirty"
           title="重新识别拍点和小节强拍"
           @click="emit('detect-beats')"
         >
@@ -185,6 +216,8 @@ function onGenerateSag() {
         </button>
       </div>
       <div class="arr-harm-group">
+        <button v-if="busy && showStructure" class="arr-stop" @click="emit('stop')">停止</button>
+        <template v-if="!showStructure">
           <select
             v-model="chordStyle"
             class="arr-select"
@@ -213,6 +246,7 @@ function onGenerateSag() {
           >
             保存和弦
           </button>
+        </template>
         <button type="button" class="arr-close" title="收起伴奏面板" @click="emit('close')">
           ×
         </button>
@@ -235,6 +269,16 @@ function onGenerateSag() {
       </button>
     </div>
 
+    <StructureLane
+      v-show="showStructure"
+      :editor="editor"
+      :track="state?.structure ?? null"
+      @detect="(audioOnly) => emit('detect-structure', audioOnly)"
+      @save="(revision, rows) => emit('save-structure', revision, rows)"
+      @apply="useEditRange"
+    />
+
+    <template v-if="!showStructure">
       <!-- 可编辑和弦轨（Chord Lane） -->
       <div class="chord-lane-wrap">
         <div class="chord-lane-label">
@@ -341,6 +385,19 @@ function onGenerateSag() {
             <input v-model="sagSnapBars" type="checkbox" :disabled="!selection" />
             吸附强拍小节
           </label>
+          <label
+            v-if="state?.structure"
+            class="arr-check"
+            title="根据已保存的段落标签编曲，长曲续写时优先使用伴奏切点"
+          >
+            <input
+              type="checkbox"
+              :checked="guide && !structureDirty"
+              :disabled="structureDirty"
+              @change="guide = !guide"
+            />
+            {{ structureDirty ? '请先保存结构' : '按结构编曲' }}
+          </label>
           <label class="arr-check" :class="{ muted: !selection || !hasAccomp }">
             <input v-model="sagUsePrefix" type="checkbox" :disabled="!selection || !hasAccomp" />
             衔接前文原伴奏
@@ -369,6 +426,7 @@ function onGenerateSag() {
           </div>
         </div>
       </div>
+    </template>
   </section>
 </template>
 

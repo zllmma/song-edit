@@ -34,6 +34,7 @@ from .. import (
     pipeline,
     separate as sep_mod,
     stem_midi as stem_midi_mod,
+    structure,
 )
 from ..agent import profile as profile_mod
 from . import versions
@@ -1198,6 +1199,7 @@ class StudioManager:
                     stems_fixed_public.insert(acc_pos, row_new)
                     seen_fixed.add(sid)
 
+        track = structure.read(Path(song["work_dir"])) if song.get("work_dir") else None
         return {
             "id": song["id"],
             "name": song.get("name"),
@@ -1207,7 +1209,7 @@ class StudioManager:
             "bpm": song.get("bpm"),
             "time_signature": song.get("time_signature") or "4/4",
             "pipeline": song.get("pipeline") or "audio",
-            "sections": song.get("sections") or [],
+            "sections": structure.sections(track) if track else song.get("sections") or [],
             "stems": stems_public,
             "stems_fixed": stems_fixed_public,
             "has_fixed_audio": has_fixed_audio,
@@ -1618,10 +1620,19 @@ class StudioManager:
             print(f"[studio] music_profile / chords init skipped: {exc}", flush=True)
         self._save_song(song)
 
-        job["status"] = "done"
-        job["stage"] = "ready"
-        job["progress"] = 100
-        job["message"] = "特征提取完成"
+        status = "特征提取完成"
+        if self.ops.extract_f0_notes is _default_extract_f0_notes and not (work_dir / "structure.json").exists():
+            job.update(progress=96, message="识别歌曲结构与伴奏切点…")
+            try:
+                track = structure.analyze(song, canon_wav, self._load_beat_grid(song), self.default_gpu)
+                if not job.get("cancelled"):
+                    structure.commit(work_dir, track, None)
+            except Exception as exc:
+                print(f"[studio] structure skipped: {exc}", flush=True)
+                status += "，结构识别未完成，可在伴奏编辑中重试"
+        if job.get("cancelled"):
+            raise _JobCancelled()
+        job.update(status="done", stage="ready", progress=100, message=status)
 
     def _do_analyze(self, job: Dict[str, Any]) -> None:
         song_id = job["song_id"]
@@ -3014,6 +3025,7 @@ class StudioManager:
             seg["display"] = arrange_mod.display_chord_label(str(seg.get("chord") or "N"))
         return {
             "beatGrid": bg,
+            "structure": structure.read(Path(song["work_dir"])),
             "chords": chords,
             "hasAccompaniment": arrange_mod.has_usable_backing(
                 self.accompaniment_path(song), self.active_vocals_path(song)
@@ -3101,6 +3113,32 @@ class StudioManager:
         os.replace(tmp, p)
         return payload
 
+    def start_structure(self, song_id: str, revision: Optional[str], audio_only: bool) -> str:
+        job = self._new_job("arrange_structure", song_id, stage="analyze")
+        job.update(revision=revision, audio_only=audio_only)
+        job["_task"] = asyncio.create_task(self._run_locked(job, self._do_structure))
+        return job["id"]
+
+    def _do_structure(self, job):
+        song = self.get_song(job["song_id"])
+        if not song:
+            raise RuntimeError("歌曲不存在")
+        work = Path(song["work_dir"])
+        if (structure.read(work) or {}).get("revision") != job["revision"]:
+            raise structure.RevisionConflict("结构已更新，请重新加载")
+        audio = work / "audio.wav"
+        if not audio.is_file():
+            audio = self.orig_vocals_path(song)
+        job.update(progress=25, message="SongFormer 全曲分析与乐句融合…")
+        track = structure.analyze(song, audio, self._load_beat_grid(song), self.default_gpu,
+                                  audio_only=job["audio_only"])
+        if job.get("cancelled"):
+            raise _JobCancelled()
+        structure.commit(work, track, job["revision"])
+        mode = "乐句融合" if track["mode"] == "fusion" else "仅音频，请确认段落标签"
+        job.update(status="done", stage="ready", progress=100,
+                   message=f"已识别 {len(track['segments'])} 段（{mode}）")
+
     def start_arrange_beats(self, song_id: str, *, input_kind: str = "auto") -> str:
         job = self._new_job("arrange_beats", song_id, stage="analyze")
         job["arrange_cfg"] = {"input_kind": input_kind}
@@ -3128,6 +3166,14 @@ class StudioManager:
         if bg.get("bpm") and not song.get("bpm_user_set"):
             song["bpm"] = float(bg["bpm"])
         prof = self.get_music_profile(song, rebuild=True)
+
+        track = structure.read(work)
+        if track and not track["manual"] and not job.get("cancelled"):
+            structure.align(track["segments"], track["duration"], bg)
+            try:
+                structure.commit(work, track, track["revision"])
+            except structure.RevisionConflict:
+                pass  # A simultaneous manual edit takes priority.
 
         # If user hasn't manually edited chords yet, re-align initial chords to new downbeats
         chords_path = work / "chords.json"
@@ -3224,6 +3270,7 @@ class StudioManager:
         start: Optional[float] = None,
         end: Optional[float] = None,
         use_prefix_context: bool = True,
+        structure_revision: Optional[str] = None,
         snap_to_bars: bool = True,
         steps: int = 50,
         seed: int = 42,
@@ -3234,6 +3281,7 @@ class StudioManager:
             "start": start,
             "end": end,
             "use_prefix_context": bool(use_prefix_context),
+            "structure_revision": structure_revision,
             "snap_to_bars": bool(snap_to_bars),
             "steps": int(steps),
             "seed": int(seed),
@@ -3262,6 +3310,19 @@ class StudioManager:
         job["progress"] = 32
         job["message"] = "运行 MIDI-SAG 生成高保真伴奏…"
         bg_path, chords_path = _arrange_timeline(song, tmp_dir, bg_path, chords_path)
+        if cfg.get("structure_revision"):
+            track = structure.read(work)
+            if not track or track["revision"] != cfg["structure_revision"]:
+                raise RuntimeError("歌曲结构已更新，请重新加载后再生成")
+            # Project only the reviewed music cuts into the temporary worker input.
+            mapped = _word_time_mapper(song, song.get("sentencesFixed") or [])
+            chords = json.loads(chords_path.read_text(encoding="utf-8"))
+            chords["sections"] = [
+                {"start": max(0.0, mapped(r["editStart"])) if i else 0.0, "label": r["label"]}
+                for i, r in enumerate(track["segments"])
+            ]
+            chords_path = tmp_dir / "guided_chords.json"
+            chords_path.write_text(json.dumps(chords), encoding="utf-8")
         return arrange_mod.generate_accompaniment_sag(
             vocals,
             bg_path,
@@ -3324,6 +3385,8 @@ class StudioManager:
                     "elapsed_s": res.elapsed_s,
                     "seed": cfg.get("seed"),
                     "use_prefix_context": cfg.get("use_prefix_context"),
+                    "structure_revision": cfg.get("structure_revision"),
+                    "sections": res.receipt.get("sections", []),
                     "windows": res.receipt.get("windows", []),
                 },
             )

@@ -154,3 +154,5 @@ bash envs/install.sh arrange
 python3 scripts/arrange_models.py download arrange
 bash envs/verify.sh arrange
 ```
+
+结构识别需要先安装 yingmusic 环境，再运行 `bash scripts/setup-songformer.sh`。
