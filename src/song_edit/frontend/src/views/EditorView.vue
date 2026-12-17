@@ -183,7 +183,8 @@ const activeStemMidiNotes = computed<MidiNote[]>(() => {
 })
 
 function midiHistoryKey(stemId: string): string {
-  return `${player.variant}:${stemId}`
+  const version = player.variant === 'fixed' ? currentRun.value : 'orig'
+  return `${version}:${stemId}`
 }
 
 const activeMidiDirty = computed(() => {
@@ -1453,6 +1454,7 @@ onUnmounted(() => {
               >
                 <span class="track-icon stem-icon" aria-hidden="true">∿</span>
                 <span class="track-title">{{ stemLabel(stem) }}</span>
+                <span v-if="stem.updated" class="stem-updated">已更新</span>
                 <i v-if="player.selectedStemId === stem.id" class="active-dot" aria-hidden="true"></i>
               </button>
               <p v-if="player.stemError" class="stem-error" role="status">{{ player.stemError }}</p>
@@ -1778,6 +1780,7 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .mixer-err { color: var(--danger); }
 .mixer-reset { margin-left: auto; padding: 1px 6px; min-height: 18px; font-size: 10px; border-radius: 4px; border: 1px solid #d4c9f5; background: #fff; color: #5144cc; }
 .stem-group { margin: 5px 0 0; border-top: 1px solid var(--line); padding-top: 6px; }
+.stem-updated { flex: none; color: #346960; background: #e1f4ee; font-size: 10px; padding: 2px 6px; border-radius: 5px; }
 .stem-group h3 { margin: 0 13px 2px; font-size: 11px; font-weight: 600; color: var(--text-dim); }
 .stem-icon { color: #5d4db3; background: #f1edfc; }
 .stems-empty, .stem-error { margin: 6px 13px; color: var(--text-dim); font-size: 11px; }

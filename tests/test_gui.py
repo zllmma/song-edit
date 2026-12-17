@@ -291,6 +291,7 @@ def _mock_ops() -> StudioOps:
 
     return StudioOps(
         separate_stems=separate_stems,
+        separate_instruments=lambda wav, dest, gpu: separate_stems(wav, dest, gpu),
         transcribe_stems_midi=transcribe_stems_midi,
         extract_lyrics=extract_lyrics,
         extract_f0_notes=extract_f0_notes,

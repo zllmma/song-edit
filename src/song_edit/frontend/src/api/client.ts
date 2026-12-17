@@ -607,7 +607,7 @@ function readAudioStems(raw: unknown): AudioStem[] {
   const stems = new Map<string, AudioStem>()
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue
-    const { id, kind, label, audio_url: audioUrl, has_midi: hasMidi, midi_url: midiUrl } = item as Record<string, unknown>
+    const { id, kind, label, audio_url: audioUrl, updated, has_midi: hasMidi, midi_url: midiUrl } = item as Record<string, unknown>
     if (typeof id !== 'string' || !id.trim() || typeof kind !== 'string' || !kind.trim()) continue
     if (typeof audioUrl !== 'string' || !audioUrl.trim()) continue
     try {
@@ -627,6 +627,7 @@ function readAudioStems(raw: unknown): AudioStem[] {
         kind: kind.trim(),
         label: typeof label === 'string' && label.trim() ? label.trim() : undefined,
         audioUrl: url.href,
+        updated: Boolean(updated),
         hasMidi: Boolean(hasMidi),
         midiUrl: resolvedMidiUrl,
       })
@@ -803,9 +804,10 @@ export async function fetchStemMidi(
   songId: string,
   stemId: string,
   variant: 'orig' | 'fixed' = 'orig',
+  version?: string,
 ): Promise<StemMidiData | null> {
   try {
-    const q = variant === 'fixed' ? '?variant=fixed' : ''
+    const q = variant === 'fixed' ? `?variant=fixed&v=${encodeURIComponent(version || 'orig')}` : ''
     return await request<StemMidiData>(
       songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi${q}`),
     )
@@ -903,8 +905,9 @@ export function stemMidiDownloadUrl(
   songId: string,
   stemId: string,
   variant: 'orig' | 'fixed' = 'orig',
+  version?: string,
 ): string {
-  const q = variant === 'fixed' ? '?variant=fixed' : ''
+  const q = variant === 'fixed' ? `?variant=fixed&v=${encodeURIComponent(version || 'orig')}` : ''
   return songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi/download${q}`)
 }
 

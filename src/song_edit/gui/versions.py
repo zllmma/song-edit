@@ -310,6 +310,11 @@ def activate_run(work_dir: Path, run_id: str) -> Dict[str, Any]:
         run_root = (work_dir / "repairs" / "runs" / rid).resolve()
         if fs_src.is_relative_to(run_root) and fs_src.is_dir():
             shutil.copytree(fs_src, fs_live)
+    elif arts.get("accompaniment"):
+        # 旧版本补算的分轨独立缓存，原始结果和 manifest 保持不变。
+        cache = work_dir / "repairs" / "runs" / _safe_run_id(run_id) / "derived_stems"
+        if (cache / "separation.json").is_file():
+            shutil.copytree(cache, fs_live)
     if arts.get("f0"):
         _atomic_copy(artifact_path(work_dir, run_id, arts["f0"]), work_dir / "f0_fixed.npy")
     if arts.get("mel_u8"):

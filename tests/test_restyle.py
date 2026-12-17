@@ -31,6 +31,31 @@ def _run(directory, kind, region=True, bad_output=False):
     (work / "chords.json").write_text('{"segments":[]}')
     manager = StudioManager(data_dir=directory, default_gpu=0)
 
+    def split(source, folder, *, gpu):
+        assert source.name == "accompaniment_fixed.wav"
+        files = {}
+        for inst in ("drums", "bass", "guitar", "piano", "other"):
+            files[inst] = folder / f"{inst}.wav"
+            shutil.copy2(source, files[inst])
+        return files
+
+    def transcribe(files, folder, gpu):
+        assert set(files) == {
+            "bass",
+            "drums",
+            "guitar",
+            "piano",
+            "other",
+            "accompaniment",
+        }
+        for inst in files:
+            (folder / f"{inst}.mid").write_bytes(b"new-midi")
+            (folder / f"{inst}.midi.json").write_text(
+                json.dumps({"stem_id": inst, "notes": []})
+            )
+
+    manager.ops.separate_instruments = split
+    manager.ops.transcribe_stems_midi = transcribe
     song = {"id": "song", "work_dir": str(work), "duration": 4.0, "stems": []}
     manager.songs["song"] = song
     if kind != "absent":
@@ -82,6 +107,30 @@ def _run(directory, kind, region=True, bad_output=False):
         assert np.array_equal(out[:sr], expected[:sr])
         assert np.array_equal(out[3 * sr :], expected[3 * sr :])
     assert manager.get_arrange_state("song")["hasAccompaniment"]
+    rows = manager.song_summary_payload(song)["stems_fixed"]
+    assert [s["kind"] for s in rows] == [
+        "drums",
+        "bass",
+        "guitar",
+        "piano",
+        "other",
+        "accompaniment",
+    ]
+    assert all(s["has_midi"] and s["updated"] for s in rows)
+    for sid in ("piano", "accompaniment"):
+        assert manager.get_stem_midi("song", sid, variant="fixed")["stem_id"] == sid
+        assert (
+            manager.stem_midi_download_path("song", sid, variant="fixed").read_bytes()
+            == b"new-midi"
+        )
+    assert (
+        manager.stem_file("song", "guitar", variant="fixed").read_bytes()
+        == (work / "accompaniment_fixed.wav").read_bytes()
+    )
+    manager.reset_to_original("song")
+    assert not (work / "fixed_stems").exists()
+    manager.activate_version("song", job["repair_run_id"])
+    assert manager.stem_file("song", "piano", variant="fixed").is_file()
 
 
 def test_route():
@@ -104,7 +153,81 @@ def test_silent_result():
         assert not list((Path(tmp) / "song/repairs/runs").glob("*"))
 
 
+def test_fixed_stem_history():
+    with tempfile.TemporaryDirectory() as tmp:
+        manager = StudioManager(data_dir=tmp, default_gpu=0)
+        work = Path(tmp) / "case"
+        orig = work / "stems"
+        orig.mkdir(parents=True)
+        for sid in ("vocals", "guitar", "accompaniment"):
+            sf.write(orig / f"{sid}.wav", np.full(44100, 0.01), 44100)
+            (orig / f"{sid}.midi.json").write_text('{"source":"original"}')
+            (orig / f"{sid}.mid").write_bytes(b"original")
+        song = {
+            "id": "case",
+            "work_dir": str(work),
+            "duration": 1.0,
+            "vocals_path": str(orig / "vocals.wav"),
+            "accompaniment_path": str(orig / "accompaniment.wav"),
+            "stems": manager._build_stems_meta(
+                "case", {p.stem: p for p in orig.glob("*.wav")}
+            ),
+        }
+        manager.songs["case"] = song
+        backing = work / "new.wav"
+        sf.write(backing, np.full(44100, 0.15), 44100)
+
+        def publish(name):
+            return manager._finalize_version(
+                song,
+                {"id": name},
+                operation="arrange",
+                summary=name,
+                edited_vocals=orig / "vocals.wav",
+                accompaniment_wav=backing,
+            )["run_id"]
+
+        def split(source, output, *, gpu):
+            shutil.copy2(source, output / "guitar.wav")
+            return {"guitar": output / "guitar.wav"}
+
+        manager.ops.separate_instruments = split
+        manager.ops.transcribe_stems_midi = lambda *args: {}
+        first = publish("first")
+        assert manager.get_stem_midi("case", "guitar", variant="fixed") is None
+        assert (
+            manager.stem_midi_download_path("case", "accompaniment", variant="fixed")
+            is None
+        )
+        assert manager.get_stem_midi("case", "guitar")["source"] == "original"
+        assert (
+            manager.stem_file("case", "guitar", variant="fixed").read_bytes()
+            == backing.read_bytes()
+        )
+        manager.ops.separate_instruments = lambda *args, **kwargs: {}
+        second = publish("second")
+        assert manager.stem_file("case", "guitar", variant="fixed") is None
+        assert [
+            item["id"] for item in manager.song_summary_payload(song)["stems_fixed"]
+        ] == ["vocals", "accompaniment"]
+        assert (
+            manager.stem_file("case", "accompaniment", variant="fixed").read_bytes()
+            == backing.read_bytes()
+        )
+        manager.activate_version("case", first)
+        assert (
+            manager.stem_file("case", "guitar", variant="fixed").read_bytes()
+            == backing.read_bytes()
+        )
+        manager.activate_version("case", second)
+        assert manager.stem_file("case", "guitar", variant="fixed") is None
+        assert (
+            manager.stem_file("case", "guitar", variant="orig") == orig / "guitar.wav"
+        )
+
+
 TESTS = [
+    ("修复版本切换与分轨失败时不回退原曲 MIDI 或乐器轨", test_fixed_stem_history),
     ("清唱、残音与局部空白先配器，已有伴奏直接润色", test_route),
     ("润色失败不发布中间版本", test_silent_result),
 ]

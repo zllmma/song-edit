@@ -86,6 +86,7 @@ export interface AudioStem {
   kind: string
   label?: string
   audioUrl: string
+  updated?: boolean
   hasMidi?: boolean
   midiUrl?: string
 }

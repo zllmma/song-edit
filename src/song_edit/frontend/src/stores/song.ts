@@ -635,7 +635,7 @@ export const useSongStore = defineStore('song', () => {
     stemMidiLoading.value = { ...stemMidiLoading.value, [key]: true }
     stemMidiError.value = { ...stemMidiError.value, [key]: '' }
     try {
-      const data = await fetchStemMidi(id, stemId, variant)
+      const data = await fetchStemMidi(id, stemId, variant, song.value?.accompVersion)
       if (!stillThis(token, id)) return null
       if (data) {
         stemMidiMap.value = { ...stemMidiMap.value, [key]: data }

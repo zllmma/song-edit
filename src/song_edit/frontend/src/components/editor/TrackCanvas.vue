@@ -480,7 +480,7 @@ const activeStemLabel = computed(() => {
 const activeMidiDownloadUrl = computed(() => {
   const s = activeStem.value
   if (!s || !song.songId || !isInstrumentalStem.value) return ''
-  return stemMidiDownloadUrl(song.songId, s.id, player.variant)
+  return stemMidiDownloadUrl(song.songId, s.id, player.variant, song.song?.accompVersion)
 })
 
 watch(
@@ -712,8 +712,9 @@ function drawMidiPianoRoll(
   const stem = activeStem.value
   if (!stem || contentH <= 0) return
   const midiData = activeStemMidi.value
-  const isLoading = Boolean(song.stemMidiLoading[stem.id])
-  const errMsg = song.stemMidiError[stem.id]
+  const midiKey = `${player.variant}:${stem.id}`
+  const isLoading = Boolean(song.stemMidiLoading[midiKey])
+  const errMsg = (song.stemMidiError[midiKey] ?? '')
   const now = -1
   const accent = STEM_COLORS[stem.kind.toLowerCase()] ?? '#514dc1'
 

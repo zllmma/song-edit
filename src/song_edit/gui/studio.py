@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_right
 import copy
+from contextlib import ExitStack
 import json
 import os
 import re
@@ -561,6 +562,7 @@ def _default_render_midi_accompaniment(
 
 @dataclass
 class StudioOps:
+    separate_instruments: Callable[..., Dict[str, Path]] = sep_mod.separate_instrumental_stems
     separate_stems: Callable[..., Dict[str, Path]] = _default_separate_stems
     transcribe_stems_midi: Callable[..., Dict[str, Path]] = _default_transcribe_stems_midi
     extract_lyrics: Callable[..., List[Dict[str, Any]]] = _default_extract_lyrics
@@ -814,6 +816,8 @@ class StudioManager:
             fixed_cand = work / "fixed_stems" / f"{sid}.wav"
             if fixed_cand.is_file():
                 return fixed_cand
+            if (fixed_cand.parent / "separation.json").is_file():
+                return None  # 新伴奏是完整替换，不能从原曲补入旧轨。
         for item in song.get("stems") or []:
             if item.get("id") == sid and item.get("path"):
                 p = Path(item["path"])
@@ -821,53 +825,46 @@ class StudioManager:
                     return p
         return None
 
+    def _midi_source(self, song_id: str, stem_id: str, variant: str) -> Optional[Tuple[Path, Path]]:
+        """从同一版本选取音频和转录缓存，保留手工 MIDI 覆盖。"""
+        if stem_id.lower() in ("vocals", "vocal"):
+            return None
+        wav = self.stem_file(song_id, stem_id, variant=variant)
+        if wav is None:
+            return None
+        if variant.strip().lower() == "fixed":
+            work = Path(self.songs[song_id]["work_dir"])
+            fixed = work / "fixed_stems"
+            if (wav.parent == fixed or wav == work / "accompaniment_fixed.wav"
+                    or stem_midi_mod.midi_json_path(fixed, stem_id).is_file()):
+                return wav, fixed
+        return wav, wav.parent
+
     def get_stem_midi(self, song_id: str, stem_id: str, *, variant: str = "orig") -> Optional[Dict[str, Any]]:
-        """读取指定非人声分轨的 MIDI 数据；variant=fixed 时优先读取修后分轨 MIDI。"""
-        if str(stem_id).lower() in ("vocals", "vocal"):
+        source = self._midi_source(song_id, stem_id, variant)
+        if source is None:
             return None
-        song = self.get_song(song_id)
-        if song is None:
-            return None
-        v = str(variant or "orig").strip().lower()
-        work = Path(song["work_dir"])
-        if v == "fixed":
-            fixed_dir = work / "fixed_stems"
-            cached_fixed = stem_midi_mod.load_stem_midi(fixed_dir, stem_id)
-            if cached_fixed is not None:
-                return cached_fixed
-        wav_path = self.stem_file(song_id, stem_id, variant="orig")
-        if wav_path is None:
-            return None
-        stems_dir = wav_path.parent
-        cached = stem_midi_mod.load_stem_midi(stems_dir, stem_id)
-        if cached is not None:
-            return cached
-        try:
-            self.ops.transcribe_stems_midi({stem_id: wav_path}, stems_dir, self.default_gpu)
-        except Exception as exc:
-            print(f"[studio] on-demand stem midi failed for {stem_id}: {exc}", flush=True)
-            return None
-        return stem_midi_mod.load_stem_midi(stems_dir, stem_id)
+        wav, directory = source
+        data = stem_midi_mod.load_stem_midi(directory, stem_id)
+        if data is None:
+            try:
+                self.ops.transcribe_stems_midi({stem_id: wav}, directory, self.default_gpu)
+            except Exception as exc:
+                print(f"[studio] on-demand stem midi failed for {stem_id}: {exc}", flush=True)
+                return None
+            data = stem_midi_mod.load_stem_midi(directory, stem_id)
+        if data is not None:
+            data["midi_path"] = str(stem_midi_mod.midi_file_path(directory, stem_id))
+        return data
 
     def stem_midi_download_path(self, song_id: str, stem_id: str, *, variant: str = "orig") -> Optional[Path]:
-        song = self.get_song(song_id)
-        if song is None:
+        source = self._midi_source(song_id, stem_id, variant)
+        if source is None:
             return None
-        v = str(variant or "orig").strip().lower()
-        work = Path(song["work_dir"])
-        if v == "fixed":
-            fixed_mid = stem_midi_mod.midi_file_path(work / "fixed_stems", stem_id)
-            if fixed_mid.is_file():
-                return fixed_mid
-        wav_path = self.stem_file(song_id, stem_id, variant="orig")
-        if wav_path is None:
-            return None
-        mid_path = stem_midi_mod.midi_file_path(wav_path.parent, stem_id)
-        if mid_path.is_file():
-            return mid_path
-        if self.get_stem_midi(song_id, stem_id, variant=v) is not None and mid_path.is_file():
-            return mid_path
-        return None
+        mid = stem_midi_mod.midi_file_path(source[1], stem_id)
+        if not mid.is_file():
+            self.get_stem_midi(song_id, stem_id, variant=variant)
+        return mid if mid.is_file() else None
 
     def active_vocals_path(self, song: Dict[str, Any]) -> Path:
         work = Path(song["work_dir"])
@@ -1144,60 +1141,48 @@ class StudioManager:
         fixed_stems_dir = work / "fixed_stems"
         stems_fixed_public: List[Dict[str, Any]] = []
         if has_fixed_audio:
-            seen_fixed: set[str] = set()
-            for item in stems_public:
-                sid = str(item["id"])
+            # MIDI 叠加只覆盖部分轨。重新分离的伴奏则只列出本次实际产出的乐器。
+            separated = (fixed_stems_dir / "separation.json").is_file()
+            fixed_files = {p.stem: p for p in fixed_stems_dir.glob("*.wav")}
+            rows = {
+                str(item["id"]): item for item in stems_public
+                if not separated or item["kind"].lower() in ("vocals", "vocal", "accompaniment")
+            }
+            if acc_ver != "orig":
+                rows.setdefault("accompaniment", {"id": "accompaniment", "kind": "accompaniment", "label": "伴奏"})
+            for item in self._build_stems_meta(song["id"], fixed_files):
+                sid = item["id"]
+                if sid in ("vocals", "vocal", "accompaniment"):
+                    continue
+                if item["label"] == sid:
+                    item["label"] = (midi_synth.INSTRUMENTS.get(sid) or {}).get("label") or sid
+                rows.setdefault(sid, item)
+
+            for sid, item in rows.items():
                 kind = str(item["kind"])
                 is_vocal = kind.lower() in ("vocals", "vocal")
-                fs_wav = fixed_stems_dir / f"{sid}.wav"
                 if is_vocal:
                     ver_tag = voc_ver
                 elif kind.lower() == "accompaniment":
                     ver_tag = acc_ver
-                elif fs_wav.is_file():
-                    ver_tag = str(fs_wav.stat().st_mtime_ns)
+                elif sid in fixed_files:
+                    ver_tag = str(fixed_files[sid].stat().st_mtime_ns)
                 else:
                     ver_tag = "orig"
-                has_midi_f = (not is_vocal) and (
-                    bool(item.get("has_midi"))
-                    or stem_midi_mod.midi_json_path(fixed_stems_dir, sid).is_file()
-                )
-                row_f: Dict[str, Any] = {
-                    "id": sid,
-                    "kind": kind,
-                    "label": item.get("label"),
-                    "audio_url": f"/api/songs/{song['id']}/stems/{sid}?variant=fixed&v={ver_tag}",
-                    "has_midi": has_midi_f,
+                url = f"/api/songs/{song['id']}/stems/{sid}"
+                row = {
+                    "id": sid, "kind": kind, "label": item.get("label"),
+                    "audio_url": f"{url}?variant=fixed&v={ver_tag}",
+                    "has_midi": False,
+                    "updated": not is_vocal and ver_tag != "orig",
                 }
                 if not is_vocal:
-                    row_f["midi_url"] = f"/api/songs/{song['id']}/stems/{sid}/midi?variant=fixed"
-                stems_fixed_public.append(row_f)
-                seen_fixed.add(sid)
-
-            # 叠加/替换产生的新乐器分轨（如 strings / epiano / eguitar_clean / eguitar_dist）
-            if fixed_stems_dir.is_dir():
-                for wp in sorted(fixed_stems_dir.glob("*.wav")):
-                    sid = wp.stem
-                    if sid in seen_fixed or sid.lower() in ("vocals", "vocal", "accompaniment"):
-                        continue
-                    inst_meta = midi_synth.INSTRUMENTS.get(sid) or {}
-                    label = str(inst_meta.get("label") or sid)
-                    ver_tag = str(wp.stat().st_mtime_ns)
-                    row_new: Dict[str, Any] = {
-                        "id": sid,
-                        "kind": sid,
-                        "label": label,
-                        "audio_url": f"/api/songs/{song['id']}/stems/{sid}?variant=fixed&v={ver_tag}",
-                        "has_midi": stem_midi_mod.midi_json_path(fixed_stems_dir, sid).is_file(),
-                        "midi_url": f"/api/songs/{song['id']}/stems/{sid}/midi?variant=fixed",
-                    }
-                    # 插在「伴奏」总轨之前，更符合 DAW 习惯
-                    acc_pos = next(
-                        (i for i, x in enumerate(stems_fixed_public) if str(x.get("kind") or "").lower() == "accompaniment"),
-                        len(stems_fixed_public),
+                    row["has_midi"] = stem_midi_mod.midi_json_path(fixed_stems_dir, sid).is_file() or (
+                        ver_tag == "orig" and bool(item.get("has_midi"))
                     )
-                    stems_fixed_public.insert(acc_pos, row_new)
-                    seen_fixed.add(sid)
+                    row["midi_url"] = f"{url}/midi?variant=fixed&v={ver_tag}"
+                stems_fixed_public.append(row)
+            stems_fixed_public.sort(key=lambda row: row["kind"] == "accompaniment")
 
         track = structure.read(Path(song["work_dir"])) if song.get("work_dir") else None
         return {
@@ -1485,6 +1470,8 @@ class StudioManager:
                 self._gpu_holder = f"{job['kind']}:{job['song_id']}"
                 try:
                     await asyncio.to_thread(fn, job)
+                    if job.get("stem_warning"):
+                        job["message"] += " · " + job["stem_warning"]
                 finally:
                     self._gpu_holder = None
         except (asyncio.CancelledError, _JobCancelled):
@@ -1670,6 +1657,42 @@ class StudioManager:
         job["progress"] = 100
         job["message"] = f"检出 {len(issues)} 处标注"
 
+    def _split_backing(self, job: Dict[str, Any], backing: Path, output: Path) -> None:
+        """只从最终伴奏提取乐器和总轨 MIDI，永不覆盖用户的人声或原始分轨。"""
+        job.update(progress=87, message="正在分离新伴奏的鼓组、贝斯、吉他、钢琴和其他乐器…")
+        gpu = arrange_mod.pick_best_gpu(self.default_gpu)
+        instruments: Dict[str, Path] = {}
+        try:
+            result = self.ops.separate_instruments(backing, output, gpu=gpu)
+            ref = sf.info(backing)
+            for sid in ("drums", "bass", "guitar", "piano", "other"):
+                path = output / f"{sid}.wav"
+                if sid in result and path.is_file():
+                    info = sf.info(path)
+                    if info.frames == ref.frames and info.samplerate == ref.samplerate:
+                        instruments[sid] = path
+        except Exception as exc:
+            print(f"[studio] 伴奏分轨失败：{exc}", flush=True)
+        # 即使分离失败也保留伴奏总轨，禁止用原始音频冒充新分轨。
+        for path in output.glob("*.wav"):
+            if path.stem not in instruments:
+                path.unlink()
+        (output / "separation.json").write_text(
+            json.dumps({"instruments": list(instruments)}), encoding="utf-8",
+        )
+        if job.get("cancelled"):
+            raise _JobCancelled()
+        job.update(progress=94, message="正在转录新伴奏及乐器分轨 MIDI…")
+        try:
+            self.ops.transcribe_stems_midi({**instruments, "accompaniment": backing}, output, gpu)
+        except Exception as exc:
+            print(f"[studio] 新伴奏 MIDI 转录失败：{exc}", flush=True)
+        if len(instruments) < 5:
+            job["stem_warning"] = "部分乐器分轨未能生成，已保留伴奏总轨"
+        if job.get("cancelled"):
+            raise _JobCancelled()
+        job.update(progress=98, message="保存伴奏和乐器分轨…")
+
     def _finalize_version(
         self,
         song: Dict[str, Any],
@@ -1701,53 +1724,61 @@ class StudioManager:
         elif (work_dir / "accompaniment_fixed.wav").is_file():
             snapshot_accomp = work_dir / "accompaniment_fixed.wav"
 
-        snapshot_fixed_stems: Optional[Path] = None
-        if fixed_stems_dir is not None and fixed_stems_dir.is_dir():
-            snapshot_fixed_stems = fixed_stems_dir
-        elif (work_dir / "fixed_stems").is_dir():
-            snapshot_fixed_stems = work_dir / "fixed_stems"
+        with ExitStack() as stack:
+            snapshot_fixed_stems: Optional[Path] = None
+            if fixed_stems_dir is not None and fixed_stems_dir.is_dir():
+                snapshot_fixed_stems = fixed_stems_dir
+            elif accompaniment_wav is not None and snapshot_accomp is not None:
+                snapshot_fixed_stems = Path(stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix=".split-", dir=work_dir)
+                ))
+                self._split_backing(job, snapshot_accomp, snapshot_fixed_stems)
+                if job.get("stem_warning"):
+                    summary += " · " + job["stem_warning"]
+            elif (work_dir / "fixed_stems").is_dir():
+                snapshot_fixed_stems = work_dir / "fixed_stems"
 
-        # 重算展示 Mel（基于人声轨）
-        mel_fixed = beautify.write_fixed_mel(work_dir, edited_vocals, regions) if regions else None
+            # 重算展示 Mel（基于人声轨）
+            mel_fixed = beautify.write_fixed_mel(work_dir, edited_vocals, regions) if regions else None
 
-        # 更新内存中歌状态
-        hop = float((song.get("f0Orig") or {}).get("hopSec") or beautify.HOP_SEC)
-        if f0_fixed_path is not None and f0_fixed_path.is_file():
-            hz = np.load(f0_fixed_path, allow_pickle=False).astype(float).tolist()
-            song["f0Fixed"] = {"hopSec": hop, "hz": hz}
-        if mel_fixed is not None:
-            song["melFixed"] = mel_fixed
-        if sentences_fixed:
-            song["sentencesFixed"] = sentences_fixed
+            # 更新内存中歌状态
+            hop = float((song.get("f0Orig") or {}).get("hopSec") or beautify.HOP_SEC)
+            if f0_fixed_path is not None and f0_fixed_path.is_file():
+                hz = np.load(f0_fixed_path, allow_pickle=False).astype(float).tolist()
+                song["f0Fixed"] = {"hopSec": hop, "hz": hz}
+            if mel_fixed is not None:
+                song["melFixed"] = mel_fixed
+            if sentences_fixed:
+                song["sentencesFixed"] = sentences_fixed
 
-        editor_payload = {
-            "sentences": song.get("sentencesOrig") or song.get("sentences") or [],
-            "sentencesOrig": song.get("sentencesOrig") or song.get("sentences") or [],
-            "sentencesFixed": song.get("sentencesFixed") or [],
-            "notes": song.get("notes") or [],
-            "duration": song.get("duration"),
-            "issues": song.get("issues") or [],
-        }
+            editor_payload = {
+                "sentences": song.get("sentencesOrig") or song.get("sentences") or [],
+                "sentencesOrig": song.get("sentencesOrig") or song.get("sentences") or [],
+                "sentencesFixed": song.get("sentencesFixed") or [],
+                "notes": song.get("notes") or [],
+                "duration": song.get("duration"),
+                "issues": song.get("issues") or [],
+            }
 
-        manifest = versions.publish_version(
-            work_dir,
-            song["id"],
-            job["id"],
-            operation=operation,
-            summary=summary,
-            audio_wav=audio_override,
-            vocals_wav=edited_vocals,
-            accompaniment_wav=snapshot_accomp,
-            fixed_stems_dir=snapshot_fixed_stems,
-            f0_npy=f0_fixed_path,
-            mel_u8=mel_fixed,
-            editor_payload=editor_payload,
-            issue_ids=issue_ids,
-            type_counts=type_counts,
-            regions=regions,
-            duration_ms=int((time.perf_counter() - t0) * 1000),
-            extra_meta=extra_meta,
-        )
+            manifest = versions.publish_version(
+                work_dir,
+                song["id"],
+                job["id"],
+                operation=operation,
+                summary=summary,
+                audio_wav=audio_override,
+                vocals_wav=edited_vocals,
+                accompaniment_wav=snapshot_accomp,
+                fixed_stems_dir=snapshot_fixed_stems,
+                f0_npy=f0_fixed_path,
+                mel_u8=mel_fixed,
+                editor_payload=editor_payload,
+                issue_ids=issue_ids,
+                type_counts=type_counts,
+                regions=regions,
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+                extra_meta=extra_meta,
+            )
         song["repair_run_id"] = manifest["run_id"]
         self._save_song(song)
         job["repair_run_id"] = manifest["run_id"]
