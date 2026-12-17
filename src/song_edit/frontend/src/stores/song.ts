@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { issueBucket, type Issue, type IssueCategory, type MelSpec, type MidiNote, type SongData, type StemMidiData } from '@/api/types'
 import { mergeTimeRanges } from '@/utils/f0Compare'
 import { mergeSentencesForDisplay } from '@/utils/lyrics'
+import { hasLegacyWordRhythmIssues, isWordRhythmType } from '@/utils/rhythmIssue'
 import { buildMockSong } from '@/api/mock'
 import {
   audioUrl,
@@ -31,6 +32,7 @@ import {
 } from '@/api/client'
 
 export type PipelineStage = 'idle' | 'align' | 'detect' | 'analyze' | 'fix' | 'ready'
+export type RhythmStaleReason = 'beats_recomputed' | 'legacy_ioi' | null
 
 export const useSongStore = defineStore('song', () => {
   const song = ref<SongData | null>(null)
@@ -53,6 +55,8 @@ export const useSongStore = defineStore('song', () => {
   const stemMidiError = ref<Record<string, string>>({})
   const editedRegions = ref<Array<[number, number]>>([])
   const hasVocalEdits = ref(false)
+  const beatsRecomputedAfterAnalyze = ref(false)
+  const measuredBeats = ref<number[]>([])
   let loadGen = 0
 
   const openCount = computed(() => issues.value.filter((i) => !i.fixed).length)
@@ -60,6 +64,45 @@ export const useSongStore = defineStore('song', () => {
   const highCount = computed(
     () => issues.value.filter((i) => !i.fixed && i.severity === 'high').length,
   )
+  const rhythmStaleReason = computed<RhythmStaleReason>(() => {
+    if (!issues.value.some((issue) => isWordRhythmType(issue.type))) return null
+    if (beatsRecomputedAfterAnalyze.value) {
+      return 'beats_recomputed'
+    }
+    const beats = measuredBeats.value
+    if (beats.length && issues.value.some(({ meta }) => {
+      if (meta?.rhythm_source !== 'beat_this_dbn' || !meta.beat_interval || meta.beat_index == null) return false
+      const i = meta.beat_index
+      return beats[i] !== meta.beat_interval[0] || beats[i + 1] !== meta.beat_interval[1]
+    })) return 'beats_recomputed'
+    if (beats.length && hasLegacyWordRhythmIssues(issues.value)) {
+      return 'legacy_ioi'
+    }
+    return null
+  })
+  const rhythmStaleMessage = computed(() => {
+    if (rhythmStaleReason.value === 'beats_recomputed') {
+      return '拍点已更新，现有节奏/抢拖拍提示基于旧拍点，可能已过期（未自动重跑）。'
+    }
+    if (rhythmStaleReason.value === 'legacy_ioi') {
+      return '已有实测拍点，建议重新检测抢拍和拖拍。'
+    }
+    return ''
+  })
+
+  function markBeatsRecomputed() {
+    if (analyzed.value || issues.value.length > 0) {
+      beatsRecomputedAfterAnalyze.value = true
+    }
+  }
+
+  function clearBeatsRecomputed() {
+    beatsRecomputedAfterAnalyze.value = false
+  }
+
+  function setMeasuredBeats(beats: number[]) {
+    measuredBeats.value = beats
+  }
 
   const displaySentences = computed(() => mergeSentencesForDisplay(song.value?.sentences ?? []))
 
@@ -150,7 +193,8 @@ export const useSongStore = defineStore('song', () => {
   }
 
   function attachIssues(list: Issue[]) {
-    issues.value = list
+    // 仅隐藏逐字抢拖拍建议，保留句子快慢提示和后端原始检测数据。
+    issues.value = list.filter((issue) => !isWordRhythmType(issue.type))
   }
 
   /** 离开编辑器：丢掉当前歌的特征，避免波形/F0/Mel 一直占着。 */
@@ -173,6 +217,8 @@ export const useSongStore = defineStore('song', () => {
     stemMidiError.value = {}
     editedRegions.value = []
     hasVocalEdits.value = false
+    beatsRecomputedAfterAnalyze.value = false
+    measuredBeats.value = []
   }
 
   function stale(token: number) {
@@ -197,6 +243,8 @@ export const useSongStore = defineStore('song', () => {
       stemMidiError.value = {}
       editedRegions.value = []
       hasVocalEdits.value = false
+      beatsRecomputedAfterAnalyze.value = false
+      measuredBeats.value = []
     }
     songId.value = id
     lastError.value = null
@@ -222,6 +270,8 @@ export const useSongStore = defineStore('song', () => {
     attachSong(built.song)
     issues.value = []
     analyzed.value = false
+    beatsRecomputedAfterAnalyze.value = false
+    measuredBeats.value = []
     audioOrigUrl.value = null
     audioFixedUrl.value = null
     audioFixedAccompUrl.value = null
@@ -249,7 +299,7 @@ export const useSongStore = defineStore('song', () => {
       const list = await fetchIssues(id)
       if (stale(token)) return
       attachIssues(list)
-      analyzed.value = issues.value.length > 0
+      analyzed.value = list.length > 0
       if (song.value && currentRunId) {
         const nextMel = await fetchMel(id, 'fixed', currentRunId)
         if (stale(token) || !song.value) return
@@ -315,6 +365,8 @@ export const useSongStore = defineStore('song', () => {
     if (stale(token)) return
     issues.value = []
     analyzed.value = false
+    beatsRecomputedAfterAnalyze.value = false
+    measuredBeats.value = []
     if (hasFile) {
       const hasAcc = (song.value?.stems ?? []).some((s) => s.kind.toLowerCase() === 'accompaniment')
       audioOrigUrl.value = audioUrl(id, 'orig')
@@ -328,6 +380,8 @@ export const useSongStore = defineStore('song', () => {
       stemMidiError.value = {}
       editedRegions.value = []
       hasVocalEdits.value = false
+      beatsRecomputedAfterAnalyze.value = false
+      measuredBeats.value = []
     }
     stage.value = 'ready'
     progress.value = 100
@@ -395,6 +449,7 @@ export const useSongStore = defineStore('song', () => {
         attachIssues(await fetchIssues(id))
         if (!stillThis(token, id)) return
         analyzed.value = true
+        beatsRecomputedAfterAnalyze.value = false
         if (song.value) {
           const nextF0 = await fetchF0(id, 'fixed')
           if (!stillThis(token, id) || !song.value) return
@@ -420,8 +475,9 @@ export const useSongStore = defineStore('song', () => {
       }
       return
     }
-    issues.value = buildMockSong().issues.map((i) => ({ ...i, fixed: false }))
+    attachIssues(buildMockSong().issues.map((i) => ({ ...i, fixed: false })))
     analyzed.value = true
+    beatsRecomputedAfterAnalyze.value = false
     stage.value = 'ready'
     progress.value = 100
     message.value = '分析完成'
@@ -685,6 +741,12 @@ export const useSongStore = defineStore('song', () => {
     stemMidiError,
     editedRegions,
     hasVocalEdits,
+    beatsRecomputedAfterAnalyze,
+    rhythmStaleReason,
+    rhythmStaleMessage,
+    markBeatsRecomputed,
+    clearBeatsRecomputed,
+    setMeasuredBeats,
     getStemMidi,
     ensureStemMidi,
     setStemMidiNotes,

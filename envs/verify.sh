@@ -9,19 +9,17 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 check_env() {
   local name="$1" dir="$ENVS_ROOT/$1"
   if [ ! -x "$dir/.venv/bin/python" ]; then
-    printf '%-11s %s\n' "$name" "跳过：venv 不存在（envs/install.sh $name）"
-    return 0
+    printf '%-11s %s\n' "$name" "失败：venv 不存在（envs/install.sh $name）"
+    return 1
   fi
   (
-    DEFAULT_GPU=""
     SMOKE_IMPORTS=()
-    # shellcheck disable=SC1090
-    source "$dir/env.conf"
+    load_env "$name"
     if [ -n "${DEFAULT_GPU:-}" ]; then
       export CUDA_VISIBLE_DEVICES="$DEFAULT_GPU"
     fi
-    export SMOKE_IMPORTS
-    SMOKE_IMPORTS="$(IFS=,; echo "${SMOKE_IMPORTS[*]:-}")"
+    cd "$REPO_ROOT" || exit 1
+    export VERIFY_IMPORTS="$(IFS=,; echo "${SMOKE_IMPORTS[*]:-}")"
 
     printf '%-11s ' "$name"
     "$dir/.venv/bin/python" - <<'PY' 2>&1 | tr '\n' ' '
@@ -34,7 +32,7 @@ try:
     import torch
 except ModuleNotFoundError:
     print("| torch 未安装（venv 还是空的，跑 install.sh）")
-    sys.exit(0)
+    sys.exit(1)
 except Exception as e:                                    # noqa: BLE001
     print(f"| torch import 失败: {type(e).__name__}: {e}")
     sys.exit(1)
@@ -46,16 +44,19 @@ if torch.cuda.is_available():
 else:
     print("| CUDA 不可用")
 
-mods = [m for m in os.environ.get("SMOKE_IMPORTS", "").split(",") if m]
+mods = [m for m in os.environ["VERIFY_IMPORTS"].split(",") if m]
 bad = []
 for m in mods:
     try:
         __import__(m)
     except Exception as e:                                # noqa: BLE001
-        bad.append(f"{m}[{type(e).__name__}]")
+        bad.append(f"{m}[{type(e).__name__}: {e}]")
 print("| smoke 全部通过" if not bad else "| smoke 失败: " + " ".join(bad))
+sys.exit(bool(bad))
 PY
+    rc=$?
     echo
+    exit "$rc"
   )
 }
 
@@ -65,6 +66,8 @@ if [ ${#TARGETS[@]} -eq 0 ]; then
 fi
 
 echo "== env 验收 =="
+result=0
 for e in "${TARGETS[@]}"; do
-  check_env "$e"
+  check_env "$e" || result=1
 done
+exit "$result"

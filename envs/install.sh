@@ -22,6 +22,10 @@ done
 
 [ ${#TARGET[@]} -eq 1 ] || die "需要且只需要一个 env 名"
 
+if [ "${DRY_RUN:-0}" = 1 ] && [ "${FORCE_RECREATE:-0}" = 1 ]; then
+  die "--dry-run 和 --force 不能同时使用，未更改环境"
+fi
+
 load_env "${TARGET[0]}"
 log "===== $ENV_NAME: ${ENV_DESCRIPTION:-无描述} ====="
 log "Python $PYTHON_VERSION | GPU 默认 = ${DEFAULT_GPU:-未绑定} | 需要编译 = $NEEDS_CUDA_BUILD"

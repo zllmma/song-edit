@@ -70,11 +70,14 @@ prepare_cuda() {
 }
 
 create_venv() {
+  if [ -L "$VENV" ] && [ "${FORCE_RECREATE:-0}" != "1" ] && [ "${DRY_RUN:-0}" != "1" ]; then
+    die "$VENV 是软链接，避免写入其他环境。确认要换成独立环境后，用 --force 只替换链接。"
+  fi
   if [ -x "$VENV_PY" ] && [ "${FORCE_RECREATE:-0}" != "1" ]; then
     log "venv 已存在，跳过创建（--force 可重建）"
     return 0
   fi
-  if [ "${FORCE_RECREATE:-0}" = "1" ] && [ -d "$VENV" ]; then
+  if [ "${FORCE_RECREATE:-0}" = "1" ] && { [ -d "$VENV" ] || [ -L "$VENV" ]; }; then
     warn "--force: 删除旧 venv $VENV"
     rm -rf "$VENV"
   fi

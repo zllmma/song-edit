@@ -7,7 +7,7 @@
       1) 音高：pitch_center+pitch_drift (apply_pitch_controls + build_pitch_control_note_predictions)
       2) 技巧：note_vibrato_control (分类+规则度门控) + apply_glissando_to_control_f0 (滑音平滑度门控) + 长音漂移
       3) 音质：note_breathe_control (气口) + sibilance_a_control/note_sibilance_control (齿音) + note_onset_control (起音能量)
-      4) 节奏：quantize_note_boundaries (IOI 网格推断 + Silence Align) + detect_repeated_phrase_duration_scales (重复句快慢)
+      4) 节奏：Beat This! 实测网格，回退 quantize_note_boundaries (IOI 网格推断 + Silence Align) + detect_repeated_phrase_duration_scales (重复句快慢)
   - fix:     严格按用户勾选的 issues 子集，调用对应原生修复器（NSF-HiFiGAN / 波形控制 / WSOLA）局部修复并拼回
 """
 from __future__ import annotations
@@ -25,6 +25,16 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import soundfile as sf
+
+if __package__:
+    from .rhythm_grid import beat_targets, load_beats
+else:
+    # 直接执行或由 importlib 按文件加载时均从同一 Worker 目录解析。
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from rhythm_grid import beat_targets, load_beats
+    finally:
+        sys.path.pop(0)
 
 SAMPLE_RATE = 44100
 HOP_SIZE = 512
@@ -1066,53 +1076,76 @@ def cmd_detect(args: argparse.Namespace) -> int:
     # ------------------------------------------------------------------
     if item is not None and item.get("notes"):
         try:
-            rctx = _build_rhythm_context(item["item_name"], bpm_used, duration, msqp)
-            r_args = _rhythm_args_namespace()
-            _, r_report = msqp.quantize_note_boundaries(
-                item,
-                rctx,
-                r_args,
-                wav_path=wav_path,
-                sr=sr,
-                f0_path=f0_path,
-            )
-            grid_step = float(r_report.get("grid_note_duration_sec") or (60.0 / bpm_used / 4.0))
-            # 如果用户未显式指定 BPM，可用推断的 16 分音符网格步长反推更准确 BPM
-            if args.bpm is None and 0.06 <= grid_step <= 0.35:
-                inferred_bpm = 60.0 / (grid_step * 4.0)
-                while inferred_bpm < 70.0:
-                    inferred_bpm *= 2.0
-                while inferred_bpm > 160.0:
-                    inferred_bpm /= 2.0
-                bpm_used = round(float(inferred_bpm), 1)
+            beats = load_beats(work_dir, duration)
+            note_rows = item["notes"]
+            if beats is not None:
+                if args.bpm is None:
+                    bpm_used = round(60.0 / float(np.median(np.diff(beats))), 2)
+                targets = beat_targets(note_rows, beats)
+                stats = {"engine": "beat_this_dbn", "beats": len(beats)}
+            else:
+                rctx = _build_rhythm_context(item["item_name"], bpm_used, duration, msqp)
+                r_args = _rhythm_args_namespace()
+                _, r_report = msqp.quantize_note_boundaries(
+                    item,
+                    rctx,
+                    r_args,
+                    wav_path=wav_path,
+                    sr=sr,
+                    f0_path=f0_path,
+                )
+                grid_step = float(r_report.get("grid_note_duration_sec") or (60.0 / bpm_used / 4.0))
+                # 如果用户未显式指定 BPM，可用推断的 16 分音符网格步长反推更准确 BPM
+                if args.bpm is None and 0.06 <= grid_step <= 0.35:
+                    inferred_bpm = 60.0 / (grid_step * 4.0)
+                    while inferred_bpm < 70.0:
+                        inferred_bpm *= 2.0
+                    while inferred_bpm > 160.0:
+                        inferred_bpm /= 2.0
+                    bpm_used = round(float(inferred_bpm), 1)
 
-            before_iv = r_report.get("note_audio_intervals_before") or []
-            after_iv = r_report.get("note_audio_intervals_after") or []
-            elems_before = r_report.get("rhythm_elements_before") or []
-            # note_index -> 关联的 boundary_indices（前边界=element_index-1，后边界=element_index）
-            note_to_bidx: Dict[int, List[int]] = {}
-            for el in elems_before:
-                ni = el.get("note_index")
-                ei = el.get("element_index")
-                if ni is not None and ei is not None:
-                    bidxs = [int(ei)]
-                    if int(ei) - 1 >= 1:
-                        bidxs.insert(0, int(ei) - 1)
-                    note_to_bidx[int(ni)] = bidxs
+                before_iv = r_report.get("note_audio_intervals_before") or []
+                after_iv = r_report.get("note_audio_intervals_after") or []
+                elems_before = r_report.get("rhythm_elements_before") or []
+                # note_index -> 关联的 boundary_indices（前边界=element_index-1，后边界=element_index）
+                note_to_bidx: Dict[int, List[int]] = {}
+                for el in elems_before:
+                    ni = el.get("note_index")
+                    ei = el.get("element_index")
+                    if ni is not None and ei is not None:
+                        bidxs = [int(ei)]
+                        if int(ei) - 1 >= 1:
+                            bidxs.insert(0, int(ei) - 1)
+                        note_to_bidx[int(ni)] = bidxs
+
+                targets = [
+                    dict(index=i, start=float(before[0]), end=float(before[1]),
+                         target=float(after[0]), target_end=float(after[1]),
+                         meta={"rhythm_source": "ioi"})
+                    for i, (before, after) in enumerate(zip(before_iv, after_iv))
+                ]
+                stats = {"engine": "native_quantize_note_boundaries", "status": r_report.get("status"),
+                         "grid_step_ms": round(grid_step * 1000, 2),
+                         "modified_boundaries": int(r_report.get("num_modified_boundaries") or 0)}
 
             rhythm_note_cnt = 0
-            note_rows = item.get("notes") or []
-            for idx, (b_pair, a_pair) in enumerate(zip(before_iv, after_iv)):
-                b0, b1 = float(b_pair[0]), float(b_pair[1])
-                a0, a1 = float(a_pair[0]), float(a_pair[1])
+            for row in targets:
+                idx = row["index"]
+                b0, b1 = row["start"], row["end"]
+                a0, a1 = row["target"], row["target_end"]
                 # err_ms < 0 表示原唱比网格早（抢拍），> 0 表示原唱比网格晚（拖拍）
                 err_ms = (b0 - a0) * 1000.0
-                if abs(err_ms) < 35.0:
+                if abs(err_ms) < 35.0 - 1e-8:
                     continue
                 itype = "节奏抢拍" if err_ms < 0 else "节奏拖拍"
                 label = _word_label_for(b0, b1, sentences)
                 prefix = f"「{label}」" if label else ""
                 ni = int(note_rows[idx].get("index", idx + 1)) if idx < len(note_rows) else idx + 1
+                if beats is not None:
+                    reference = f"Beat This! 实测拍点，每拍 {row['meta']['subdivision']} 等分"
+                else:
+                    reference = f"人声推估（IOI 网格 {grid_step * 1000:.0f}ms + Silence Align）"
+                    row["meta"]["boundary_indices"] = note_to_bidx.get(ni, [])
                 add_issue(
                     category="rhythm",
                     itype=itype,
@@ -1123,27 +1156,18 @@ def cmd_detect(args: argparse.Namespace) -> int:
                     unit="ms",
                     layer="time",
                     title=f"{prefix}{itype} {abs(err_ms):.0f}ms ({_fmt_time(b0)})",
-                    detail=(
-                        f"原生节拍网格量化（IOI 网格 {grid_step * 1000.0:.0f}ms + Silence Align）："
-                        f"起音偏移 {err_ms:+.0f} ms。"
-                    ),
-                    suggestion=f"通过原生 WSOLA 时间轴对齐（{-err_ms:+.0f} ms）。",
+                    detail=f"{reference}，建议落点 {a0:.3f}s，起音偏移 {err_ms:+.0f} ms。",
+                    suggestion=f"若非刻意处理，可试听 WSOLA 对齐（{-err_ms:+.0f} ms）。",
                     meta={
                         "native_kind": "rhythm_note",
                         "note_index": ni,
-                        "boundary_indices": note_to_bidx.get(ni, []),
+                        **row["meta"],
                         "target_start": round(a0, 4),
                         "target_end": round(a1, 4),
                     },
                 )
                 rhythm_note_cnt += 1
-            detector_stats["rhythm_note"] = {
-                "engine": "native_quantize_note_boundaries",
-                "status": r_report.get("status"),
-                "grid_step_ms": round(grid_step * 1000.0, 2),
-                "modified_boundaries": int(r_report.get("num_modified_boundaries") or 0),
-                "issues": rhythm_note_cnt,
-            }
+            detector_stats["rhythm_note"] = {**stats, "issues": rhythm_note_cnt}
         except Exception as exc:
             print(f"[beautify_worker] native rhythm note detect failed: {exc}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
@@ -1351,6 +1375,26 @@ def _apply_timbre_issue_fallback(audio: np.ndarray, sr: int, iss: Dict[str, Any]
         audio[s0:s1] = audio[s0:s1] * (1.0 - env * (1.0 - gain))
 
 
+def _beat_anchors(issues, duration):
+    """直接使用已选建议，左右固定锚点限制影响范围，不移动整句或后续拍点。"""
+    points = sorted((float(x["start"]), float(x["meta"]["target_start"])) for x in issues)
+    anchors = [(0.0, 0.0)]
+    for i, (start, target) in enumerate(points):
+        left = min(start, target) - 0.18
+        right = max(start, target) + 0.18
+        if left > max(anchors[-1]) + 0.04:
+            anchors.append((left, left))
+        if (start <= anchors[-1][0] or target <= anchors[-1][1]
+                or max(start, target) >= duration):
+            raise ValueError("节奏修复目标冲突，请减少选中项后重试")
+        anchors.append((start, target))
+        limit = min(points[i + 1]) if i + 1 < len(points) else duration
+        if right < limit - 0.04:
+            anchors.append((right, right))
+    anchors.append((duration, duration))
+    return [x for x, _ in anchors], [y for _, y in anchors]
+
+
 def _build_rhythm_anchors_from_issues(
     rhythm_issues: Sequence[Dict[str, Any]],
     duration: float,
@@ -1394,19 +1438,26 @@ def _build_rhythm_anchors_from_issues(
 
 def cmd_fix(args: argparse.Namespace) -> int:
     beautify_root = _ensure_beautify_path()
-    device = _resolve_device(args.device)
     wav_path = Path(args.wav).resolve()
     work_dir = Path(args.work_dir).resolve()
     issues = json.loads(Path(args.issues_json).read_text(encoding="utf-8"))
     sentences = json.loads(Path(args.sentences_json).read_text(encoding="utf-8"))
 
-    audio, sr = _load_mono_44k(wav_path)
-    duration = float(audio.size) / float(sr)
+    active = [iss for iss in issues if iss.get("fixed")]
+    beat_only = bool(active) and all((x.get("meta") or {}).get("rhythm_source") == "beat_this_dbn"
+                                     for x in active)
+    if beat_only and sf.info(wav_path).samplerate == SAMPLE_RATE:
+        # 实测网格的 WSOLA 复用已保存的起音和目标，不需要重新分析人声。
+        audio, sr = sf.read(wav_path, dtype="float32")
+    else:
+        audio, sr = _load_mono_44k(wav_path)
+    duration = len(audio) / float(sr)
     f0_path = work_dir / "f0_orig.npy"
+    if beat_only and wav_path.name == "vocals_fixed.wav" and (work_dir / "f0_fixed.npy").is_file():
+        f0_path = work_dir / "f0_fixed.npy"
     f0_orig = np.load(f0_path, allow_pickle=False).astype(np.float64)
     f0_fixed = f0_orig.copy()
 
-    active = [iss for iss in issues if iss.get("fixed")]
     if not active:
         out_wav = work_dir / "audio_fixed.wav"
         out_f0 = work_dir / "f0_fixed.npy"
@@ -1423,29 +1474,32 @@ def cmd_fix(args: argparse.Namespace) -> int:
         )
         return 0
 
-    msqp = _load_msqp()
-    engine = _load_engine(device)
-    res, wf_feat, tech_pred, textgrid_path = _run_stage1_native(wav_path, f0_orig, duration, work_dir, device)
+    item = None
+    if not beat_only:
+        device = _resolve_device(args.device)
+        msqp = _load_msqp()
+        engine = _load_engine(device)
+        res, wf_feat, tech_pred, textgrid_path = _run_stage1_native(wav_path, f0_orig, duration, work_dir, device)
 
-    bpm_used = 120.0
-    detect_cache_path = work_dir / "detect_cache.json"
-    if detect_cache_path.is_file():
-        try:
-            bpm_used = float(json.loads(detect_cache_path.read_text(encoding="utf-8")).get("bpm") or 120.0)
-        except Exception:
-            bpm_used = 120.0
-    item = (
-        _build_native_item(
-            wav_path=wav_path,
-            res=res,
-            tech_pred=tech_pred,
-            textgrid_path=textgrid_path,
-            bpm=bpm_used,
-            msqp=msqp,
+        bpm_used = 120.0
+        detect_cache_path = work_dir / "detect_cache.json"
+        if detect_cache_path.is_file():
+            try:
+                bpm_used = float(json.loads(detect_cache_path.read_text(encoding="utf-8")).get("bpm") or 120.0)
+            except Exception:
+                bpm_used = 120.0
+        item = (
+            _build_native_item(
+                wav_path=wav_path,
+                res=res,
+                tech_pred=tech_pred,
+                textgrid_path=textgrid_path,
+                bpm=bpm_used,
+                msqp=msqp,
+            )
+            if res is not None
+            else None
         )
-        if res is not None
-        else None
-    )
 
     f0_regions: List[Tuple[float, float]] = []
     all_regions: List[Tuple[float, float]] = []
@@ -1757,7 +1811,10 @@ def cmd_fix(args: argparse.Namespace) -> int:
             for bi in (iss.get("meta") or {}).get("boundary_indices") or []:
                 selected_bidx.add(int(bi))
 
-        if not has_tempo and selected_bidx and item is not None and item.get("notes"):
+        measured = any((x.get("meta") or {}).get("rhythm_source") == "beat_this_dbn" for x in rhythm_issues)
+        if measured and not has_tempo:
+            src_bounds, dst_bounds = _beat_anchors(rhythm_issues, duration)
+        elif not has_tempo and selected_bidx and item is not None and item.get("notes"):
             try:
                 rctx = _build_rhythm_context(item["item_name"], bpm_used, duration, msqp)
                 _, r_report = msqp.quantize_note_boundaries(
@@ -1780,8 +1837,9 @@ def cmd_fix(args: argparse.Namespace) -> int:
         if len(src_bounds) < 3:
             src_bounds, dst_bounds = _build_rhythm_anchors_from_issues(rhythm_issues, duration)
 
-        for iss in rhythm_issues:
-            all_regions.append((float(iss["start"]), float(iss["end"])))
+        if not measured or has_tempo:
+            for iss in rhythm_issues:
+                all_regions.append((float(iss["start"]), float(iss["end"])))
 
         if len(src_bounds) >= 3 and len(src_bounds) == len(dst_bounds):
             # 仅对存在时长缩放的最小连续区间运行 WSOLA，避免整曲纯 Python 循环耗时并保持未改区段无损
@@ -1789,16 +1847,24 @@ def cmd_fix(args: argparse.Namespace) -> int:
                 i for i in range(len(src_bounds) - 1)
                 if abs((dst_bounds[i + 1] - dst_bounds[i]) - (src_bounds[i + 1] - src_bounds[i])) > 1e-4
             ]
-            if changed_segs:
-                k0 = max(0, changed_segs[0])
-                k1 = min(len(src_bounds) - 1, changed_segs[-1] + 1)
+            spans = []
+            if measured and not has_tempo:
+                # 两个固定锚点之间的未勾选片段无需重采样。按时间倒序处理不改变前面的索引。
+                fixed_points = [i for i, (s, d) in enumerate(zip(src_bounds, dst_bounds)) if s == d]
+                spans = [(i, j) for i, j in zip(fixed_points, fixed_points[1:]) if j > i + 1]
+                all_regions.extend((src_bounds[i], src_bounds[j]) for i, j in spans)
+            elif changed_segs:
+                spans = [(changed_segs[0], changed_segs[-1] + 1)]
+            for k0, k1 in reversed(spans):
                 s_start = src_bounds[k0]
                 s_end = src_bounds[k1]
                 d_start = dst_bounds[k0]
                 i0 = max(0, int(round(s_start * sr)))
-                i1 = min(fixed_audio.size, int(round(s_end * sr)))
+                i1 = min(len(fixed_audio), int(round(s_end * sr)))
                 sub_src = [float(x - s_start) for x in src_bounds[k0 : k1 + 1]]
                 sub_dst = [float(x - d_start) for x in dst_bounds[k0 : k1 + 1]]
+                if measured and not has_tempo:
+                    sub_dst[-1] = (i1 - i0) / sr
                 warped_mid = wsola.render_rhythm_quantized_audio_array_whole_utterance(
                     fixed_audio[i0:i1],
                     sr,
@@ -1808,7 +1874,10 @@ def cmd_fix(args: argparse.Namespace) -> int:
                     wsola_hop=int(0.02 * sr),
                     wsola_search_radius=int(0.004 * sr),
                 )
-                fixed_audio = np.concatenate([fixed_audio[:i0], warped_mid, fixed_audio[i1:]]).astype(np.float32)
+                if measured and not has_tempo:
+                    fixed_audio[i0:i1] = warped_mid
+                else:
+                    fixed_audio = np.concatenate([fixed_audio[:i0], warped_mid, fixed_audio[i1:]]).astype(np.float32)
             sentences_fixed = []
             for s in sentences:
                 ns = dict(s)
@@ -1830,7 +1899,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
 
     out_wav = work_dir / "audio_fixed.wav"
     out_f0 = work_dir / "f0_fixed.npy"
-    sf.write(str(out_wav), np.clip(fixed_audio, -1.0, 1.0).astype(np.float32), sr, subtype="PCM_16")
+    sf.write(str(out_wav), np.clip(fixed_audio, -1.0, 1.0).astype(np.float32), sr, subtype="PCM_24" if beat_only else "PCM_16")
     np.save(out_f0, f0_fixed.astype(np.float32))
 
     merged_regions: List[List[float]] = []

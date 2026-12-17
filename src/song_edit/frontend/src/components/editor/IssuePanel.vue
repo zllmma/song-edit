@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { IssueCategory } from '@/api/types'
+import type { Issue, IssueCategory } from '@/api/types'
 import {
   CATEGORY_LABEL,
   ISSUE_TYPE_COLOR,
@@ -14,6 +14,7 @@ import {
   issueMatchesChip,
   typeChipLabel,
 } from '@/api/types'
+import { formatRhythmClock, isRhythmIssue, resolveRhythmDetails, type RhythmIssueDetails } from '@/utils/rhythmIssue'
 import { mapIssueTimes } from '@/utils/timeMap'
 import { useSongStore } from '@/stores/song'
 import { usePlayerStore } from '@/stores/player'
@@ -232,6 +233,15 @@ function typeSwatchStyle(chip: string): Record<string, string> | null {
   const c = ISSUE_TYPE_COLOR[chip]
   return c ? { background: c } : null
 }
+
+function rhythmInfo(iss: Issue): RhythmIssueDetails | null {
+  if (!isRhythmIssue(iss)) return null
+  return resolveRhythmDetails(iss, {
+    variant: player.variant === 'fixed' ? 'fixed' : 'orig',
+    origSentences: song.song?.sentences,
+    fixedSentences: song.song?.sentencesFixed,
+  })
+}
 </script>
 
 <template>
@@ -241,19 +251,23 @@ function typeSwatchStyle(chip: string): Record<string, string> | null {
         class="chip"
         :class="{ active: player.detectMode === 'algorithm' }"
         @click="player.detectMode = 'algorithm'"
-      >算法检测音高节奏</span>
+      >规则检测</span>
       <span
         class="chip"
         :class="{ active: player.detectMode === 'model' }"
         @click="player.detectMode = 'model'"
-      >模型检测音高节奏</span>
+      >智能检测</span>
     </div>
     <button class="primary full" :disabled="analyzing || !song.song" @click="analyze">
       {{ analyzing ? '分析中…' : song.analyzed ? '重新分析' : '一键分析' }}
     </button>
 
+    <div v-if="song.rhythmStaleReason" class="stale-tip" role="status">
+      ⚠ {{ song.rhythmStaleMessage }}
+    </div>
+
     <div v-if="!song.analyzed" class="empty">
-      先选「算法检测音高节奏」或「模型检测音高节奏」，再点分析。
+      先选「规则检测」或「智能检测」，再点分析。
     </div>
 
     <template v-else>
@@ -288,11 +302,30 @@ function typeSwatchStyle(chip: string): Record<string, string> | null {
           <div class="sev" :style="{ background: iss.fixed ? '#34d399' : issueColor(iss) }" />
           <div class="body">
             <h4>
-              {{ iss.title }}
-              <span v-if="iss.category === 'rhythm' && iss.meta?.decoding === 'model_argmax'" class="raw-tag">模型 raw</span>
+              {{ (iss.title ?? '') }}
+              <template v-if="rhythmInfo(iss)">
+                <span
+                  class="src-tag"
+                  :class="rhythmInfo(iss)!.source === 'beat_this_dbn' ? 'beat-this' : 'ioi'"
+                >{{ rhythmInfo(iss)!.sourceBadge }}</span>
+                <span v-if="rhythmInfo(iss)!.subdivisionBadge" class="sub-tag">
+                  {{ rhythmInfo(iss)!.subdivisionBadge }}
+                </span>
+              </template>
+              <span v-if="iss.category === 'rhythm' && iss.meta?.decoding === 'model_argmax'" class="raw-tag">原始判断</span>
             </h4>
-            <p>{{ iss.detail }}</p>
-            <p class="sug">建议：{{ iss.suggestion }}</p>
+            <p>{{ (iss.detail ?? '') }}</p>
+            <p v-if="rhythmInfo(iss)?.targetStartView != null" class="target-line">
+              {{ rhythmInfo(iss)!.isEstimated ? '估计落点' : '建议落点' }}：{{ formatRhythmClock(rhythmInfo(iss)!.targetStartView!) }}
+              <span v-if="rhythmInfo(iss)!.targetRemapped && rhythmInfo(iss)!.targetStartOrig != null" class="target-note">
+                （原轴 {{ formatRhythmClock(rhythmInfo(iss)!.targetStartOrig!) }}，已随伸缩映射）
+              </span>
+              <span v-if="!rhythmInfo(iss)!.targetFromMeta" class="target-note">（按偏移回退）</span>
+            </p>
+            <p v-if="rhythmInfo(iss)?.disclaimer" class="est-note">
+              {{ rhythmInfo(iss)!.disclaimer }}
+            </p>
+            <p class="sug">建议：{{ (iss.suggestion ?? '') }}</p>
             <div class="ops">
               <button @click.stop="locate(iss.id)">定位</button>
               <button
@@ -469,6 +502,52 @@ h4 {
   color: #fde68a;
   background: rgba(250, 204, 21, 0.15);
   vertical-align: middle;
+}
+.src-tag,
+.sub-tag {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+.src-tag.beat-this {
+  color: #4c35b8;
+  background: #ede9fe;
+  border: 1px solid #cfc4f7;
+}
+.src-tag.ioi {
+  color: #92400e;
+  background: #fef3c7;
+  border: 1px dashed #d97706;
+}
+.sub-tag {
+  color: #475569;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+}
+.stale-tip {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px dashed #d99b26;
+  background: #fffbeb;
+  color: #8a4b08;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.target-line {
+  color: #4a3bb8;
+  font-variant-numeric: tabular-nums;
+}
+.target-note {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+.est-note {
+  color: #8a4b08;
+  font-size: 11px;
 }
 p {
   color: var(--text-dim);

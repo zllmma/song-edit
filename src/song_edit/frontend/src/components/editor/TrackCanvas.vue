@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { stemMidiDownloadUrl, type WordTimingPatch } from '@/api/client'
+import { stemMidiDownloadUrl, type BeatGridInfo, type WordTimingPatch } from '@/api/client'
 import { hexAlpha, issueBucket, issueColor, issueMatchesChip, type MidiNote, type StemMidiData } from '@/api/types'
 import { buildNoteBlobs, type TimelineSelection } from '@/utils/lyrics'
 import { detectF0DiffRanges, mergeTimeRanges } from '@/utils/f0Compare'
 import { triggerNote } from '@/utils/midiAudioPreview'
+import { formatRhythmClock, resolveRhythmDetails, type RhythmIssueDetails } from '@/utils/rhythmIssue'
 import { makeTimeMapper, mapIssueTimes } from '@/utils/timeMap'
 import { useSongStore } from '@/stores/song'
 import { usePlayerStore } from '@/stores/player'
@@ -13,10 +14,14 @@ const props = withDefaults(
   defineProps<{
     midiEditMode?: boolean
     midiInstrument?: string
+    beatGrid?: BeatGridInfo | null
+    showBeatGrid?: boolean
   }>(),
   {
     midiEditMode: false,
     midiInstrument: 'piano',
+    beatGrid: null,
+    showBeatGrid: true,
   },
 )
 
@@ -67,6 +72,128 @@ const originalToViewTime = computed(() => {
   return (time: number) => time
 })
 
+type BeatMarker = {
+  key: string
+  time: number
+  x: number
+  isDownbeat: boolean
+  barNumber: number | null
+  showLabel: boolean
+}
+
+const beatGridSource = computed<'beat_this' | 'bpm_fallback' | 'none'>(() => {
+  if (props.beatGrid && (props.beatGrid.beats?.length || props.beatGrid.downbeats?.length)) {
+    return 'beat_this'
+  }
+  if (song.song?.bpm && song.song.bpm > 20 && (song.song.duration ?? 0) > 0) {
+    return 'bpm_fallback'
+  }
+  return 'none'
+})
+
+const visibleBeatMarkers = computed<{
+  markers: BeatMarker[]
+  source: 'beat_this' | 'bpm_fallback' | 'none'
+}>(() => {
+  const src = beatGridSource.value
+  if (!props.showBeatGrid || src === 'none') {
+    return { markers: [], source: src }
+  }
+  const mapT = originalToViewTime.value
+  const vStart = player.viewStart
+  const vEnd = player.viewEnd
+  const pxPerSec = player.pxPerSec
+  const widthPx = player.viewWidthPx
+  if (pxPerSec <= 0 || widthPx <= 0) {
+    return { markers: [], source: src }
+  }
+
+  let rawBeats: number[] = []
+  let rawDownbeats: number[] = []
+  let bpm = song.song?.bpm || 120
+  let beatsPerBar = 4
+
+  if (src === 'beat_this' && props.beatGrid) {
+    rawBeats = props.beatGrid.beats ?? []
+    rawDownbeats = props.beatGrid.downbeats ?? []
+    bpm = props.beatGrid.bpm || bpm
+    if (rawDownbeats.length > 0 && rawBeats.length > 0) {
+      beatsPerBar = Math.max(2, Math.min(8, Math.round(rawBeats.length / rawDownbeats.length)))
+    }
+  } else {
+    const dur = song.song?.duration ?? 0
+    const ts = song.song?.timeSignature || '4/4'
+    const num = Number.parseInt(ts.split('/')[0] || '4', 10)
+    beatsPerBar = Number.isFinite(num) && num >= 2 && num <= 12 ? num : 4
+    const beatDur = 60 / Math.max(30, bpm)
+    const count = Math.min(4000, Math.ceil(dur / beatDur) + 1)
+    for (let i = 0; i < count; i++) {
+      const t = i * beatDur
+      if (t > dur) break
+      rawBeats.push(t)
+      if (i % beatsPerBar === 0) rawDownbeats.push(t)
+    }
+  }
+
+  const beatPx = (60 / Math.max(30, bpm)) * pxPerSec
+  const barPx = beatPx * Math.max(1, beatsPerBar)
+  const showSubBeats = beatPx >= 12
+  let labelStep = 1
+  if (barPx < 10) labelStep = 8
+  else if (barPx < 18) labelStep = 4
+  else if (barPx < 34) labelStep = 2
+
+  const markers: BeatMarker[] = []
+  const downbeatTimesView: number[] = []
+
+  for (let i = 0; i < rawDownbeats.length; i++) {
+    const tView = mapT(rawDownbeats[i]!)
+    if (tView < vStart - 0.05) continue
+    if (tView > vEnd + 0.05) break
+    const x = (tView - vStart) * pxPerSec
+    if (x < -1 || x > widthPx + 1) continue
+    downbeatTimesView.push(tView)
+    const barNum = i + 1
+    markers.push({
+      key: `db_${i}`,
+      time: tView,
+      x,
+      isDownbeat: true,
+      barNumber: barNum,
+      showLabel: (i % labelStep === 0) && x < widthPx - 24,
+    })
+  }
+
+  if (showSubBeats) {
+    // Match regular beats while skipping ones within 45ms of a downbeat
+    const tol = 0.045
+    let dbPtr = 0
+    for (let i = 0; i < rawBeats.length; i++) {
+      const tView = mapT(rawBeats[i]!)
+      if (tView < vStart - 0.05) continue
+      if (tView > vEnd + 0.05) break
+      while (dbPtr < downbeatTimesView.length && downbeatTimesView[dbPtr]! < tView - tol) {
+        dbPtr++
+      }
+      if (dbPtr < downbeatTimesView.length && Math.abs(downbeatTimesView[dbPtr]! - tView) <= tol) {
+        continue
+      }
+      const x = (tView - vStart) * pxPerSec
+      if (x < -1 || x > widthPx + 1) continue
+      markers.push({
+        key: `bt_${i}`,
+        time: tView,
+        x,
+        isDownbeat: false,
+        barNumber: null,
+        showLabel: false,
+      })
+    }
+  }
+
+  return { markers, source: src }
+})
+
 const viewToOriginalTime = computed(() => {
   const data = song.song
   if (player.variant === 'fixed' && data?.sentencesFixed?.length) {
@@ -79,28 +206,50 @@ const selectedSentenceGroupSet = computed(
   () => new Set(song.displayGroupFor(player.selectedSentence)?.sourceIndices ?? []),
 )
 
-const visibleRhythmCaptions = computed(() => {
+type VisibleRhythmCaption = {
+  id: string
+  sentenceIndex: number
+  type: string
+  title: string
+  detail: string
+  suggestion: string
+  value: number
+  start: number
+  end: number
+  color: string
+  fixed: boolean
+  tag: string
+  shortTag: string
+  details: RhythmIssueDetails
+  isWordRhythm: boolean
+}
+
+const visibleRhythmCaptions = computed<VisibleRhythmCaption[]>(() => {
   const data = song.song
   if (!data) return []
   const variant = player.variant === 'fixed' ? 'fixed' : 'orig'
-  const out: Array<{
-    id: string
-    start: number
-    end: number
-    color: string
-    fixed: boolean
-    tag: string
-  }> = []
+  const mapT = originalToViewTime.value
+  const out: VisibleRhythmCaption[] = []
   for (const iss of song.issues) {
     if (!issueVisible(iss) || !isRhythmCaption(iss)) continue
     const r = mapIssueTimes(iss, variant, data.sentences, data.sentencesFixed)
+    const details = resolveRhythmDetails(iss, { variant, mapOrigToView: mapT })
     out.push({
       id: iss.id,
+      sentenceIndex: iss.sentenceIndex,
+      type: iss.type,
+      title: (iss.title ?? ''),
+      detail: iss.detail,
+      suggestion: (iss.suggestion ?? ''),
+      value: iss.value,
       start: r.start,
       end: r.end,
       color: issueColor(iss),
       fixed: Boolean(iss.fixed),
-      tag: rhythmCaptionTag(iss),
+      tag: rhythmCaptionTag(iss, details),
+      shortTag: rhythmCaptionShortTag(iss, details),
+      details,
+      isWordRhythm: isWordRhythm(iss),
     })
   }
   return out
@@ -196,9 +345,65 @@ let lastLyricTap: { at: number; sentenceIndex: number } | null = null
 let edgePanRaf = 0
 let lastClientX = 0
 let lastClientY = 0
-const hoverCursor = ref<'ew-resize' | 'lyric' | 'grab' | null>(null)
+const hoverCursor = ref<'ew-resize' | 'lyric' | 'grab' | 'pointer' | null>(null)
 const hoverWordEdge = ref<HoverWordEdge | null>(null)
+const hoveredRhythmIssueId = ref<string | null>(null)
 const selectedMidiIdx = ref<number | null>(null)
+
+const activeRhythmCaption = computed<VisibleRhythmCaption | null>(() => {
+  if (isInstrumentalStem.value) return null
+  const list = visibleRhythmCaptions.value
+  if (!list.length) return null
+  if (hoveredRhythmIssueId.value) {
+    const hovered = list.find((c) => c.id === hoveredRhythmIssueId.value)
+    if (hovered) return hovered
+  }
+  if (player.selectedIssueId) {
+    return list.find((c) => c.id === player.selectedIssueId) ?? null
+  }
+  return null
+})
+
+const activeRhythmPopover = computed(() => {
+  const cap = activeRhythmCaption.value
+  if (!cap) return null
+  if (cap.end < player.viewStart || cap.start > player.viewEnd) return null
+  const rx = xOf(cap.start, AXIS_GUTTER)
+  const rx2 = xOf(cap.end, AXIS_GUTTER)
+  const anchorX = (rx + Math.max(rx + 20, rx2)) / 2
+  const cardW = 292
+  const minLeft = AXIS_GUTTER + 8
+  const maxLeft = Math.max(minLeft, AXIS_GUTTER + player.viewWidthPx - cardW - 8)
+  const leftPx = Math.max(minLeft, Math.min(maxLeft, anchorX - cardW / 2))
+  const ms = Math.abs(Math.round(cap.value || 0))
+  const offsetText =
+    cap.type === '节奏抢拍'
+      ? ms > 0
+        ? `抢拍 ${ms}ms`
+        : '抢拍'
+      : cap.type === '节奏拖拍'
+        ? ms > 0
+          ? `拖拍 ${ms}ms`
+          : '拖拍'
+        : cap.type
+  const fallbackDetail =
+    cap.type === '节奏抢拍'
+      ? `起音早于参考网格${ms > 0 ? `约 ${ms}ms` : ''}`
+      : cap.type === '节奏拖拍'
+        ? `起音晚于参考网格${ms > 0 ? `约 ${ms}ms` : ''}`
+        : cap.title
+  const interactive = hoveredRhythmIssueId.value !== cap.id && player.selectedIssueId === cap.id
+  return {
+    cap,
+    leftPx,
+    offsetText,
+    detailText: (cap.detail ?? '').trim() || fallbackDetail,
+    startClock: formatRhythmClock(cap.start),
+    targetClock: cap.details.targetStartView != null ? formatRhythmClock(cap.details.targetStartView) : null,
+    targetOrigClock: cap.details.targetStartOrig != null ? formatRhythmClock(cap.details.targetStartOrig) : null,
+    interactive,
+  }
+})
 
 const selectionRect = computed(() => {
   const selection = player.timelineSelection
@@ -323,12 +528,21 @@ function isWordRhythm(iss: { type: string }) {
 function isRhythmCaption(iss: { type: string }) {
   return isSentenceTempo(iss) || isWordRhythm(iss)
 }
-function rhythmCaptionTag(iss: { type: string; value?: number }) {
+function rhythmCaptionTag(iss: { type: string; value?: number }, details?: RhythmIssueDetails) {
   if (iss.type === '节奏偏快') return '快了'
   if (iss.type === '节奏偏慢') return '慢了'
   const ms = Math.abs(Math.round(iss.value || 0))
-  if (iss.type === '节奏抢拍') return ms > 0 ? `抢拍 ${ms}ms` : '抢拍'
-  if (iss.type === '节奏拖拍') return ms > 0 ? `拖拍 ${ms}ms` : '拖拍'
+  const prefix = details?.isEstimated ? '估·' : ''
+  if (iss.type === '节奏抢拍') return ms > 0 ? `${prefix}抢拍 ${ms}ms` : `${prefix}抢拍`
+  if (iss.type === '节奏拖拍') return ms > 0 ? `${prefix}拖拍 ${ms}ms` : `${prefix}拖拍`
+  return iss.type
+}
+function rhythmCaptionShortTag(iss: { type: string; value?: number }, details?: RhythmIssueDetails) {
+  if (iss.type === '节奏偏快') return '快了'
+  if (iss.type === '节奏偏慢') return '慢了'
+  const prefix = details?.isEstimated ? '估·' : ''
+  if (iss.type === '节奏抢拍') return `${prefix}抢`
+  if (iss.type === '节奏拖拍') return `${prefix}拖`
   return iss.type
 }
 
@@ -940,20 +1154,124 @@ function drawBottomLyricsAndPlayhead(
     for (const cap of visibleRhythmCaptions.value) {
       if (cap.end < t0 || cap.start > t1) continue
       const selected = player.selectedIssueId === cap.id
-      if (pps < ISSUE_LABEL_MIN_PX && !selected) continue
+      const hovered = hoveredRhythmIssueId.value === cap.id
+      if (pps < ISSUE_LABEL_MIN_PX && !selected && !hovered) continue
       const rx = xOf(cap.start, left)
       const rx2 = xOf(cap.end, left)
-      if (rx2 < left || rx > w) continue
-      paint.fillStyle = hexAlpha(cap.color, cap.fixed ? 0.12 : 0.28)
-      paint.fillRect(rx, h - 18, Math.max(16, rx2 - rx), 16)
-      paint.strokeStyle = selected ? '#302956' : cap.color
-      paint.lineWidth = selected ? 1.5 : 1
-      paint.strokeRect(rx, h - 18, Math.max(16, rx2 - rx), 16)
-      paint.fillStyle = cap.color
-      paint.font = '11px "PingFang SC","Noto Sans CJK SC",sans-serif'
+      const boxW = Math.max(20, rx2 - rx)
+      if (rx + boxW < left || rx > w) continue
+      const est = cap.details.isEstimated
+      paint.save()
+      paint.fillStyle = hexAlpha(
+        cap.color,
+        cap.fixed ? (est ? 0.08 : 0.12) : hovered || selected ? (est ? 0.24 : 0.34) : est ? 0.14 : 0.26,
+      )
+      paint.fillRect(rx, h - 18, boxW, 16)
+      paint.strokeStyle = selected || hovered ? '#302956' : hexAlpha(cap.color, est ? 0.72 : 1)
+      paint.lineWidth = selected || hovered ? 1.5 : 1
+      if (est && !selected) paint.setLineDash([3, 2])
+      paint.strokeRect(rx, h - 18, boxW, 16)
+      paint.setLineDash([])
+      paint.beginPath()
+      paint.rect(rx + 1, h - 18, Math.max(0, boxW - 2), 16)
+      paint.clip()
+      paint.fillStyle = est ? hexAlpha(cap.color, 0.92) : cap.color
+      paint.font =
+        selected || hovered
+          ? '600 10.5px "PingFang SC","Noto Sans CJK SC",sans-serif'
+          : '10.5px "PingFang SC","Noto Sans CJK SC",sans-serif'
       paint.textAlign = 'center'
       paint.textBaseline = 'middle'
-      paint.fillText(cap.fixed ? `✓ ${cap.tag}` : cap.tag, (rx + rx2) / 2, captionY)
+      const rawText = boxW < 46 ? cap.shortTag : cap.tag
+      paint.fillText(cap.fixed ? `✓ ${rawText}` : rawText, rx + boxW / 2, captionY)
+      paint.restore()
+    }
+
+    // 悬停或选中抢拖拍标签时绘制建议落点标尺与方向箭头（平时不画，避免拥挤）
+    const activeCap = activeRhythmCaption.value
+    if (activeCap && activeCap.isWordRhythm && activeCap.details.targetStartView != null) {
+      const targetT = activeCap.details.targetStartView
+      const xFrom = xOf(activeCap.start, left)
+      const xTo = xOf(targetT, left)
+      const est = activeCap.details.isEstimated
+      const guideColor = activeCap.color
+      paint.save()
+      if (xTo >= left && xTo <= w) {
+        paint.strokeStyle = hexAlpha(guideColor, est ? 0.72 : 0.9)
+        paint.lineWidth = est ? 1.25 : 1.6
+        paint.setLineDash(est ? [2, 3] : [5, 3])
+        paint.beginPath()
+        paint.moveTo(xTo, 0)
+        paint.lineTo(xTo, h - lyricH)
+        paint.stroke()
+        paint.setLineDash([])
+
+        // 底部菱形落点标记
+        const dy = h - lyricH
+        const r = 4.5
+        paint.beginPath()
+        paint.moveTo(xTo, dy - r)
+        paint.lineTo(xTo + r, dy)
+        paint.lineTo(xTo, dy + r)
+        paint.lineTo(xTo - r, dy)
+        paint.closePath()
+        paint.fillStyle = est ? '#ffffff' : guideColor
+        paint.fill()
+        paint.strokeStyle = guideColor
+        paint.lineWidth = 1.5
+        paint.stroke()
+
+        // 顶部紧凑落点时间标牌
+        const targetLabel = `${est ? '估计落点' : '建议落点'} ${formatRhythmClock(targetT)}`
+        paint.font = '600 10.5px "PingFang SC","Noto Sans CJK SC",sans-serif'
+        const tw = paint.measureText(targetLabel).width
+        const bx = Math.max(left + 4, Math.min(w - tw - 14, xTo - (tw + 10) / 2))
+        const by = 6
+        paint.fillStyle = est ? 'rgba(255, 251, 235, 0.95)' : 'rgba(255, 255, 255, 0.95)'
+        paint.strokeStyle = hexAlpha(guideColor, est ? 0.75 : 0.95)
+        paint.lineWidth = 1
+        if (est) paint.setLineDash([3, 2])
+        paint.beginPath()
+        if (typeof paint.roundRect === 'function') paint.roundRect(bx, by, tw + 10, 19, 5)
+        else paint.rect(bx, by, tw + 10, 19)
+        paint.fill()
+        paint.stroke()
+        paint.setLineDash([])
+        paint.fillStyle = guideColor
+        paint.textAlign = 'left'
+        paint.textBaseline = 'middle'
+        paint.fillText(targetLabel, bx + 5, by + 9.5)
+      }
+
+      if (Math.abs(xTo - xFrom) >= 3 && Math.max(xFrom, xTo) >= left && Math.min(xFrom, xTo) <= w) {
+        const arrowY = h - lyricH - 11
+        const cFrom = Math.max(left, Math.min(w, xFrom))
+        const cTo = Math.max(left, Math.min(w, xTo))
+        paint.strokeStyle = guideColor
+        paint.fillStyle = guideColor
+        paint.lineWidth = 1.8
+        if (est) paint.setLineDash([3, 2])
+        paint.beginPath()
+        paint.moveTo(cFrom, arrowY)
+        paint.lineTo(cTo, arrowY)
+        paint.stroke()
+        paint.setLineDash([])
+        if (xFrom >= left && xFrom <= w) {
+          paint.beginPath()
+          paint.arc(xFrom, arrowY, 2.8, 0, Math.PI * 2)
+          paint.fill()
+        }
+        if (xTo >= left && xTo <= w) {
+          const dir = xTo > xFrom ? 1 : -1
+          paint.beginPath()
+          paint.moveTo(xTo, arrowY)
+          paint.lineTo(xTo - dir * 6, arrowY - 3.5)
+          paint.lineTo(xTo - dir * 6, arrowY + 3.5)
+          paint.closePath()
+          paint.fill()
+        }
+      }
+      paint.restore()
     }
 
     // 悬停或拖动单字起止线时绘制醒目抓手与贯穿谱面的垂直对齐线
@@ -1860,13 +2178,20 @@ function paintVocalScene(
       const rx2 = xOf(tEnd, left)
       const rw = Math.max(8, rx2 - rx)
       const y = h - lyricH
-      paint.fillStyle = hexAlpha(color, iss.fixed ? 0.12 : 0.28)
+      const rDetails = resolveRhythmDetails(iss, {
+        variant: player.variant === 'fixed' ? 'fixed' : 'orig',
+        mapOrigToView: originalToViewTime.value,
+      })
+      paint.fillStyle = hexAlpha(color, iss.fixed ? 0.12 : rDetails.isEstimated ? 0.16 : 0.28)
       paint.fillRect(rx, y - 22, rw, 22)
       paint.strokeStyle = selected ? '#302956' : color
+      if (rDetails.isEstimated && !selected) paint.setLineDash([3, 2])
       paint.strokeRect(rx, y - 22, rw, 22)
+      paint.setLineDash([])
       const shift = -(iss.value || 0) / 1000
       const xFrom = xOf(tStart, left)
-      const markTo = xOf(tStart + shift, left)
+      const targetT = rDetails.targetStartView ?? tStart + shift
+      const markTo = xOf(targetT, left)
       paint.strokeStyle = color
       paint.lineWidth = 2
       paint.beginPath()
@@ -1877,8 +2202,9 @@ function paintVocalScene(
         paint.fillStyle = color
         paint.font = '11px sans-serif'
         paint.textAlign = 'center'
+        const prefix = rDetails.isEstimated ? '估 ' : ''
         paint.fillText(
-          `${iss.fixed ? '✓ ' : ''}${iss.value >= 0 ? '+' : ''}${Math.round(iss.value)}ms`,
+          `${iss.fixed ? '✓ ' : ''}${prefix}${iss.value >= 0 ? '+' : ''}${Math.round(iss.value)}ms`,
           (xFrom + markTo) / 2,
           y - 26,
         )
@@ -2127,6 +2453,36 @@ function hitWordEdge(
     }
   }
   return best ? { flatIdx: best.flatIdx, edge: best.edge, word: best.word } : null
+}
+
+function hitRhythmCaption(
+  clientX: number,
+  clientY: number,
+  canvasRect: DOMRect,
+): VisibleRhythmCaption | null {
+  if (isInstrumentalStem.value || player.pointerMode === 'pan') return null
+  const localY = clientY - canvasRect.top
+  if (localY < canvasRect.height - 20 || localY > canvasRect.height) return null
+  const localX = clientX - canvasRect.left
+  if (localX < AXIS_GUTTER - 2) return null
+  const pps = player.pxPerSec
+  let best: { cap: VisibleRhythmCaption; dist: number } | null = null
+  for (const cap of visibleRhythmCaptions.value) {
+    if (cap.end < player.viewStart || cap.start > player.viewEnd) continue
+    const visible =
+      pps >= ISSUE_LABEL_MIN_PX ||
+      player.selectedIssueId === cap.id ||
+      hoveredRhythmIssueId.value === cap.id
+    if (!visible) continue
+    const rx = xOf(cap.start, AXIS_GUTTER)
+    const rx2 = xOf(cap.end, AXIS_GUTTER)
+    const boxW = Math.max(20, rx2 - rx)
+    if (localX >= rx - 2 && localX <= rx + boxW + 2) {
+      const dist = Math.abs(localX - (rx + boxW / 2))
+      if (!best || dist < best.dist) best = { cap, dist }
+    }
+  }
+  return best?.cap ?? null
 }
 
 function wordAtTime(t: number, preferNearest = false): TimedWordRef | null {
@@ -2488,6 +2844,18 @@ function onDown(e: PointerEvent) {
     }
   }
 
+  // 1.5) 底部抢拖拍标签：点击选中并展示来源与建议落点
+  if (!pan && inLyric) {
+    const cap = hitRhythmCaption(e.clientX, e.clientY, rect)
+    if (cap) {
+      player.selectedIssueId = cap.id
+      player.selectedSentence = cap.sentenceIndex
+      player.seek(cap.start)
+      scheduleDraw()
+      return
+    }
+  }
+
   // 2) 已有选区时，拖左右边缘直接微调选区
   if (!pan) {
     const edge = hitSelectionEdge(e.clientX, rect)
@@ -2552,11 +2920,26 @@ function onMove(e: PointerEvent) {
   if (!gesture) {
     if (player.pointerMode === 'pan') {
       hoverCursor.value = null
-      if (hoverWordEdge.value) {
+      if (hoverWordEdge.value || hoveredRhythmIssueId.value) {
         hoverWordEdge.value = null
+        hoveredRhythmIssueId.value = null
         scheduleDraw()
       }
       return
+    }
+    const rhythmCap = hitRhythmCaption(e.clientX, e.clientY, rect)
+    if (rhythmCap) {
+      hoverCursor.value = 'pointer'
+      if (hoverWordEdge.value) hoverWordEdge.value = null
+      if (hoveredRhythmIssueId.value !== rhythmCap.id) {
+        hoveredRhythmIssueId.value = rhythmCap.id
+        scheduleDraw()
+      }
+      return
+    }
+    if (hoveredRhythmIssueId.value) {
+      hoveredRhythmIssueId.value = null
+      scheduleDraw()
     }
     const wordEdge = hitWordEdge(e.clientX, e.clientY, rect)
     if (wordEdge) {
@@ -2801,6 +3184,10 @@ function onKey(e: KeyboardEvent) {
     }
     player.clearTimeRange()
     e.preventDefault()
+  } else if (e.key === 'Escape' && player.selectedIssueId) {
+    player.selectedIssueId = null
+    scheduleDraw()
+    e.preventDefault()
   }
   if (e.key === '+' || e.key === '=' || e.key === '-') {
     const middle = (player.viewStart + player.viewEnd) / 2
@@ -2918,6 +3305,34 @@ watch(
         <i v-if="rulerPlayhead != null" class="ruler-playhead" :style="{ left: rulerPlayhead + 'px' }" aria-hidden="true"></i>
       </div>
     </div>
+    <div
+      v-if="props.showBeatGrid && visibleBeatMarkers.source !== 'none'"
+      class="beat-timeline"
+      aria-label="节拍与小节尺"
+    >
+      <div
+        class="beat-timeline-label"
+        :title="visibleBeatMarkers.source === 'beat_this' ? '实测拍点与小节强拍网格' : '按 BPM 估算的节拍网格，可在「伴奏编辑」中点击「重算拍点」'"
+      >
+        {{ visibleBeatMarkers.source === 'beat_this' ? '小节' : '估算拍' }}
+      </div>
+      <div class="beat-ruler" aria-label="小节与拍点刻度">
+        <template v-for="m in visibleBeatMarkers.markers" :key="m.key">
+          <button
+            v-if="m.isDownbeat"
+            type="button"
+            class="beat-ruler-bar"
+            :style="{ left: m.x + 'px' }"
+            :title="`第 ${m.barNumber} 小节强拍（${clockLabel(m.time, true)}）· 点击跳转`"
+            @click="player.seek(m.time)"
+          >
+            <span v-if="m.showLabel">{{ m.barNumber }}</span>
+          </button>
+          <i v-else class="beat-ruler-tick" :style="{ left: m.x + 'px' }" aria-hidden="true"></i>
+        </template>
+        <i v-if="rulerPlayhead != null" class="ruler-playhead" :style="{ left: rulerPlayhead + 'px' }" aria-hidden="true"></i>
+      </div>
+    </div>
     <div ref="wrap" class="wrap" :class="{ split: player.viewLayer === 'both' && !isInstrumentalStem }">
       <template v-if="isInstrumentalStem">
         <div class="midi-badge">
@@ -2942,8 +3357,16 @@ watch(
         :style="selectionRect.style"
         aria-hidden="true"
       ></div>
-      <div class="timeline-guides" aria-hidden="true">
+      <div class="timeline-guides" :class="{ muted: props.showBeatGrid && visibleBeatMarkers.markers.length > 0 }" aria-hidden="true">
         <i v-for="tick in timelineTicks" :key="tick.time" :style="{ left: tick.x + 'px' }"></i>
+      </div>
+      <div v-if="props.showBeatGrid && visibleBeatMarkers.markers.length > 0" class="beat-guides" aria-hidden="true">
+        <i
+          v-for="m in visibleBeatMarkers.markers"
+          :key="m.key"
+          :class="m.isDownbeat ? 'downbeat-line' : 'beat-line'"
+          :style="{ left: m.x + 'px' }"
+        ></i>
       </div>
       <canvas
         ref="canvas"
@@ -2954,11 +3377,12 @@ watch(
           'resize-edge': hoverCursor === 'ew-resize',
           'lyric-hover': hoverCursor === 'lyric',
           'midi-grab': hoverCursor === 'grab',
+          'rhythm-hover': hoverCursor === 'pointer',
         }"
         @wheel.prevent="onWheel"
         @pointerdown="onDown"
         @pointermove="onMove"
-        @pointerleave="() => { hoverCursor = null; if (hoverWordEdge) { hoverWordEdge = null; scheduleDraw() } }"
+        @pointerleave="() => { hoverCursor = null; if (hoverWordEdge || hoveredRhythmIssueId) { hoverWordEdge = null; hoveredRhythmIssueId = null; scheduleDraw() } }"
         @pointerup="onUp"
         @pointercancel="onCancel"
         @lostpointercapture="onCancel"
@@ -2966,6 +3390,67 @@ watch(
         @contextmenu="onContextMenu"
         @keydown="onKey"
       />
+      <div
+        v-if="activeRhythmPopover"
+        class="rhythm-popover"
+        :class="{ interactive: activeRhythmPopover.interactive, estimated: activeRhythmPopover.cap.details.isEstimated }"
+        :style="{ left: activeRhythmPopover.leftPx + 'px' }"
+        role="tooltip"
+      >
+        <div class="rp-head">
+          <strong class="rp-title" :style="{ color: activeRhythmPopover.cap.color }">
+            {{ activeRhythmPopover.cap.fixed ? '✓ ' : '' }}{{ activeRhythmPopover.offsetText }}
+          </strong>
+          <span
+            class="rp-badge"
+            :class="activeRhythmPopover.cap.details.source === 'beat_this_dbn' ? 'beat-this' : 'ioi'"
+          >
+            {{ activeRhythmPopover.cap.details.sourceBadge }}
+          </span>
+          <span v-if="activeRhythmPopover.cap.details.subdivisionBadge" class="rp-sub">
+            {{ activeRhythmPopover.cap.details.subdivisionBadge }}
+          </span>
+          <button
+            v-if="activeRhythmPopover.interactive"
+            type="button"
+            class="rp-close"
+            title="收起详情"
+            @click.stop="player.selectedIssueId = null"
+          >×</button>
+        </div>
+        <p class="rp-detail">{{ activeRhythmPopover.detailText }}</p>
+        <div v-if="activeRhythmPopover.targetClock" class="rp-target">
+          <span>
+            起音 <b>{{ activeRhythmPopover.startClock }}</b> →
+            {{ activeRhythmPopover.cap.details.isEstimated ? '估计落点' : '建议落点' }}
+            <b>{{ activeRhythmPopover.targetClock }}</b>
+          </span>
+          <button
+            v-if="activeRhythmPopover.interactive && activeRhythmPopover.cap.details.targetStartView != null"
+            type="button"
+            class="rp-jump"
+            @click.stop="player.seek(activeRhythmPopover.cap.details.targetStartView!)"
+          >跳至落点</button>
+        </div>
+        <p
+          v-if="activeRhythmPopover.targetClock && (activeRhythmPopover.cap.details.targetRemapped || !activeRhythmPopover.cap.details.targetFromMeta)"
+          class="rp-meta-note"
+        >
+          <template v-if="activeRhythmPopover.cap.details.targetRemapped && activeRhythmPopover.targetOrigClock">
+            已随伸缩映射（原时间轴 {{ activeRhythmPopover.targetOrigClock }}）
+          </template>
+          <template v-if="activeRhythmPopover.cap.details.targetRemapped && !activeRhythmPopover.cap.details.targetFromMeta"> · </template>
+          <template v-if="!activeRhythmPopover.cap.details.targetFromMeta">
+            旧数据无落点字段，按偏移量回退估算
+          </template>
+        </p>
+        <p v-if="activeRhythmPopover.cap.details.disclaimer" class="rp-disclaimer">
+          {{ activeRhythmPopover.cap.details.disclaimer }}
+        </p>
+        <p v-if="song.rhythmStaleReason" class="rp-stale">
+          ⚠ {{ song.rhythmStaleReason === 'beats_recomputed' ? '拍点已重算，该提示基于旧拍点，建议重新检测。' : '已有实测拍点，建议重新检测以更新节奏提示。' }}
+        </p>
+      </div>
     </div>
   </div>
 </template>
@@ -2979,6 +3464,16 @@ watch(
 .ruler-playhead { position: absolute; inset-block: 0; border-left: 1px solid #a46419; pointer-events: none; }
 .timeline-guides { position: absolute; inset: 0 0 0 var(--timeline-gutter); z-index: 1; pointer-events: none; overflow: hidden; }
 .timeline-guides i { position: absolute; inset-block: 0; border-left: 1px solid rgb(88 71 155 / 12%); }
+.timeline-guides.muted i { border-left-color: rgb(88 71 155 / 5%); }
+.beat-timeline { display: grid; grid-template-columns: var(--timeline-gutter) minmax(0, 1fr); grid-template-rows: 19px; flex: none; border-bottom: 1px solid var(--line); background: #efeaff; color: #5243a8; }
+.beat-timeline-label { display: grid; place-items: center; border-right: 1px solid var(--line); font-size: 9.5px; font-weight: 660; color: #5b4bb8; cursor: help; }
+.beat-ruler { position: relative; overflow: hidden; min-width: 0; }
+.beat-ruler-bar { position: absolute; top: 0; bottom: 0; padding: 0 3px 0 4px; border: 0; border-left: 1.5px solid #6654d4; border-radius: 0; background: transparent; color: #4332a8; font: 700 10px/19px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; cursor: pointer; display: inline-flex; align-items: center; }
+.beat-ruler-bar:hover { background: rgb(81 68 204 / 12%); color: #2b1d85; }
+.beat-ruler-tick { position: absolute; bottom: 0; height: 6px; border-left: 1px solid rgb(102 84 212 / 42%); pointer-events: none; }
+.beat-guides { position: absolute; inset: 0 0 52px var(--timeline-gutter); z-index: 1; pointer-events: none; overflow: hidden; }
+.beat-guides .downbeat-line { position: absolute; inset-block: 0; border-left: 1.5px solid rgb(111 91 232 / 42%); }
+.beat-guides .beat-line { position: absolute; inset-block: 0; border-left: 1px dashed rgb(111 91 232 / 20%); }
 .wrap {
   flex: 1;
   min-width: 0;
@@ -3023,5 +3518,140 @@ canvas.lyric-hover {
 }
 canvas.midi-grab {
   cursor: grab;
+}
+canvas.rhythm-hover {
+  cursor: pointer;
+}
+.rhythm-popover {
+  position: absolute;
+  bottom: 58px;
+  z-index: 4;
+  width: 292px;
+  max-width: calc(100% - 64px);
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid #d5ccf5;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 8px 22px rgba(45, 36, 98, 0.14);
+  color: #302956;
+  font-size: 11px;
+  line-height: 1.45;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rhythm-popover.interactive {
+  pointer-events: auto;
+}
+.rhythm-popover.estimated {
+  border-style: dashed;
+  border-color: #d9b566;
+  background: rgba(255, 253, 245, 0.97);
+}
+.rp-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.rp-title {
+  font-size: 12px;
+  font-weight: 700;
+}
+.rp-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.rp-badge.beat-this {
+  background: #ede9fe;
+  color: #4c35b8;
+  border: 1px solid #cfc4f7;
+}
+.rp-badge.ioi {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px dashed #d97706;
+}
+.rp-sub {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #cbd5e1;
+}
+.rp-close {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: #6b6399;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.rp-close:hover {
+  color: #2f2563;
+}
+.rp-detail {
+  margin: 0;
+  color: #464266;
+}
+.rp-target {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: #f6f4ff;
+  color: #3a3269;
+  font-variant-numeric: tabular-nums;
+}
+.rhythm-popover.estimated .rp-target {
+  background: #fdf6e3;
+}
+.rp-jump {
+  border: 1px solid #c9bdf5;
+  background: #fff;
+  color: #4d3cc2;
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rp-jump:hover {
+  background: #5144cc;
+  color: #fff;
+  border-color: #5144cc;
+}
+.rp-meta-note {
+  margin: 0;
+  font-size: 10px;
+  color: #6f6a8e;
+}
+.rp-disclaimer {
+  margin: 0;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(217, 119, 6, 0.08);
+  color: #8a4b08;
+  font-size: 10.5px;
+}
+.rp-stale {
+  margin: 0;
+  color: #b45309;
+  font-size: 10.5px;
+  font-weight: 600;
 }
 </style>

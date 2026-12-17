@@ -908,6 +908,27 @@ export function stemMidiDownloadUrl(
   return songUrl(songId, `/stems/${encodeURIComponent(stemId)}/midi/download${q}`)
 }
 
+// ------------------------------------------------------------------
+// 端到端伴奏编辑（Beat This! + 可编辑和弦轨 + MIDI-SAG）
+// ------------------------------------------------------------------
+export interface BeatGridInfo {
+  source: string
+  input?: string
+  duration_s?: number
+  bpm: number
+  beats: number[]
+  downbeats: number[]
+  elapsed_s?: number
+}
+
+export interface ArrangeState {
+  beatGrid: BeatGridInfo | null
+}
+
+export async function fetchArrangeState(songId: string): Promise<ArrangeState> {
+  return request<ArrangeState>(songUrl(songId, '/arrange/state'))
+}
+
 export function sendChat(
   songId: string,
   payload: {

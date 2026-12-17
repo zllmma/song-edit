@@ -134,3 +134,13 @@ envs/install.sh <name>
 
 `/data/local` 当前只剩约 110G。四个 env 的 torch 版本互不相同，**无法跨 env 硬链接共享**，
 预计占 15–25G。装之前先 `df -h /data/local` 确认。
+
+## 伴奏编辑与结构识别
+
+在仓库根目录运行以下命令安装并检查实测拍点环境。
+
+```bash
+bash envs/install.sh beat
+python3 scripts/arrange_models.py download beat
+bash envs/verify.sh beat
+```

@@ -41,6 +41,18 @@ export interface MelSpec {
 
 export type IssueCategory = "rhythm" | "pitch" | "technique" | "timbre";
 export type Severity = "high" | "mid" | "low";
+export type RhythmSource = "beat_this_dbn" | "ioi";
+export type RhythmSubdivision = 1 | 2 | 3 | 4 | 6;
+
+export interface IssueMeta {
+  rhythm_source?: RhythmSource | string;
+  target_start?: number;
+  beat_index?: number;
+  beat_interval?: [number, number];
+  subdivision?: RhythmSubdivision | number;
+  decoding?: string;
+  [key: string]: unknown;
+}
 
 export interface Issue {
   id: string;
@@ -60,7 +72,7 @@ export interface Issue {
   suggestion: string;
   fixable: boolean;
   fixed: boolean;
-  meta?: Record<string, unknown>;
+  meta?: IssueMeta;
 }
 
 export interface SongSection {

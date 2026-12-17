@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 import copy
 import json
 import os
@@ -22,6 +23,7 @@ import numpy as np
 import soundfile as sf
 
 from .. import (
+    arrange as arrange_mod,
     asr,
     audio as audio_mod,
     beautify,
@@ -131,6 +133,60 @@ def find_demo_wav() -> Optional[Path]:
         if cand.is_file():
             return cand.resolve()
     return None
+
+
+def _word_time_mapper(song, current_sentences, *, inverse=False) -> Callable[[float], float]:
+    """按歌词对应关系构造从原始时间到当前编辑时间的映射。"""
+    original = song.get("sentencesOrig") or song.get("sentences") or []
+    pairs = [(a, b) for src, dst in zip(original, current_sentences)
+             for a, b in zip(src.get("words", []), dst.get("words", []))]
+    if inverse:
+        pairs = [(b, a) for a, b in pairs]
+    pairs.sort(key=lambda pair: (pair[0]["start"], pair[0]["end"]))
+    starts = [a["start"] for a, _ in pairs]
+
+    def mapped(t):
+        # 与前端 timeMap.ts 相同，字内、字间线性映射，首尾沿用最近端点偏移。
+        if not pairs:
+            return t
+        i = bisect_right(starts, t) - 1
+        if i < 0:
+            return t + pairs[0][1]["start"] - starts[0]
+        a, b = pairs[i]
+        if t <= a["end"]:
+            return float(np.interp(t, [a["start"], a["end"]], [b["start"], b["end"]]))
+        if i + 1 == len(pairs):
+            return t + b["end"] - a["end"]
+        c, d = pairs[i+1]
+        return float(np.interp(t, [a["end"], c["start"]], [b["end"], d["start"]]))
+
+    return mapped
+
+
+def _map_chord_times(chords, mapped):
+    for seg in chords.get("segments", []):
+        for key in ("start", "end"):
+            seg[key] = round(mapped(seg[key]), 4)
+
+
+def _arrange_timeline(song, tmp_dir, grid_path, chords_path=None):
+    """只为本次推理映射节拍和和弦，保留磁盘上的原始时间坐标。"""
+    if not song.get("sentencesFixed") or not grid_path.is_file():
+        return grid_path, chords_path
+    mapped = _word_time_mapper(song, song["sentencesFixed"])
+    grid = json.loads(grid_path.read_text(encoding="utf-8"))
+    for key in ("beats", "downbeats"):
+        grid[key] = [round(mapped(t), 4) for t in grid.get(key, [])]
+    if "duration_s" in grid:
+        grid["duration_s"] = round(mapped(grid["duration_s"]), 4)
+    grid_path = tmp_dir / "beat_grid.json"
+    grid_path.write_text(json.dumps(grid), encoding="utf-8")
+    if chords_path is not None:
+        chords = json.loads(chords_path.read_text(encoding="utf-8"))
+        _map_chord_times(chords, mapped)
+        chords_path = tmp_dir / "chords.json"
+        chords_path.write_text(json.dumps(chords), encoding="utf-8")
+    return grid_path, chords_path
 
 
 def sentences_to_timeline(sentences: Sequence[Dict[str, Any]], duration_s: float) -> Dict[str, Any]:
@@ -1520,6 +1576,21 @@ class StudioManager:
             vocals_audio = np.mean(vocals_audio, axis=1, dtype=np.float32)
         waveform, mel_payload = beautify.compute_waveform_and_mel(vocals_audio, int(vocals_sr), work_dir)
 
+        # 5. 自动运行一次 Beat This! DBN 拍点与强拍网格（约 0.5–1.5s，校准 BPM 并初始化可编辑和弦轨）
+        job["progress"] = 92
+        job["message"] = "提取精准拍点与强拍网格（Beat This!）…"
+        beat_grid_path = work_dir / "beat_grid.json"
+        has_accomp = bool(song.get("accompaniment_path")) and Path(str(song["accompaniment_path"])).is_file()
+        if self.ops.extract_f0_notes is _default_extract_f0_notes:
+            try:
+                beat_src = canon_wav if (has_accomp and canon_wav.is_file()) else vocals_wav
+                beat_kind = "mix" if (has_accomp and canon_wav.is_file()) else "vocals"
+                bg = arrange_mod.detect_beats(beat_src, beat_grid_path, input_kind=beat_kind, gpu=self.default_gpu)
+                if not song.get("bpm_user_set") and bg.get("bpm"):
+                    song["bpm"] = float(bg["bpm"])
+            except Exception as exc:
+                print(f"[studio] beat_this auto-detect skipped: {exc}", flush=True)
+
         song.update({
             "duration": max(duration, len(waveform) * hop_sec),
             "sentences": sentences,
@@ -1665,6 +1736,26 @@ class StudioManager:
         job["repair_run_id"] = manifest["run_id"]
         return manifest
 
+    def _prepare_rhythm_fixes(self, song, issues, current_sentences):
+        """验证检测时的拍点，并将选中起音和目标一起映射到当前音频时间轴。"""
+        selected = [i for i, x in enumerate(issues) if x.get("fixed")
+                    and (x.get("meta") or {}).get("rhythm_source") == "beat_this_dbn"]
+        if not selected:
+            return issues
+        beats = (self._load_beat_grid(song) or {}).get("beats") or []
+        mapped = _word_time_mapper(song, current_sentences)
+        result = list(issues)
+        for idx in selected:
+            issue = issues[idx]
+            meta = issue["meta"]
+            k = meta["beat_index"]
+            if beats[k:k+2] != meta["beat_interval"]:
+                raise RuntimeError("节拍网格已变化，请重新检测后再修复抢拍或拖拍")
+            result[idx] = dict(issue, start=mapped(issue["start"]), end=mapped(issue["end"]),
+                               meta=dict(meta, target_start=mapped(meta["target_start"]),
+                                         target_end=mapped(meta["target_end"])))
+        return result
+
     def _do_fix(self, job: Dict[str, Any]) -> None:
         song_id = job["song_id"]
         song = self.get_song(song_id)
@@ -1705,6 +1796,7 @@ class StudioManager:
             vocals_wav = self.orig_vocals_path(song)
             base_sents = song.get("sentencesOrig") or song.get("sentences") or []
             issues_for_worker = issues
+        issues_for_worker = self._prepare_rhythm_fixes(song, issues_for_worker, base_sents)
         res = self.ops.apply_fix(vocals_wav, work_dir, issues_for_worker, base_sents, self.default_gpu)
 
         song["issues"] = issues
@@ -2368,6 +2460,7 @@ class StudioManager:
                     else:
                         issues_for_worker = cur_issues
 
+                    issues_for_worker = self._prepare_rhythm_fixes(song, issues_for_worker, cur_sents or [])
                     res = self.ops.apply_fix(
                         cur_vocals, step_dir, issues_for_worker, cur_sents or [], self.default_gpu
                     )
@@ -2830,6 +2923,25 @@ class StudioManager:
             job["message"] = summary
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # 端到端伴奏编辑（Beat This! + 可编辑和弦轨 + MIDI-SAG / Stable Audio 3）
+    # ------------------------------------------------------------------
+    def _load_beat_grid(self, song: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        work = Path(song.get("work_dir") or (self.data_dir / song["id"]))
+        p = work / "beat_grid.json"
+        if p.is_file():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+        return None
+
+    def get_arrange_state(self, song_id: str) -> Dict[str, Any]:
+        song = self.get_song(song_id)
+        if song is None:
+            raise FileNotFoundError("song not found")
+        return {"beatGrid": self._load_beat_grid(song)}
 
     def activate_version(self, song_id: str, run_id: str) -> Dict[str, Any]:
         song = self.get_song(song_id)

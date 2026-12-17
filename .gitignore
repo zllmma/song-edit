@@ -17,3 +17,10 @@ outputs/
 
 # 运行日志
 *.log
+
+# 本地资源、缓存和评估产物
+/experiments/
+/.cache/
+/.codex/
+/libs/
+/pretrained/

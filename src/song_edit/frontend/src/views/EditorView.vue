@@ -16,6 +16,7 @@ import {
   cancelJob,
   deleteRepairRun,
   exportUrl,
+  fetchArrangeState,
   fetchMidiPreviewAudio,
   fetchRepairRuns,
   pollJob,
@@ -28,6 +29,8 @@ import {
   startStretch,
   startTechnique,
   toAppError,
+  type ArrangeState,
+  type BeatGridInfo,
   type ChatStreamEvent,
   type MelodyRequest,
   type MidiInstrument,
@@ -122,6 +125,12 @@ const conversation = ref<ChatEntry[]>([])
 const conversationBox = ref<HTMLDivElement | null>(null)
 const restoring = ref(false)
 const showTechniqueBar = ref(false)
+const showBeatGrid = ref(true)
+const arrangeState = ref<ArrangeState | null>(null)
+const arrangeLoading = ref(false)
+const staleBannerDismissed = ref(false)
+let arrangeRequest = 0
+let lastBeatGridFp: string | null = null
 const midiEditMode = ref(false)
 const midiInstrument = ref<MidiInstrument>('piano')
 const midiPreviewPlaying = ref(false)
@@ -582,6 +591,45 @@ async function applyMidiRender(payload: RenderMidiRequest) {
   }
 }
 
+function beatGridFingerprint(bg: BeatGridInfo | null | undefined): string {
+  if (!bg) return ''
+  const beats = bg.beats ?? []
+  const downbeats = bg.downbeats ?? []
+  if (!beats.length && !downbeats.length) return ''
+  return JSON.stringify([bg.source, beats, downbeats])
+}
+
+async function loadArrangeState(id: string, opts: { detectBeatChange?: boolean } = {}) {
+  const seq = ++arrangeRequest
+  if (!id || !song.usingBackend) {
+    arrangeState.value = null
+    arrangeLoading.value = false
+    song.setMeasuredBeats([])
+    lastBeatGridFp = null
+    return
+  }
+  arrangeLoading.value = true
+  try {
+    const data = await fetchArrangeState(id)
+    if (seq !== arrangeRequest || id !== song.songId) return
+    arrangeState.value = data
+    const nextFp = beatGridFingerprint(data.beatGrid)
+    song.setMeasuredBeats(data.beatGrid?.beats ?? [])
+    if (opts.detectBeatChange && nextFp && lastBeatGridFp !== null && nextFp !== lastBeatGridFp) {
+      song.markBeatsRecomputed()
+      staleBannerDismissed.value = false
+    }
+    lastBeatGridFp = nextFp
+  } catch {
+    if (seq === arrangeRequest) {
+      arrangeState.value = null
+      song.setMeasuredBeats([])
+    }
+  } finally {
+    if (seq === arrangeRequest) arrangeLoading.value = false
+  }
+}
+
 function stopRequest() {
   const jid = activeChatJobId.value
   activeChatJobId.value = null
@@ -692,7 +740,11 @@ watch(() => song.songId, (id) => {
   conversation.value = []
   runs.value = []
   currentRun.value = ''
+  arrangeState.value = null
+  staleBannerDismissed.value = false
+  lastBeatGridFp = null
   void refreshVersions(id ?? '')
+  void loadArrangeState(id ?? '')
 }, { immediate: true })
 
 watch(() => song.stage, (stage) => {
@@ -957,6 +1009,7 @@ async function handleCommand(text: string) {
       await song.openExisting(id)
       if (controller.signal.aborted || !editorActive || song.songId !== id) return ''
       await refreshVersions(id)
+      void loadArrangeState(id, { detectBeatChange: true })
       if (song.song?.mixParams) {
         player.setMixGains(song.song.mixParams.vocalGain, song.song.mixParams.accompGain)
       }
@@ -1149,6 +1202,13 @@ onUnmounted(() => {
           <header class="panel-heading">
             <div class="analysis-heading">
               <h2>谱面分析</h2>
+              <button
+                type="button"
+                class="grid-trigger"
+                :class="{ active: showBeatGrid }"
+                :title="arrangeState?.beatGrid ? `显示/隐藏节拍网格（${arrangeState.beatGrid.bpm.toFixed(1)} BPM · ${arrangeState.beatGrid.downbeats?.length ?? 0} 小节强拍）` : '显示/隐藏节拍与小节强拍网格'"
+                @click="showBeatGrid = !showBeatGrid"
+              >⊞ 节拍网格</button>
               <span v-if="!player.timelineSelection" class="gesture-hint">滚轮缩放 · 拖谱面或下方歌词选区</span>
               <div v-else class="selection-readout">
                 <span>{{ formatSelectionTime(player.timelineSelection.start) }} – {{ formatSelectionTime(player.timelineSelection.end) }} · {{ (player.timelineSelection.end - player.timelineSelection.start).toFixed(1) }}s</span>
@@ -1172,6 +1232,7 @@ onUnmounted(() => {
               <span v-else><i class="legend-curve"></i>检测音高</span>
               <span v-if="player.viewLayer !== 'mel' && song.song.notes.length"><i class="legend-note"></i>{{ player.variant === 'fixed' ? '原始音符' : '检测音符' }}</span>
               <span><i class="legend-mark"></i>检测标注</span>
+              <span v-if="showBeatGrid"><i class="legend-beat"></i>小节/拍点</span>
             </div>
           </header>
           <TechniqueBar
@@ -1215,6 +1276,8 @@ onUnmounted(() => {
           <TrackCanvas
             :midi-edit-mode="midiEditMode && onNonVocalStem"
             :midi-instrument="midiInstrument"
+            :beat-grid="arrangeState?.beatGrid ?? null"
+            :show-beat-grid="showBeatGrid"
             @midi-notes-commit="onMidiNotesCommit"
           />
         </section>
@@ -1416,6 +1479,9 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .active-dot { flex: none; width: 6px; height: 6px; background: var(--accent); border-radius: 50%; margin-left: auto; }
 .lyrics, .analysis { display: flex; flex-direction: column; }
 .analysis-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 11px; min-width: 0; }
+.grid-trigger { padding: 2px 8px; min-height: 24px; border-radius: 6px; border: 1px solid #d5ccf5; background: #fff; color: #5b5290; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.grid-trigger:hover { background: #f2eeff; border-color: #b4a6f0; color: #3d2ea3; }
+.grid-trigger.active { background: #ebe5ff; border-color: #9e8ef0; color: #4332a8; }
 .gesture-hint { color: var(--text-dim); font-size: 11px; }
 .selection-readout { display: inline-flex; align-items: center; gap: 5px; padding-left: 7px; border: 1px solid #c1b3f1; border-radius: 5px; color: #433090; background: #eee9fd; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .selection-readout button { color: inherit; background: transparent; border: 0; border-radius: 0; padding: 0 6px; font-size: 15px; line-height: 20px; }
@@ -1430,6 +1496,7 @@ h2 { font-size: 13px; font-weight: 720; color: var(--text); }
 .legend-curve-after { background: #15803d; }
 .legend-note { background: #6766ca; }
 .legend-mark { background: #8050b6; }
+.legend-beat { width: 2px !important; height: 10px !important; background: #6f5be8; }
 .assistant { display: flex; flex-direction: column; padding: 0; background: #fff; }
 .assistant-heading { min-height: 36px; padding: 6px 13px; }
 .assistant-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }

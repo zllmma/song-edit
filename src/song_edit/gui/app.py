@@ -741,6 +741,13 @@ def create_app(
         return FileResponse(path, media_type="audio/midi", filename=fname)
 
     # ------------------------------------------------------------------
+    # 端到端伴奏编辑（Beat This! + 可编辑和弦轨 + MIDI-SAG）
+    # ------------------------------------------------------------------
+    @app.get("/api/songs/{song_id}/arrange/state")
+    async def get_arrange_state_endpoint(song_id: str) -> Dict[str, Any]:
+        _song_or_404(song_id)
+        return await asyncio.to_thread(studio.get_arrange_state, song_id)
+
     # 版本历史（repair-runs）
     # ------------------------------------------------------------------
     @app.get("/api/songs/{song_id}/repair-runs")

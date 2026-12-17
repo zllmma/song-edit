@@ -1,0 +1,3 @@
+# madmom imports numpy and Cython during metadata generation.
+[extra-build-dependencies]
+madmom = ["numpy==1.26.4", "Cython==3.0.11", "setuptools==70.3.0", "wheel==0.45.1", "pytest-runner==6.0.1"]
